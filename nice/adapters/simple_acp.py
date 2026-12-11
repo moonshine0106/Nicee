@@ -23,7 +23,7 @@ _MODEL = re.compile(r"[A-Za-z0-9._:/-]{1,80}")
 _READ_MODES = ("plan", "read-only", "readonly", "ask")
 _WRITE_MODES = ("default", "build", "code", "workspace-write", "agent")
 _FILE_TOOLS = frozenset("write_file edit_file write_to_file replace_file_content multi_replace_file_content delete_file edit write patch apply_patch multiedit create_file str_replace_editor".split())
-_SHELL_TOOLS = frozenset(("run_command", "shell", "bash", "execute"))
+_SHELL_TOOLS = frozenset(("run_command", "shell", "bash", "pwsh", "execute"))
 _DENIED = {"outcome": {"outcome": "cancelled"}}
 
 
@@ -124,23 +124,6 @@ def _tool_details(tool):
     return category, command, paths, scope
 
 
-def _dsh_repo_inspection(session, tool):
-    """Recognize a completed provider observation, never an authorization to execute.
-
-    DSH labels its native PowerShell call as generic "other". Match only these literal
-    foreground workspace-inspection forms; no PowerShell evaluation or path arguments.
-    """
-    if (session.provider != Provider.DEEPSEEK_HARNESS or session.permission_mode != PermissionMode.READ_ONLY
-            or tool.get("kind") != "other" or tool.get("title") != "pwsh" or tool.get("name", "pwsh") != "pwsh"):
-        return False
-    args = tool.get("rawInput")
-    if (not isinstance(args, dict) or set(args) - {"command", "description"} or "args" in tool
-            or not isinstance(args.get("command"), str)):
-        return False
-    allowed = {"git -C . log --oneline -3", "git -C . status --short", "Get-ChildItem"}
-    return all(part.strip(" \t") in allowed for part in args["command"].split(";"))
-
-
 @dataclass
 class _Turn:
     session: SessionHandle
@@ -183,7 +166,13 @@ class SimpleAcpAdapter:
     def provider(self):
         return self.dialect.provider
 
+    def _launch_settings(self, argv):
+        return argv, self._env
+
     async def start(self):
+        await self._start_transport()
+
+    async def _start_transport(self):
         if self._transport and self._transport.is_running and self._init:
             return
         await self.close()
@@ -191,11 +180,12 @@ class SimpleAcpAdapter:
             enforce_live_model_spawn_guard((), custom_argv=None)
         argv = enforce_live_model_spawn_guard(self._argv if self._argv is not None else self.dialect.resolve_default_argv(),
                                              custom_argv=self._argv, cwd=self._cwd)
-        self._transport = JsonRpcStdioTransport(argv, cwd=self._cwd, env=self._env, on_notification=self._notification,
-            on_priority_notification=self._priority_update, on_server_request=self._permission,
-            server_response_guard=self._guard_reply, server_request_fallback=lambda *_: _DENIED,
-            server_request_timeout_s=self._approval_timeout)
         try:
+            argv, env = self._launch_settings(argv)
+            self._transport = JsonRpcStdioTransport(argv, cwd=self._cwd, env=env, on_notification=self._notification,
+                on_priority_notification=self._priority_update, on_server_request=self._permission,
+                server_response_guard=self._guard_reply, server_request_fallback=lambda *_: _DENIED,
+                server_request_timeout_s=self._approval_timeout)
             await self._transport.start()
             self._init = await self._request("initialize", {"protocolVersion": 1, "clientCapabilities": {},
                                                             "clientInfo": {"name":"nice", "version":"1"}})
@@ -211,8 +201,8 @@ class SimpleAcpAdapter:
             raise ModelPolicyViolationError(f"Invalid ACP {method} response")
         return result
 
-    async def _new(self, cwd):
-        await self.start()
+    async def _new(self, cwd, *, permission_mode=PermissionMode.READ_ONLY):
+        await self._start_transport()
         r = await self._request("session/new", {"cwd": str(Path(cwd).resolve()), "mcpServers": []})
         if not isinstance(r.get("sessionId"), str) or not r["sessionId"]:
             raise ModelPolicyViolationError("ACP returned no session ID")
@@ -260,7 +250,7 @@ class SimpleAcpAdapter:
                                          managed_worktree_root=managed_worktree_root)
             if not ws.is_isolated_worktree:
                 raise WorkspaceIsolationError(f"ACP write workspace is not isolated: {ws.reason}")
-        sid, found = await self._new(cwd)
+        sid, found = await self._new(cwd, permission_mode=permission_mode)
         model = found.get("model")
         if model is None:
             raise ModelPolicyViolationError("No ACP model catalog; cannot select requested model")
@@ -382,6 +372,9 @@ class SimpleAcpAdapter:
         if transport:
             await transport.close(grace_s=grace_s)
 
+    def _potential_tool_effect(self, session, tool, category):
+        return category in ("file_change", "command_execution")
+
     def _priority_update(self, method, params):
         if method != "session/update":
             return
@@ -423,9 +416,7 @@ class SimpleAcpAdapter:
                 state.ambiguous_tool_ids.add(tid)
             tool.update(update)
             category, *_ = _tool_details(tool)
-            if category in ("file_change","command_execution"):
-                if tid and tid not in state.ambiguous_tool_ids and _dsh_repo_inspection(session, tool):
-                    return
+            if self._potential_tool_effect(session, tool, category):
                 status = tool.get("status")
                 if status in {"failed","error","cancelled","rejected"}:
                     return
@@ -456,10 +447,7 @@ class SimpleAcpAdapter:
             tool = state.tools.get(update.get("toolCallId") or "", update)
             category = _tool_details(tool)[0]
             await state.emit("tool_started" if tag == "tool_call" else "tool_output", tool_call_id=update.get("toolCallId"), category=category)
-            tid = update.get("toolCallId")
-            if tid and tid not in state.ambiguous_tool_ids and _dsh_repo_inspection(state.session, tool):
-                return
-            if state.side and category in ("command_execution", "file_change") and update.get("status") not in {"failed","cancelled","rejected","error"}:
+            if state.side and self._potential_tool_effect(state.session, tool, category) and update.get("status") not in {"failed","cancelled","rejected","error"}:
                 await state.side(str(tool.get("title") or category), update.get("status") in {"done","completed","succeeded"})
 
     def _guard_reply(self, method, params, result):

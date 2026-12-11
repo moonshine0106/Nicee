@@ -10,7 +10,8 @@ from nice.adapters.base import AdapterApprovalDecision, ModelPolicyViolationErro
 from nice.adapters.deepseek_harness import DeepSeekHarnessAdapter
 from nice.adapters.opencode import OpenCodeAdapter
 from nice.adapters.simple_acp import _choices, _permission_option
-from nice.config import ModelProfileName, PermissionMode
+from nice.config import ModelProfileName, PermissionMode, Provider
+from nice.core.models import StagePolicySpec
 from nice.runtime.process import resolve_dsh_executable
 
 FIXTURE = Path(__file__).parent / "fakes" / "fake_simple_acp.py"
@@ -140,22 +141,76 @@ class SimpleAcpIntegration(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ModelPolicyViolationError, "ACP selection"):
                 await self.turn(a,s,prompt)
 
-    async def test_observed_dsh_pwsh_inspection_is_not_a_write_or_an_approval(self):
+    async def test_owned_readonly_surface_precedes_prompt_and_follows_stage_policy(self):
         a = await self.adapter("dsh")
-        s = await self.open(a,"deepseek-official/pro",permission_mode=PermissionMode.READ_ONLY)
-        exact = "git -C . log --oneline -3; git -C . status --short; Get-ChildItem"
-        side_effects = []
-        async def side(summary, confirmed):
-            side_effects.append((summary, confirmed))
-        r = await self.turn(a,s,"tool pwsh:"+exact,on_side_effect=side)
-        self.assertEqual(r.status,"completed")
-        self.assertFalse(r.side_effect_observed or r.side_effect_uncertain or side_effects)
-        self.assertEqual((await self.turn(a,s,"permission ref")).text, "reject")
-        self.assertFalse(self.approvals)
-        for command in ("tool pwsh:Get-ChildItem > result.txt", "tool pwsh:Get-ChildItem | Out-File output",
-                        "tool pwsh:Get-ChildItem $(whoami)", "tool pwsh:"+exact+"; git clean -fd", "tool bash:Get-ChildItem"):
-            with self.subTest(command=command), self.assertRaisesRegex(ModelPolicyViolationError,"ACP read-only violation"):
-                await self.turn(a,s,command)
+        await a.start()
+        pid = a.get_transport_identity()
+        policy = StagePolicySpec(3, Provider.DEEPSEEK_HARNESS, "deepseek-official/pro", "off",
+                                 PermissionMode.READ_ONLY, "main", "a"*40)
+        with patch.dict("os.environ", {"NICE_UNRELATED_TOKEN": "fixture"}):
+            s = await self.open(a, "deepseek-official/pro", permission_mode=PermissionMode.STRICT_ASK, stage_policy=policy)
+            self.assertEqual(a.get_transport_identity(), pid)
+            view = json.loads((await self.turn(a, s, "profile")).text)
+            overlay = Path(view["patch"])
+            self.assertFalse(overlay.is_relative_to(self.cwd))
+            self.assertTrue(overlay.is_file())
+            self.assertEqual(view["mode"], "read-only")
+            self.assertFalse(view["other_secret_inherited"])
+            for plugin in ("tool-pwsh", "tool-bash", "tool-subagent", "tool-jobs", "tool-plugin-manager", "mcp-resources"):
+                self.assertIn(f"- id: {plugin}\n  disabled: true",view["overlay"])
+            for flag in ("read: true", "readImage: false", "write: false", "edit: false", "applyPatch: false"):
+                self.assertIn(flag,view["overlay"])
+            self.assertNotIn("id: tool-fs-search",view["overlay"])
+            self.assertEqual((await self.turn(a, s, "permission ref")).text, "reject")
+            self.assertFalse(self.approvals)
+            # A provider that nevertheless executed a shell command is not trusted, even if its
+            # text looks like the original benign inspection.
+            with self.assertRaisesRegex(ModelPolicyViolationError, "ACP read-only violation"):
+                await self.turn(a, s, "tool pwsh:git -C . log --oneline -3; git -C . status --short; Get-ChildItem")
+            with self.assertRaisesRegex(ModelPolicyViolationError, "ACP read-only violation"):
+                await self.turn(a, s, "tool spawn_subagent:unexpected")
+            for reader in ("read", "glob", "grep"):
+                observed = await self.turn(a, s, "tool "+reader+":sample")
+                self.assertEqual(observed.status, "completed")
+                self.assertFalse(observed.side_effect_observed)
+            w = await self.open(a, "deepseek-official/pro")
+            self.assertNotEqual(pid, a.get_transport_identity())
+            self.assertFalse(overlay.exists())
+            self.assertIsNone(json.loads((await self.turn(a, w, "profile")).text)["patch"])
+            self.assertEqual((await self.turn(a, w,"permission ref")).text,"the-once")
+            with self.assertRaisesRegex(ModelPolicyViolationError, "stale"):
+                await self.turn(a,s,"profile")
+            again = await self.open(a,"deepseek-official/pro",permission_mode=PermissionMode.READ_ONLY)
+            new_overlay = Path(json.loads((await self.turn(a, again, "profile")).text)["patch"])
+            self.assertNotEqual(new_overlay,overlay)
+            await a.close()
+            self.assertFalse(new_overlay.parent.exists())
+
+    async def test_readonly_spawn_failure_cleans_overlay(self):
+        a = await self.adapter("dsh")
+        observed = []
+        async def fail(transport):
+            observed.append(Path(transport._argv[-1]))
+            raise OSError("fixture: failed to launch")
+        with patch("nice.adapters.jsonrpc.JsonRpcStdioTransport.start", fail):
+            with self.assertRaisesRegex(OSError, "failed to launch"):
+                await a.start()
+        self.assertEqual(len(observed), 1)
+        self.assertFalse(observed[0].parent.exists())
+        self.assertIsNone(a.get_transport_identity())
+
+    async def test_mode_switch_does_not_replace_inflight_readonly_process(self):
+        a = await self.adapter("dsh")
+        r = await self.open(a, "deepseek-official/pro", permission_mode=PermissionMode.READ_ONLY)
+        emitted = asyncio.Event()
+        turn = asyncio.create_task(self.turn(a, r, "hang", on_before_rpc_send=emitted.set))
+        await asyncio.wait_for(emitted.wait(), 3)
+        changing = asyncio.create_task(self.open(a, "deepseek-official/pro"))
+        await asyncio.sleep(0)
+        self.assertFalse(changing.done())
+        await a.cancel_turn(r)
+        self.assertEqual((await asyncio.wait_for(turn, 3)).status, "cancelled")
+        self.assertEqual((await asyncio.wait_for(changing,3)).permission_mode,PermissionMode.STRICT_ASK)
 
     async def test_id_only_permission_uses_exact_inflight_tool(self):
         a = await self.adapter("dsh")

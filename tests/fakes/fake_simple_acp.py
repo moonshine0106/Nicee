@@ -1,5 +1,7 @@
 """Offline ACP fixture for the public protocol; never launches another executable."""
 import json
+import os
+from pathlib import Path
 import sys
 
 dialect = sys.argv[1]
@@ -55,8 +57,8 @@ for line in sys.stdin:
             update(sessionUpdate="config_option_update",configOptions=config)
         if prompt.startswith("tool "):
             kind, cmd = prompt[5:].split(":",1)
-            update(sessionUpdate="tool_call",toolCallId="fixture-call",title=kind,kind="other",status="in_progress",
-                   rawInput={"command":cmd,"description":"fixture"})
+            args = {"command": cmd, "description":"fixture"} if kind in ("pwsh","bash") else {"path": cmd}
+            update(sessionUpdate="tool_call",toolCallId="fixture-call",title=kind,kind="other",status="in_progress",rawInput=args)
             update(sessionUpdate="tool_call_update",toolCallId="fixture-call",status="completed")
         if prompt == "hang":
             pending=i
@@ -64,7 +66,12 @@ for line in sys.stdin:
         if prompt == "truncated":
             result(i, {"stopReason":"max_tokens"})
             continue
-        if prompt.startswith("permission"):
+        if prompt == "profile":
+            patch = Path(sys.argv[sys.argv.index("--patch") + 1]) if "--patch" in sys.argv else None
+            text = json.dumps({"mode":os.getenv("DSH_PERMISSION_MODE"),"patch":str(patch) if patch else None,
+                               "overlay":patch.read_text(encoding="utf8") if patch else "",
+                               "other_secret_inherited":"NICE_UNRELATED_TOKEN" in os.environ})
+        elif prompt.startswith("permission"):
             opts=[{"kind":"allow_always","optionId":"once","name":"Allow once"},{"kind":"reject_once","optionId":"reject"}]
             if "only-always" not in prompt:
                 opts += [{"kind":"allow_once","optionId":"the-once"}]
