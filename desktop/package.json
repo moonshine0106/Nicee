@@ -1,0 +1,35 @@
+{
+  "name": "nice-desktop",
+  "version": "0.4.0",
+  "private": true,
+  "description": "Nice Studio standalone desktop application (Electron + React)",
+  "main": "./dist-electron/electron/main.js",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.electron.json && tsc --noEmit -p tsconfig.web.json",
+    "build:electron": "node -e \"require('node:fs').rmSync('dist-electron', { recursive: true, force: true })\" && tsc -p tsconfig.electron.json",
+    "build:web": "vite build",
+    "build": "npm run build:electron && npm run build:web",
+    "package:win": "npm run build && python scripts/package-win.py",
+    "test:unit": "npm run build:electron && node --test dist-electron/tests/*.test.js",
+    "test:smoke": "npm run build && node dist-electron/tests/electron-smoke.js",
+    "test:fast": "python ../tests/run_parallel.py --fast --desktop",
+    "test:all": "python ../tests/run_parallel.py --all",
+    "start": "npm run build && electron ."
+  },
+  "dependencies": {
+    "@fontsource-variable/geist": "^5.3.0",
+    "@fontsource-variable/geist-mono": "^5.3.0",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "reicon-react": "^1.2.7"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "@types/react": "19.2.17",
+    "@types/react-dom": "19.2.3",
+    "@vitejs/plugin-react": "6.3.1",
+    "electron": "45.6.0",
+    "typescript": "6.0.3",
+    "vite": "8.3.0"
+  }
+}

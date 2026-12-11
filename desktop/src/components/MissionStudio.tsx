@@ -1,0 +1,271 @@
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import type {
+  BridgeErrorPayload,
+  MissionDetailDto,
+  MissionRecoveryRequest,
+  StageId,
+  StageModelSelection,
+  WorkflowGraphDto,
+} from "../shared/types";
+import { isWorkflowRunnable, validateWorkflowGraph } from "../shared/workflowGraph";
+import { FALLBACK_MODEL_CATALOG, type MissionStudioState } from "../state/missionState";
+import { collectMissionAttention, matchingAttentionDetail, resolveAttentionTarget, type AttentionItem, type AttentionTarget } from "../state/missionAttention";
+import { AttentionInbox } from "./studio/AttentionInbox";
+import { StudioSidebar } from "./studio/StudioSidebar";
+import { StudioComposer } from "./studio/StudioComposer";
+import { WorkflowEditor } from "./studio/WorkflowEditor";
+import { WorkflowRunView } from "./studio/WorkflowRunView";
+
+interface MissionStudioProps {
+  studio: MissionStudioState;
+  onBindWorkspace: (mode?: "open" | "create") => Promise<void>;
+  onSelectPreset: (presetId: string) => void;
+  onSavePreset: (name: string) => Promise<boolean>;
+  onSaveWorkflowPreset: (payload: {
+    preset_id?: string;
+    name: string;
+    stage_models: Record<StageId, StageModelSelection>;
+    workflow: WorkflowGraphDto;
+  }) => Promise<boolean>;
+  onDeletePreset: (presetId: string) => Promise<void>;
+  onStageModelChange: (stageId: StageId, selection: StageModelSelection) => void;
+  onGoalChange: (goal: string) => void;
+  onPauseAfterPlanChange: (checked: boolean) => void;
+  onStrictGatesChange: (strict: boolean) => void;
+  onGateCommandsChange: (commands: string[][]) => void;
+  onPreviewWorkflowRoute?: () => Promise<void>;
+  onGenerateWorkflowDag?: () => Promise<void>;
+  onLaunchMission: () => Promise<void>;
+  onSelectMission: (missionHandle: string) => Promise<void>;
+  onRecoverMission: (req: MissionRecoveryRequest) => Promise<void>;
+  onOpenPendingDialog: () => void;
+  onWorkflowDetailUpdated?: (detail: MissionDetailDto) => void;
+  onWorkflowActionError?: (error: BridgeErrorPayload | null) => void;
+}
+
+export function MissionStudio({
+  studio,
+  onBindWorkspace,
+  onSelectPreset,
+  onSavePreset,
+  onSaveWorkflowPreset,
+  onDeletePreset,
+  onStageModelChange,
+  onGoalChange,
+  onPauseAfterPlanChange,
+  onStrictGatesChange,
+  onGateCommandsChange,
+  onPreviewWorkflowRoute,
+  onGenerateWorkflowDag,
+  onLaunchMission,
+  onSelectMission,
+  onRecoverMission,
+  onOpenPendingDialog,
+  onWorkflowDetailUpdated,
+  onWorkflowActionError,
+}: MissionStudioProps) {
+  const baseId = useId();
+  const [isEditingWorkflow, setIsEditingWorkflow] = useState(false);
+
+  const catalog =
+    studio.workspace && studio.workspace.models_catalog.length > 0
+      ? studio.workspace.models_catalog
+      : FALLBACK_MODEL_CATALOG;
+
+  const activePreset = studio.presets.find((p) => p.preset_id === studio.selectedPresetId) ?? null;
+  const activeMission = studio.activeMissionDetail;
+  const isBusy = studio.busyAction !== null;
+
+  const [localRunBusy, setLocalRunBusy] = useState(false);
+  const [requested, setRequested] = useState<AttentionItem | null>(null);
+  const [focus, setFocus] = useState<{ item: AttentionItem; target: AttentionTarget } | null>(null);
+  const stage = useRef<HTMLDivElement>(null);
+  const attention = useMemo(() => collectMissionAttention(studio), [
+    studio.workspace, studio.missions, studio.activeMissionDetail, studio.selectedMissionHandle,
+  ]);
+
+  function clearInboxNavigation() {
+    setRequested(null);
+    setFocus(null);
+  }
+
+  function openAttention(item: AttentionItem) {
+    if (isBusy || localRunBusy || studio.workspace?.workspace_handle !== item.workspace) return;
+    setRequested(item);
+    setFocus(null);
+    const summary = studio.missions.find(m => m.mission_handle === item.handle);
+    if (summary && !matchingAttentionDetail(studio, summary)) void onSelectMission(item.handle);
+  }
+
+  useEffect(() => {
+    if (!requested || isBusy || localRunBusy) return;
+    setRequested(null);
+    const target = resolveAttentionTarget(requested, studio, attention);
+    if (!target) return;
+    if (target.kind === "approval") {
+      onOpenPendingDialog();
+    } else {
+      setFocus({ item: requested, target });
+    }
+  }, [requested, studio, attention, isBusy, localRunBusy, onOpenPendingDialog]);
+
+  const currentTarget = focus && activeMission &&
+    focus.item.handle === studio.selectedMissionHandle &&
+    focus.item.handle === activeMission.summary.mission_handle &&
+    focus.item.missionId === activeMission.summary.mission_id &&
+    focus.item.workspace === studio.workspace?.workspace_handle &&
+    focus.item.workspace === activeMission.summary.workspace_handle &&
+    focus.item.generation === activeMission.summary.owner_generation ? focus.target : null;
+  useEffect(() => {
+    if (!currentTarget) return;
+    const frame = requestAnimationFrame(() => {
+      const region = stage.current;
+      if (!region) return;
+      const selector = currentTarget.kind === "candidate" ? (currentTarget.reconcile ?
+        ".wf-candidates-panel" : ".wf-candidates-panel .wf-candidate-detail") :
+        currentTarget.kind === "node" ? ".wf-run-inspector" : ".wf-run-header";
+      const destination = region.querySelector<HTMLElement>(selector) ?? region;
+      destination.tabIndex = -1;
+      destination.focus({ preventScroll: true });
+      destination.scrollIntoView({ block: "start" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [currentTarget]);
+
+  const workflowValidation = useMemo(() => validateWorkflowGraph(studio.activeWorkflow), [studio.activeWorkflow]);
+  const runnableStatus = useMemo(() => isWorkflowRunnable(studio.activeWorkflow), [studio.activeWorkflow]);
+  const canLaunch =
+    !isBusy &&
+    studio.workspace !== null &&
+    studio.goal.trim().length > 0 &&
+    workflowValidation.runnable &&
+    runnableStatus.runnable;
+
+  if (isEditingWorkflow) {
+    return (
+      <section className="studio-workspace is-editor" aria-label="协作工坊">
+        <WorkflowEditor
+          activePreset={activePreset}
+          initialGraph={studio.activeWorkflow}
+          stageModels={studio.stageModels}
+          catalog={catalog}
+          isBusy={isBusy}
+          errorBanner={studio.errorBanner}
+          onSaveWorkflowPreset={onSaveWorkflowPreset}
+          onClose={() => setIsEditingWorkflow(false)}
+        />
+      </section>
+    );
+  }
+
+  return (
+    <section className="studio-workspace" aria-label="协作工坊">
+      <StudioSidebar
+        baseId={baseId}
+        studio={studio}
+        isBusy={isBusy}
+        onBindWorkspace={(mode) => { clearInboxNavigation(); return onBindWorkspace(mode); }}
+        onSelectPreset={onSelectPreset}
+        onSavePreset={onSavePreset}
+        onDeletePreset={onDeletePreset}
+        onOpenWorkflowEditor={() => setIsEditingWorkflow(true)}
+        onSelectMission={(handle) => { clearInboxNavigation(); return onSelectMission(handle); }}
+        attentionInbox={studio.workspace && <AttentionInbox items={attention} disabled={isBusy || localRunBusy} onOpen={openAttention} />}
+      />
+
+      <div className="studio-stage-scroll">
+        <div className="studio-stage-inner">
+          <StudioComposer
+            baseId={baseId}
+            studio={studio}
+            catalog={catalog}
+            isBusy={isBusy}
+            canLaunch={canLaunch}
+            phaseBRunnable={runnableStatus.runnable}
+            phaseBReason={runnableStatus.reason}
+            onStageModelChange={onStageModelChange}
+            onOpenWorkflowEditor={() => setIsEditingWorkflow(true)}
+            onGoalChange={onGoalChange}
+            onPauseAfterPlanChange={onPauseAfterPlanChange}
+            onStrictGatesChange={onStrictGatesChange}
+            onGateCommandsChange={onGateCommandsChange}
+            onPreviewWorkflowRoute={onPreviewWorkflowRoute}
+            onGenerateWorkflowDag={onGenerateWorkflowDag}
+            onLaunchMission={onLaunchMission}
+          />
+
+          <div ref={stage} tabIndex={-1} role="region" aria-label="所选任务详情">
+            {activeMission?.last_unanswered_approval && (
+              <p role="note">
+                最近未获授权的操作：{activeMission.last_unanswered_approval.summary}。
+                {activeMission.last_unanswered_approval.status === "cancelled"
+                  ? "审批请求已取消。"
+                  : activeMission.last_unanswered_approval.status === "expired"
+                    ? "审批已过期，未记录有效答复。"
+                    : "审批等待超时，并非人工拒绝。"}
+              </p>
+            )}
+            {activeMission?.workflow_run ? (
+              <WorkflowRunView
+                key={`${activeMission.summary.workspace_handle}:${activeMission.summary.mission_handle}:${activeMission.summary.owner_generation}`}
+                baseId={baseId}
+                activeMission={activeMission}
+                workflowRun={activeMission.workflow_run}
+                attentionTarget={currentTarget}
+                onLocalBusyChange={setLocalRunBusy}
+                catalog={catalog}
+                liveEvents={studio.liveEvents}
+                isBusy={isBusy}
+                onRecoverMission={onRecoverMission}
+                onWorkflowDetailUpdated={onWorkflowDetailUpdated}
+                onWorkflowActionError={onWorkflowActionError}
+              />
+            ) : activeMission?.summary.workflow_is_dag === false ? (
+              <section className="studio-empty-stage" aria-label="旧版任务历史">
+                <h2>旧版四阶段任务</h2>
+                <p>{activeMission.summary.goal}</p>
+                <p className="text-muted">旧版任务保留历史。继续工作请新建工作流任务。</p>
+                {activeMission.summary.pause_reason && <p>{activeMission.summary.pause_reason}</p>}
+                {Boolean(activeMission.legacy_steps?.length) && (
+                  <ol aria-label="四阶段执行记录">
+                    {activeMission.legacy_steps?.map((step) => (
+                      <li key={step.step_id}>阶段 {step.stage} · 第 {step.round_no} 轮 · {step.native_model} · {step.status}</li>
+                    ))}
+                  </ol>
+                )}
+                {activeMission.events.length > 0 && (
+                  <ol>
+                    {activeMission.events.map((event) => <li key={event.seq}>{event.summary || event.kind}</li>)}
+                  </ol>
+                )}
+                {!["completed", "failed", "cancelled"].includes(activeMission.summary.status) && (
+                  <button
+                    type="button"
+                    className="btn-secondary is-danger-text"
+                    disabled={isBusy}
+                    onClick={() => void onRecoverMission({
+                      mission_handle: activeMission.summary.mission_handle,
+                      owner_generation: activeMission.summary.owner_generation,
+                      action: "abort",
+                    })}
+                  >
+                    终止旧版任务
+                  </button>
+                )}
+              </section>
+            ) : (
+              <section className="studio-empty-stage" aria-label="暂无运行中任务">
+                <p className="text-muted">
+                  {studio.workspace
+                    ? "输入任务目标并启动协作任务，或从左侧切换已有任务记录。"
+                    : "请先在左侧绑定 Git 仓库或新建项目，即可启动多智能体协作工作流。"}
+                </p>
+              </section>
+            )}
+          </div>
+        </div>
+      </div>
+
+    </section>
+  );
+}

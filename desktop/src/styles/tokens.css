@@ -1,0 +1,183 @@
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
+
+:root {
+  color-scheme: light;
+
+  /* 90% Neutral Gallery Light Surfaces */
+  --bg-canvas: #ffffff;
+  --bg-rail: #f5f5f7;
+  --bg-surface: #fbfbfd;
+  --bg-subtle: #f5f5f7;
+  --bg-hover: rgba(24, 24, 24, 0.045);
+  --bg-active: rgba(24, 24, 24, 0.08);
+  --bg-selected: rgba(0, 113, 227, 0.08);
+
+  /* Hairline Neutral Borders (No nested heavy boxes) */
+  --border-hairline: rgba(24, 24, 24, 0.08);
+  --border-control: rgba(24, 24, 24, 0.14);
+  --border-strong: rgba(24, 24, 24, 0.2);
+
+  /* High-Contrast Neutral Typography (DESIGN.md) */
+  --text-primary: #181818;
+  --text-secondary: #6a6a6a;
+  --text-on-accent: #ffffff;
+
+  /* 10% Single Accent Color (Apple Blue) */
+  --accent-primary: #0071e3;
+  --accent-primary-hover: #0064cc;
+  --accent-primary-soft: rgba(0, 113, 227, 0.1);
+
+  /* Semantic Status Dots & Notices (minimal surface area only) */
+  --status-ok: #067647;
+  --status-ok-soft: rgba(6, 118, 71, 0.08);
+  --status-warn: #b54708;
+  --status-warn-soft: rgba(181, 71, 8, 0.08);
+  --status-err: #d92d20;
+  --status-err-soft: rgba(217, 45, 32, 0.08);
+
+  /* 2-Family Font System (Local Variable WOFF2) */
+  --font-sans: "Geist Variable", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, "Cascadia Mono", monospace;
+
+  /* Strictly 3 rem Typography Scale Steps (DESIGN.md + WCAG) */
+  --fs-title: 1.125rem; /* 18px */
+  --fs-body: 1rem; /* 16px */
+  --fs-sm: 0.875rem; /* 14px */
+
+  /* Strict 4px Spacing Grid */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+  --sp-12: 48px;
+
+  /* Tiered Border Radius (8px - 40px) */
+  --radius-xs: 8px;
+  --radius-sm: 12px;
+  --radius-md: 16px;
+  --radius-lg: 24px;
+  --radius-dialog: 28px;
+  --radius-pill: 40px;
+
+  /* Whisper Gallery Elevation */
+  --shadow-soft: 0 1px 2px rgba(24, 24, 24, 0.05);
+  --shadow-popover: 0 12px 32px rgba(24, 24, 24, 0.09), 0 1px 3px rgba(24, 24, 24, 0.05);
+  --shadow-dialog: 0 24px 64px rgba(24, 24, 24, 0.14), 0 2px 8px rgba(24, 24, 24, 0.06);
+
+  /* Crisp Motion */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 140ms;
+  --dur-mid: 180ms;
+
+  /* Scrollbars */
+  --scrollbar-track: transparent;
+  --scrollbar-thumb: rgba(24, 24, 24, 0.16);
+  accent-color: var(--accent-primary);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 40px;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 16px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  overflow: hidden;
+}
+
+h1,
+h2,
+h3,
+p,
+dl,
+dd,
+ul {
+  margin: 0;
+}
+
+h1,
+h2,
+h3 {
+  font-size: var(--fs-title);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.3;
+  color: var(--text-primary);
+  text-wrap: balance;
+}
+
+.tabular-nums,
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+
+button:focus-visible,
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

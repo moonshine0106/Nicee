@@ -1,0 +1,10 @@
+.attention-inbox { font-size: var(--fs-sm); }
+.attention-inbox p, .attention-item dl, .attention-item dd { margin: 0; }
+.attention-items { max-height: 22rem; overflow-y: auto; }
+.attention-item { padding: var(--sp-2) 0; overflow-wrap: anywhere; }
+.attention-item + .attention-item { border-top: 1px solid var(--border-hairline); }
+.attention-item summary { cursor: pointer; color: var(--text-primary); }
+.attention-item summary span { display: block; margin-left: var(--sp-4); color: var(--text-secondary); }
+.attention-item dl { margin: var(--sp-2) 0; }
+.attention-item dt { margin-top: var(--sp-2); color: var(--text-secondary); }
+.attention-item dd { color: var(--text-primary); }

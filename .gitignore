@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+!desktop/build/
+!desktop/build/**
+.nice/
+*.db
+*.db-shm
+*.db-wal
+*.log
+!docs/prestudy/sanitized-logs/*.log
