@@ -107,11 +107,8 @@ def _profile_for_provider_and_model(
     for prof, spec in APPROVED_PROFILES.items():
         if spec.provider == provider and spec.native_model == native_model:
             return prof
-    if allow_custom and _VALID_MODEL_ID_RE.match(native_model):
-        if provider == Provider.CODEX:
-            return ModelProfileName.SOL
-        if provider == Provider.ANTIGRAVITY:
-            return ModelProfileName.NEON if stage == 1 else ModelProfileName.HYDROGEN
+    if isinstance(provider, Provider) and _VALID_MODEL_ID_RE.fullmatch(native_model):
+        return ModelProfileName.CUSTOM
     raise ModelPolicyViolationError(
         f"Unapproved or invalid provider/model combination `{provider.value}:{native_model}`."
     )

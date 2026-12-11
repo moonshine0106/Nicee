@@ -759,3 +759,94 @@ def resolve_codex_executable() -> list[str]:
     raise FileNotFoundError(
         "Could not locate native `codex` executable. Install `@openai/codex` or set NICE_CODEX_EXE."
     )
+
+
+def _npm_shim_target(shim: Path, name: str, js_names: set[str]) -> Path | None:
+    """Read a literal npm entry point; never evaluate shell expressions or invoke the wrapper."""
+    import re
+
+    if not shim.is_file() or shim.stat().st_size > 8192:
+        return None
+    if shim.suffix.lower() == ".cmd":
+        grammar = r'\s*@?(?:(node(?:\.exe)?)\s+)?"([^"]+)"\s+%\*\s*'
+        base_prefixes = ("%dp0%\\", "%~dp0")
+    elif shim.suffix.lower() == ".ps1":
+        grammar = r'\s*&\s+(?:(?:"?(node(?:\.exe)?)"?)\s+)?"([^"]+)"\s+\$args\s*'
+        base_prefixes = ("$basedir/", "$basedir\\", "$PSScriptRoot/", "$PSScriptRoot\\")
+    else:
+        return None
+    candidates = set()
+    for line in shim.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        match = re.fullmatch(grammar, line, flags=re.I)
+        if not match:
+            continue
+        node, literal = match.groups()
+        base = next((p for p in base_prefixes if literal.lower().startswith(p.lower())), "")
+        literal = literal[len(base):]
+        if any(ch in literal for ch in '%$!^&|<>;\x00\r\n') or ".." in Path(literal).parts:
+            continue
+        target = Path(literal)
+        if base and not target.is_absolute() and not target.drive and not target.root:
+            target = shim.parent / target
+        elif base or not target.drive or not target.is_absolute() or str(target).startswith("\\\\"):
+            continue
+        if target.name.lower() in (js_names if node else {name+".exe"}) and target.is_file():
+            candidates.add(target.resolve())
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+def resolve_windows_npm_shim(
+    cmd_name: str, *, env_override: str,
+    known_native_relpaths: Sequence[str] = (), known_js_relpaths: Sequence[str] = (),
+) -> list[str]:
+    """Resolve a native command vector, giving an explicit user override precedence."""
+    js_names = {Path(rel).name.lower() for rel in known_js_relpaths}
+
+    def resolve_file(path: Path) -> list[str] | None:
+        if not path.is_file():
+            return None
+        if IS_WINDOWS and path.suffix.lower() in {".cmd", ".ps1"}:
+            target = _npm_shim_target(path, cmd_name, js_names)
+            if target is None:
+                return None
+            path = target
+        if path.suffix.lower() in {".js", ".mjs", ".cjs"}:
+            node = shutil.which("node.exe" if IS_WINDOWS else "node")
+            return [node, str(path.resolve())] if node else None
+        if not IS_WINDOWS or path.suffix.lower() == ".exe":
+            return [str(path.resolve())]
+        return None
+
+    if override := os.environ.get(env_override):
+        if candidate := resolve_file(Path(override)):
+            return candidate
+        raise FileNotFoundError(f"{env_override} does not identify a supported CLI entry point")
+    if IS_WINDOWS:
+        npm = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming") / "npm"
+        paths = [npm / (cmd_name+ext) for ext in (".cmd", ".ps1")]
+        paths.extend(Path(found) for ext in (".cmd", ".ps1") if (found := shutil.which(cmd_name+ext)))
+        for root in dict.fromkeys([npm, *(p.parent for p in paths)]):
+            for relative in (*known_native_relpaths, *known_js_relpaths):
+                if prefix := resolve_file(root / "node_modules" / relative):
+                    return prefix
+        for path in dict.fromkeys(paths):
+            if prefix := resolve_file(path):
+                return prefix
+    found = shutil.which(cmd_name + ".exe" if IS_WINDOWS else cmd_name)
+    if found and (prefix := resolve_file(Path(found))):
+        return prefix
+    raise FileNotFoundError(f"{cmd_name} is not installed; set {env_override} to its executable")
+
+
+def resolve_dsh_executable() -> list[str]:
+    return resolve_windows_npm_shim("dsh", env_override="NICE_DSH_EXE", known_js_relpaths=("@deepseek-ai/dsh/lib/bin.js",))
+
+
+def resolve_opencode_executable() -> list[str]:
+    return resolve_windows_npm_shim("opencode", env_override="NICE_OPENCODE_EXE",
+                                    known_native_relpaths=("@opencode/cli/bin/opencode.exe", "opencode-ai/bin/opencode.exe"))
+
+
+def resolve_claude_executable() -> list[str]:
+    return resolve_windows_npm_shim("claude", env_override="NICE_CLAUDE_EXE",
+                                    known_native_relpaths=("@anthropic-ai/claude-code/bin/claude.exe",))

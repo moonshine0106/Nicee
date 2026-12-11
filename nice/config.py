@@ -10,12 +10,16 @@ from pathlib import Path
 class Provider(StrEnum):
     ANTIGRAVITY = "antigravity"
     CODEX = "codex"
+    DEEPSEEK_HARNESS = "deepseek_harness"
+    OPENCODE = "opencode"
+    CLAUDE_CODE = "claude_code"  # Reserved for the Phase 2 stream-json adapter.
 
 
 class ModelProfileName(StrEnum):
     NEON = "neon"
     HYDROGEN = "hydrogen"
     SOL = "sol"
+    CUSTOM = "custom"  # Explicit desktop selection; never a fallback profile.
 
 
 class PermissionMode(StrEnum):

@@ -48,7 +48,7 @@ class Phase4EGenerationFenceTests(unittest.TestCase):
 
         broker = AsyncMock()
         with (
-            patch("nice.core.workflow_scheduler.AntigravityAdapter", LocalProtocol),
+            patch("nice.core.workflow_scheduler.create_adapter", return_value=LocalProtocol()),
             patch.object(scheduler.approval_broker, "handle_mission_request", broker),
         ):
             result = asyncio.run(scheduler.run_workflow(mission.mission_id))

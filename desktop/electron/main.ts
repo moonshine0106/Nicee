@@ -15,6 +15,7 @@ import type {
   MissionRecoveryRequest,
   MissionSummaryDto,
   ModelSpeechPage,
+  ModelDiscoveryDto,
   PreviewWorkflowRouteRequest,
   PreviewWorkflowRouteResult,
   ProjectPolicyDto,
@@ -422,6 +423,15 @@ function registerIpcHandlers(): void {
     return { cancelled: false, workspace };
   });
 
+  ipcMain.handle("nice:discover-models", async (event, handle: unknown) => {
+    requireAuthorizedSender(event);
+    const repo = workflowRegistry.getWorkspaceRoot(handle);
+    if (!repo) return { ok: false, error: { code: "UNKNOWN_HANDLE", message: "Workspace is not bound." } };
+    const client = ensureWorkflowClient();
+    if (!client) return { ok: false, error: { code: "WORKER_UNAVAILABLE", message: "Worker unavailable." } };
+    const rpc = await client.request<ModelDiscoveryDto>("discover_models", { repo_path: repo });
+    return rpc.ok && rpc.result ? { ok: true, discovery: rpc.result } : { ok: false, error: rpc.error };
+  });
   ipcMain.handle("nice:list-presets", async (event): Promise<MissionPreset[]> => {
     requireAuthorizedSender(event);
     return presetStore ? presetStore.list() : [];
@@ -1061,6 +1071,10 @@ function registerIpcHandlers(): void {
       detail: [
         `任务: ${snap.mission_id} (gen=${snap.owner_generation})`,
         `候选 ID: ${snap.candidate_id}`,
+        ...(snap.same_provider_review ? ["⚠ 单 Provider 同源审阅，并非独立终审。"] : []),
+        ...(snap.diff_truncated ? ["⚠ 只审阅了部分 diff。"] : []),
+        ...(snap.same_provider_review || snap.diff_truncated
+          ? ["仅限人工合并。若尚未查看完整 Diff，可取消并回到候选面板分段查看。"] : []),
         `收据 ID: ${snap.receipt_id}`,
         `绑定快照 SHA: ${snap.binding_snapshot_sha256}`,
         ...(snap.workflow_snapshot_sha256 ? [`冻结工作流 SHA: ${snap.workflow_snapshot_sha256}`] : []),
@@ -1501,6 +1515,13 @@ async function runEmbeddedSmokeCheck(win: BrowserWindow): Promise<void> {
             }
             await new Promise((resolve) => setTimeout(resolve, 40));
           }
+          const cliPanel = document.querySelector(".provider-status");
+          if (!cliPanel || !["DeepSeek Harness", "OpenCode"].every(p => cliPanel.textContent.includes(p)))
+            throw new Error("Provider status panel does not render the Phase 1 providers.");
+          cliPanel.querySelector("summary").click();
+          if (!cliPanel.open || !cliPanel.querySelector("button")?.textContent.includes("重新扫描"))
+            throw new Error("Provider status controls unavailable.");
+          cliPanel.querySelector("summary").click();
           let speechRendered = false;
           if (${JSON.stringify(!app.isPackaged && process.env.NICE_DESKTOP_SMOKE_MODEL_SPEECH === "1")}) {
             const wait = async read => {

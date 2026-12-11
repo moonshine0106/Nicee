@@ -3,6 +3,7 @@ import asyncio
 from dataclasses import replace
 import io
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -58,6 +59,16 @@ class Route1GateTests(unittest.TestCase):
     def _retry(self):
         return asyncio.run(run_candidate_gates(self.store, self.w, self.c, gate_runner=self.sched.gate_runner,
                            expected_repo_root=self.repo, managed_worktree_root=self.root / "wts"))
+
+    def test_local_gate_process_does_not_inherit_model_credentials(self):
+        names = ("DEEPSEEK_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GITHUB_TOKEN",
+                 "NEW_VENDOR_SECRET", "CUSTOM_ACCESS_KEY", "OPENROUTER_BASE_URL", "HTTPS_PROXY")
+        with patch.dict(os.environ, dict.fromkeys(names, "test-only-sentinel")):
+            self._start([sys.executable, "-c",
+                         f"import os; assert not set({names!r}).intersection(os.environ); "
+                         "assert os.environ['NICE_QUALITY_GATE']=='1'"])
+        gates = self.store.list_workflow_candidate_gates(self.c.candidate_id)
+        self.assertTrue(gates and gates[-1].passed)
 
     def test_new_and_old_manual_local_receipt_and_strict_auto_boundary(self):
         old = _git(self.repo, "rev-parse", "HEAD")

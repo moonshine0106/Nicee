@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
 from nice.adapters.antigravity import AntigravityAdapter
 from nice.adapters.codex import CodexAdapter
+from nice.adapters.registry import get_provider_spec, create_adapter
 from nice.config import APPROVED_PROFILES, ModelProfileName, Provider
-from nice.runtime.process import resolve_agy_executable, resolve_codex_executable
+from nice.runtime.process import (resolve_agy_executable, resolve_codex_executable,
+                                  resolve_dsh_executable, resolve_opencode_executable, spawn_managed_process)
 
 
 @dataclass(frozen=True)
@@ -20,6 +24,7 @@ class DiscoveredModelOption:
     default_reasoning: str | None = None
     supported_reasoning_efforts: tuple[str, ...] = ()
     provider: str = ""
+    available: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -36,10 +41,15 @@ class ProviderDiscoveryResult:
     modes: tuple[str, ...] = ()
     capabilities: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
+    installed: bool = True
+    authenticated: bool | None = None
+    status: str = "error"
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["models"] = [m.to_dict() for m in self.models]
+        data["display_name"] = get_provider_spec(self.provider).display_name
+        data["models_available"] = self.ok and any(m.available for m in self.models)
         return data
 
 
@@ -67,6 +77,69 @@ def _extract_acp_option_values(config_options: Any, option_id: str) -> list[dict
     return out
 
 
+def _command_for(provider: Provider) -> list[str]:
+    if provider == Provider.ANTIGRAVITY:
+        return [resolve_agy_executable()]
+    if provider == Provider.CODEX:
+        return resolve_codex_executable()
+    if provider == Provider.DEEPSEEK_HARNESS:
+        return resolve_dsh_executable()
+    if provider == Provider.OPENCODE:
+        return resolve_opencode_executable()
+    raise ValueError(f"Unsupported provider: {provider}")
+
+
+def is_provider_cli_installed(provider: Provider | str) -> bool:
+    try:
+        return bool(_command_for(Provider(provider)))
+    except (ValueError, OSError):
+        return False
+
+
+def _missing(provider: Provider) -> ProviderDiscoveryResult:
+    return ProviderDiscoveryResult(provider.value, False, "unknown", "", installed=False,
+                                   authenticated=False, status="not_installed", error="CLI is not installed.")
+
+
+def _failed_probe(provider, version, executable, exc):
+    # Show failure class, not raw stderr/account details from an external CLI.
+    needs_auth = any(k in str(exc).lower() for k in (
+        "authentication required", "not authenticated", "not logged in", "missing_credential",
+        "missing credential", "invalid_credential"))
+    return ProviderDiscoveryResult(provider.value, False, version, executable,
+                                   status="auth_required" if needs_auth else "probe_failed",
+                                   authenticated=False if needs_auth else None,
+                                   error="Sign in or configure the CLI credential." if needs_auth else
+                                         "CLI capability probe failed (" + type(exc).__name__ + ").")
+
+
+async def _cli_text(argv, cwd, timeout_s, limit=256 * 1024, *, json_document=False):
+    # Job-bound even for version/auth/metadata queries: no input, no model turn.
+    child = await spawn_managed_process(argv, cwd=cwd, stdin=asyncio.subprocess.DEVNULL,
+                                        stderr=asyncio.subprocess.DEVNULL)
+    try:
+        assert child.stdout is not None
+        output = bytearray()
+        async with asyncio.timeout(timeout_s):
+            while chunk := await child.stdout.read(min(65536, limit + 1 - len(output))):
+                output.extend(chunk)
+                if len(output) > limit:
+                    return None
+                if json_document:
+                    # OpenCode on Windows may keep its standalone server alive after emitting the
+                    # entire JSON reply. Reap our own job as soon as that document is complete.
+                    try:
+                        json.loads(output)
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                    return output.decode("utf-8")
+            if await child.wait() == 0:
+                return output.decode("utf-8", errors="replace").strip()
+        return None
+    finally:
+        await child.shutdown(grace_s=0)
+
+
 async def discover_antigravity_models(
     cwd: Path | str,
     *,
@@ -77,6 +150,8 @@ async def discover_antigravity_models(
     work_cwd = Path(cwd).resolve()
     cli_ver = "unknown"
     exe_str = " ".join(custom_argv) if custom_argv else ""
+    if custom_argv is None and not is_provider_cli_installed(Provider.ANTIGRAVITY):
+        return _missing(Provider.ANTIGRAVITY)
     adapter = AntigravityAdapter(
         cwd=work_cwd,
         argv=custom_argv,
@@ -85,14 +160,7 @@ async def discover_antigravity_models(
     try:
         if custom_argv is None:
             exe_str = resolve_agy_executable()
-            ver_proc = await asyncio.create_subprocess_exec(
-                exe_str,
-                "--version",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            out, _ = await asyncio.wait_for(ver_proc.communicate(), timeout=min(timeout_s, 10.0))
-            cli_ver = out.decode("utf-8", errors="replace").strip() or "unknown"
+            cli_ver = await _cli_text([exe_str, "--version"], work_cwd, min(timeout_s, 10.0), 4096) or "unknown"
 
         await adapter.start()
         assert adapter._transport is not None
@@ -133,6 +201,7 @@ async def discover_antigravity_models(
         return ProviderDiscoveryResult(
             provider=Provider.ANTIGRAVITY.value,
             ok=len(models) > 0,
+            status="ready" if models else "no_models",
             cli_version=cli_ver,
             executable=exe_str,
             models=models,
@@ -142,13 +211,7 @@ async def discover_antigravity_models(
             error=None if models else "Antigravity session/new returned no model configOptions.",
         )
     except Exception as exc:
-        return ProviderDiscoveryResult(
-            provider=Provider.ANTIGRAVITY.value,
-            ok=False,
-            cli_version=cli_ver,
-            executable=exe_str,
-            error=str(exc),
-        )
+        return _failed_probe(Provider.ANTIGRAVITY, cli_ver, exe_str, exc)
     finally:
         await adapter.close(grace_s=0.3)
 
@@ -163,6 +226,8 @@ async def discover_codex_models(
     work_cwd = Path(cwd).resolve()
     cli_ver = "unknown"
     exe_str = " ".join(custom_argv) if custom_argv else ""
+    if custom_argv is None and not is_provider_cli_installed(Provider.CODEX):
+        return _missing(Provider.CODEX)
     adapter = CodexAdapter(
         cwd=work_cwd,
         argv=custom_argv,
@@ -172,14 +237,7 @@ async def discover_codex_models(
         if custom_argv is None:
             codex_argv = resolve_codex_executable()
             exe_str = " ".join(codex_argv)
-            ver_proc = await asyncio.create_subprocess_exec(
-                *codex_argv,
-                "--version",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            out, _ = await asyncio.wait_for(ver_proc.communicate(), timeout=min(timeout_s, 10.0))
-            cli_ver = out.decode("utf-8", errors="replace").strip() or "unknown"
+            cli_ver = await _cli_text([*codex_argv, "--version"], work_cwd, min(timeout_s, 10.0), 4096) or "unknown"
 
         await adapter.start()
         assert adapter._transport is not None
@@ -218,6 +276,7 @@ async def discover_codex_models(
         return ProviderDiscoveryResult(
             provider=Provider.CODEX.value,
             ok=len(models) > 0,
+            status="ready" if models else "no_models",
             cli_version=cli_ver,
             executable=exe_str,
             models=tuple(models),
@@ -226,30 +285,141 @@ async def discover_codex_models(
             error=None if models else "Codex model/list returned no models.",
         )
     except Exception as exc:
-        return ProviderDiscoveryResult(
-            provider=Provider.CODEX.value,
-            ok=False,
-            cli_version=cli_ver,
-            executable=exe_str,
-            error=str(exc),
-        )
+        return _failed_probe(Provider.CODEX, cli_ver, exe_str, exc)
     finally:
         await adapter.close(grace_s=0.3)
 
 
+
+def _opencode_connections(raw: str | None) -> set[str] | None:
+    """Read only integration ids with credential metadata, never auth export or credential files."""
+    try:
+        body = json.loads(raw) if raw else None
+    except ValueError:
+        return None
+    rows = body.get("integrations") if isinstance(body, dict) else body
+    if not isinstance(rows, list):
+        return None
+    connected: set[str] = set()
+    for item in rows:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            return None
+        connections = item.get("connections")
+        if not isinstance(connections, list):
+            return None
+        if any(isinstance(c, dict) and c.get("type") == "credential" and c.get("id") for c in connections):
+            connected.add(item["id"])
+    return connected
+
+
+async def _discover_simple(provider, cwd, *, custom_argv=None, timeout_s=22.0):
+    work_cwd = Path(cwd).resolve()
+    try:
+        cmd = list(custom_argv) if custom_argv is not None else _command_for(provider)
+    except FileNotFoundError:
+        return _missing(provider)
+    adapter = create_adapter(provider, cwd=work_cwd, custom_argv=custom_argv, rpc_timeout_s=timeout_s)
+    async def cli_version_probe():
+        if custom_argv is not None:
+            return None
+        try:
+            return await _cli_text([*cmd, "--version"], work_cwd, min(timeout_s, 8.0), 4096)
+        except (OSError, TimeoutError):
+            return None
+    # An ACP agentInfo.version can describe the plugin version rather than the CLI distribution.
+    version_probe = asyncio.create_task(cli_version_probe())
+    cli_version = "unknown"
+    # A custom argv is a complete ACP command, not necessarily this CLI's command prefix.
+    auth_probe = None
+    if provider == Provider.OPENCODE and custom_argv is None:
+        auth_probe = asyncio.create_task(_cli_text([*cmd, "auth", "list", "--format", "json", "--standalone"],
+                                                  work_cwd, min(timeout_s, 8.0), json_document=True))
+    try:
+        data = await adapter.discover_catalog(work_cwd)
+        provider_id = provider.value
+        cli_version = await version_probe or data.get("version") or "unknown"
+        levels = tuple(data.get("reasoning_levels") or ())
+        raw_models = data.get("models") or []
+        current = data.get("current_model") or ""
+        ready_routes: set[str] = set()
+        auth: bool | None = None
+        if provider == Provider.DEEPSEEK_HARNESS:
+            # DSH's fresh session/new must resolve the selected route. Its official/account
+            # adapters require a credential for resolveModel(), unlike a static model list.
+            route = current.partition("/")[0]
+            if (route in {"deepseek-official", "deepseek-account"}
+                    and any(m.get("id") == current for m in raw_models)):
+                auth = True
+                ready_routes.add(route)
+        else:
+            try:
+                connected = _opencode_connections(await auth_probe) if auth_probe is not None else None
+            except (TimeoutError, OSError):
+                connected = None
+            if connected is not None:
+                ready_routes.update(connected)
+                auth = bool(connected)
+            if not raw_models and custom_argv is None:
+                # This command lists a static catalog too. Its output never authenticates a route.
+                try:
+                    listing = await _cli_text([*cmd, "models", "--standalone"], work_cwd, min(4.0, timeout_s))
+                except (TimeoutError, OSError):
+                    listing = None
+                raw_models = [{"id": line, "label": line} for line in dict.fromkeys((listing or "").splitlines())
+                              if re.fullmatch(r"[\w.-]+/[\w./:@+-]{1,150}", line, flags=re.ASCII)]
+        models = tuple(
+            DiscoveredModelOption(id=m["id"], display_name=m.get("label") or m["id"],
+                                  supported_reasoning_efforts=levels if m["id"] == current else (),
+                                  provider=provider_id, available=m["id"].partition("/")[0] in ready_routes)
+            for m in raw_models
+        )
+        ok = any(m.available for m in models)
+        status = ("ready" if ok else "auth_required" if auth is False else "no_models" if not models
+                  else "auth_unknown" if auth is None else "no_models")
+        message = {"ready": None, "auth_required": "No connected account; use /connect in OpenCode.",
+                   "no_models": "No models were found for a verified configured route.",
+                   "auth_unknown": "Model catalog found; credentials for these routes have not been confirmed."}[status]
+        return ProviderDiscoveryResult(provider_id, ok, cli_version, " ".join(cmd), models=models,
+                                      reasoning_options=levels, modes=tuple(data.get("modes") or ()),
+                                      status=status, authenticated=auth, error=message)
+    except Exception as exc:
+        cli_version = await version_probe or cli_version
+        return _failed_probe(provider, cli_version, " ".join(cmd), exc)
+    finally:
+        pending = [version_probe] + ([auth_probe] if auth_probe is not None else [])
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        await adapter.close(grace_s=0.1)
+
+
+async def discover_dsh_models(cwd, *, custom_argv=None, timeout_s=22.0):
+    return await _discover_simple(Provider.DEEPSEEK_HARNESS, cwd, custom_argv=custom_argv, timeout_s=timeout_s)
+
+
+async def discover_opencode_models(cwd, *, custom_argv=None, timeout_s=22.0):
+    return await _discover_simple(Provider.OPENCODE, cwd, custom_argv=custom_argv, timeout_s=timeout_s)
+
+
 async def discover_provider_capabilities(
-    cwd: Path | str,
-    *,
-    agy_argv: Sequence[str] | None = None,
-    codex_argv: Sequence[str] | None = None,
-    timeout_s: float = 15.0,
+    cwd: Path | str, *, agy_argv: Sequence[str] | None = None, codex_argv: Sequence[str] | None = None,
+    dsh_argv: Sequence[str] | None = None, opencode_argv: Sequence[str] | None = None,
+    timeout_s: float = 25.0,
 ) -> dict[str, Any]:
-    """Discover both Antigravity and Codex capabilities without touching SQLite stores."""
-    agy_res, codex_res = await asyncio.gather(
-        discover_antigravity_models(cwd, custom_argv=agy_argv, timeout_s=timeout_s),
-        discover_codex_models(cwd, custom_argv=codex_argv, timeout_s=timeout_s),
-    )
-    return {
-        "antigravity": agy_res.to_dict(),
-        "codex": codex_res.to_dict(),
-    }
+    """Independently bounded probes. One slow CLI must not discard successful peers."""
+    budget = min(timeout_s, 25.0) * 0.90
+    async def probe(provider, discover, argv):
+        try:
+            result = await asyncio.wait_for(discover(cwd, custom_argv=argv, timeout_s=budget), budget)
+        except Exception as exc:
+            result = ProviderDiscoveryResult(provider.value, False, "unknown", "",
+                                             status="probe_failed", error="CLI probe failed (" + type(exc).__name__ + ").")
+        return provider.value, result.to_dict()
+    return dict(await asyncio.gather(*(
+        probe(*args) for args in (
+            (Provider.ANTIGRAVITY, discover_antigravity_models, agy_argv),
+            (Provider.CODEX, discover_codex_models, codex_argv),
+            (Provider.DEEPSEEK_HARNESS, discover_dsh_models, dsh_argv),
+            (Provider.OPENCODE, discover_opencode_models, opencode_argv),
+        )
+    )))

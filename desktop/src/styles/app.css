@@ -2487,3 +2487,12 @@ dialog.nice-modal-dialog::backdrop {
   align-items: center;
   gap: var(--sp-2);
 }
+
+.provider-status { position: relative; -webkit-app-region: no-drag; }
+.provider-status summary { cursor: pointer; font-size: 13px; }
+.provider-status-panel { position: absolute; z-index: 40; right: 0; min-width: 290px; padding: 14px;
+  border: 1px solid #ccc; border-radius: 10px; background: var(--bg-surface); box-shadow: 0 8px 20px #0002; }
+.provider-status-row { margin-bottom: 10px; font-size: 13px; }
+.provider-status-row small { display: block; overflow-wrap: anywhere; }
+.provider-warning { background: var(--status-warn-soft); color: var(--status-warn); border-left: 3px solid currentColor;
+  padding: 8px 12px; margin: 8px 0; font-size: 13px; }

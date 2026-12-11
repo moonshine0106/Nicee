@@ -13,7 +13,7 @@ import time
 from typing import Any, Awaitable, Callable, Sequence
 import uuid
 
-from nice.adapters.antigravity import AntigravityAdapter
+from nice.adapters.registry import ACTIVE_PROVIDERS, create_adapter, get_provider_spec
 from nice.adapters.base import (
     AdapterApprovalDecision,
     AdapterApprovalRequest,
@@ -25,7 +25,6 @@ from nice.adapters.base import (
     TurnResult,
     classify_provider_error,
 )
-from nice.adapters.codex import CodexAdapter
 from nice.config import (
     DEFAULT_PROTECTED_PATH_PATTERNS,
     DEFAULT_TURN_TIMEOUT_S,
@@ -40,7 +39,6 @@ from nice.core.workflow_policy import (
     _parse_final_review_json,
     _profile_for_provider_and_model,
     _verify_fixed_sha_full_diff_read,
-    compute_policy_json,
 )
 from nice.core.models import (
     MissionRecord,
@@ -76,10 +74,7 @@ from nice.core.workspace import (
 )
 
 
-SUPPORTED_WORKFLOW_PROVIDERS: tuple[str, ...] = (
-    Provider.ANTIGRAVITY.value,
-    Provider.CODEX.value,
-)
+SUPPORTED_WORKFLOW_PROVIDERS = tuple(p.value for p in ACTIVE_PROVIDERS)
 
 
 @dataclass(frozen=True)
@@ -231,11 +226,49 @@ def compute_candidate_binding_snapshot_sha256(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def frozen_manual_review_provider(wf_run: WorkflowRunRecord) -> str | None:
+    """Only a single-provider route explicitly frozen by the worker gets this fallback."""
+    try:
+        snapshot = json.loads(wf_run.snapshot_json or "{}")
+    except (TypeError, ValueError):
+        return None
+    provider = snapshot.get("manual_review_provider") if isinstance(snapshot, dict) else None
+    return provider if provider in SUPPORTED_WORKFLOW_PROVIDERS else None
+
+
+def candidate_review_contributors(cand: WorkflowCandidateRecord) -> tuple[str, ...]:
+    """Unknown contributor provenance must never count as independent review."""
+    try:
+        names = json.loads(cand.contributing_providers_json)
+    except (TypeError, ValueError):
+        return ()
+    if not isinstance(names, list) or any(name not in SUPPORTED_WORKFLOW_PROVIDERS for name in names):
+        return ()
+    return tuple(names)
+
+
+def candidate_review_warnings(
+    cand: WorkflowCandidateRecord, review: WorkflowCandidateReviewRecord, receipt: ReviewReceipt | None,
+) -> dict[str, bool]:
+    """Derive warnings from the bound reviewer, contributors and actual review coverage."""
+    return {
+        "same_provider_review": review.reviewer_provider in candidate_review_contributors(cand),
+        "diff_truncated": bool(receipt and receipt.diff_truncated and not (
+            receipt.full_diff_reviewed and review.full_diff_reviewed
+            and receipt.review_run_id.startswith("wfrev_full_")
+            and review.reviewer_provider == Provider.CODEX.value
+        )),
+    }
+
+
 def compute_eligible_reviewer_providers(
     contributing_providers: Sequence[str],
     *,
     is_high_risk: bool,
+    manual_review_provider: str | None = None,
 ) -> tuple[str, ...]:
+    if manual_review_provider in SUPPORTED_WORKFLOW_PROVIDERS:
+        return (manual_review_provider,)
     if not is_high_risk:
         return SUPPORTED_WORKFLOW_PROVIDERS
     contributors = {str(p).strip() for p in contributing_providers if str(p).strip()}
@@ -1210,12 +1243,13 @@ async def run_candidate_review(
     lock_context: LockContext | None = None,
     agy_custom_argv: Sequence[str] | None = None,
     codex_custom_argv: Sequence[str] | None = None,
+    custom_argv_by_provider: dict[str, Sequence[str]] | None = None,
     review_executor: CandidateReviewExecutor | None = None,
     approval_handler: Callable[[AdapterApprovalRequest], Awaitable[AdapterApprovalDecision]] | None = None,
     budget_manager: BudgetManager | None = None,
     timeout_s: float = DEFAULT_TURN_TIMEOUT_S,
 ) -> WorkflowCandidateReviewRecord:
-    """Execute independent READ-ONLY L3 code review over `target_base..candidate_head` and mint formal receipt."""
+    """Review a fixed SHA range read-only; persist independently verifiable coverage and reviewer identity."""
     cand = store.get_workflow_candidate(candidate_id)
     if cand is None or cand.mission_id != mission.mission_id:
         raise MissionError("CANDIDATE_NOT_FOUND", f"Candidate `{candidate_id}` not found.")
@@ -1235,12 +1269,14 @@ async def run_candidate_review(
         require_sandboxed_gates=require_sandboxed_gates,
     )
 
-    try:
-        contributing = json.loads(cand.contributing_providers_json or "[]")
-    except Exception:
-        contributing = []
+    contributing = candidate_review_contributors(cand)
+    if not contributing:
+        raise MissionError("MISSING_CANDIDATE_PROVENANCE", "Cannot establish contributing provider(s).")
     effective_high_risk = bool(cand.is_high_risk or is_workflow_run_high_risk(wf_run))
-    eligible = compute_eligible_reviewer_providers(contributing, is_high_risk=effective_high_risk)
+    manual_provider = frozen_manual_review_provider(wf_run)
+    eligible = compute_eligible_reviewer_providers(
+        contributing, is_high_risk=effective_high_risk, manual_review_provider=manual_provider,
+    )
     if reviewer_provider not in eligible:
         raise MissionError(
             "INDEPENDENT_REVIEWER_UNAVAILABLE",
@@ -1267,10 +1303,11 @@ async def run_candidate_review(
     diff_bundle = await asyncio.to_thread(
         compute_commit_diff, repo_root, cand.target_base_commit_sha, cand.candidate_head_sha
     )
-    if diff_bundle.diff_truncated and reviewer_provider == Provider.ANTIGRAVITY.value and review_executor is None:
+    allow_partial = diff_bundle.diff_truncated and reviewer_provider == manual_provider
+    if diff_bundle.diff_truncated and reviewer_provider != Provider.CODEX.value and not allow_partial:
         raise MissionError(
             "TRUNCATED_DIFF_UNVERIFIABLE_BY_PROVIDER",
-            "Diff exceeds inline threshold and Antigravity cannot verify full diff read proofs; select Codex reviewer.",
+            "Diff exceeds the inline limit; select a reviewer capable of proving a complete fixed-SHA read.",
         )
 
     binding_sha = compute_candidate_binding_snapshot_sha256(
@@ -1285,6 +1322,10 @@ async def run_candidate_review(
     )
 
     prov_enum = Provider(reviewer_provider)
+    capabilities = get_provider_spec(prov_enum).capabilities
+    argv = (custom_argv_by_provider or {}).get(reviewer_provider)
+    if argv is None:
+        argv = {Provider.CODEX: codex_custom_argv, Provider.ANTIGRAVITY: agy_custom_argv}.get(prov_enum)
     profile = _profile_for_provider_and_model(prov_enum, reviewer_model)
     policy = StagePolicySpec(
         stage=4,
@@ -1348,13 +1389,13 @@ async def run_candidate_review(
             native_model=reviewer_model,
             is_final_review=True,
             eligible_review_providers=eligible,
-            diff_truncated_requires_codex=diff_bundle.diff_truncated,
+            diff_truncated_requires_codex=diff_bundle.diff_truncated and not allow_partial,
         )
         # P1-2: Formal candidate review shares the same controlled refresh path when Codex quota/cooldown elapsed
         if (
             not budget_decision.allowed
             and budget_decision.requires_quota_refresh
-            and reviewer_provider == Provider.CODEX.value
+            and capabilities.supports_quota_probe
             and review_executor is None
         ):
             refresh_started_at = utc_now_iso()
@@ -1363,7 +1404,7 @@ async def run_candidate_review(
                 account_id=(budget_decision.snapshot.account_id if budget_decision.snapshot is not None else None) or None,
                 limit_id=(budget_decision.snapshot.limit_id if budget_decision.snapshot is not None else None) or None,
             )
-            ref_adapter = CodexAdapter(cwd=Path(cand.worktree_path).resolve(), argv=codex_custom_argv)
+            ref_adapter = create_adapter(prov_enum, cwd=Path(cand.worktree_path).resolve(), custom_argv=argv)
             try:
                 ref_snaps = await ref_adapter.read_rate_limits(timeout_s=5.0)
                 for s in ref_snaps:
@@ -1401,7 +1442,7 @@ async def run_candidate_review(
                     native_model=reviewer_model,
                     is_final_review=True,
                     eligible_review_providers=eligible,
-                    diff_truncated_requires_codex=diff_bundle.diff_truncated,
+                    diff_truncated_requires_codex=diff_bundle.diff_truncated and not allow_partial,
                 )
         if not budget_decision.allowed:
             err_code = (
@@ -1503,27 +1544,21 @@ async def run_candidate_review(
                     pass
 
             wt_path = Path(cand.worktree_path).resolve()
-            adapter: AntigravityAdapter | CodexAdapter = (
-                AntigravityAdapter(cwd=wt_path, argv=agy_custom_argv)
-                if prov_enum == Provider.ANTIGRAVITY
-                else CodexAdapter(
-                    cwd=wt_path,
-                    argv=codex_custom_argv,
-                    on_rate_limits_updated=_record_review_quota_snapshots,
-                )
+            adapter = create_adapter(
+                prov_enum, cwd=wt_path, custom_argv=argv, on_rate_limits_updated=_record_review_quota_snapshots,
             )
             prompt = (
-                f"Perform independent READ-ONLY code review for workflow candidate {cand.candidate_id}.\n"
+                f"Perform READ-ONLY code review for workflow candidate {cand.candidate_id}.\n"
                 f"Mission Goal: {mission.goal}\n"
                 f"Base: {cand.target_base_commit_sha}\nHead: {cand.candidate_head_sha}\n"
                 f"Target `{mission.target_branch}` HEAD: {target_sha_at_review}\n"
                 f"Complete diff SHA-256: {diff_bundle.diff_sha256}\n"
                 f"Diff truncated: {diff_bundle.diff_truncated}\n"
                 + (
-                    f"Run `git diff --no-color --no-ext-diff --no-textconv {cand.target_base_commit_sha} {cand.candidate_head_sha}` to inspect complete diff.\n"
-                    if diff_bundle.diff_truncated
-                    else f"Diff:\n{diff_bundle.unified_diff}\n"
-                )
+                    "Partial inline diff (human confirmation required unless full fixed-SHA read is proven):\n"
+                    if diff_bundle.diff_truncated else "Diff:\n"
+                ) + diff_bundle.unified_diff + "\n"
+                + ("For a partial-only pass, set full_diff_reviewed to false.\n" if allow_partial else "")
                 + 'Respond ONLY with JSON: {"verdict":"REVIEW_PASS|REVIEW_FAIL|REVIEW_BLOCK","approved":true,"blocking_issues":[],"reviewed_base_sha":"...","reviewed_head_sha":"...","full_diff_reviewed":true}'
             )
 
@@ -1544,12 +1579,12 @@ async def run_candidate_review(
                     "reasoning_level": reasoning_level,
                     "permission_mode": PermissionMode.READ_ONLY,
                     "stage_policy": policy,
-                    "require_protocol_evidence": True,
+                    "require_protocol_evidence": prov_enum in (Provider.CODEX, Provider.ANTIGRAVITY),
                 }
-                if isinstance(adapter, AntigravityAdapter):
+                if prov_enum == Provider.ANTIGRAVITY:
                     open_kwargs["expected_repo_root"] = repo_root
                 handle = await adapter.open_session(**open_kwargs)
-                if isinstance(adapter, CodexAdapter):
+                if capabilities.supports_quota_probe:
                     fresh_snaps: list[ProviderQuotaSnapshotRecord] = []
                     try:
                         fresh_snaps = await adapter.read_rate_limits(timeout_s=5.0)
@@ -1614,7 +1649,7 @@ async def run_candidate_review(
                         error_category=turn_res.error_code or err_cat,
                         raw_message=turn_res.error or "",
                     )
-                if turn_res.status != "completed" or turn_res.output_incomplete:
+                if turn_res.status != "completed" or turn_res.output_incomplete or turn_res.error:
                     raise MissionError(
                         "INCOMPLETE_REVIEW_TURN",
                         f"Candidate review turn incomplete: {turn_res.error or turn_res.status}",
@@ -1625,13 +1660,6 @@ async def run_candidate_review(
                     expected_base_sha=cand.target_base_commit_sha,
                     expected_head_sha=cand.candidate_head_sha,
                 )
-                if diff_bundle.diff_truncated and parsed["approved"]:
-                    ok_full, why_full = _verify_fixed_sha_full_diff_read(turn_events, diff_bundle=diff_bundle)
-                    if not ok_full:
-                        parsed["verdict"] = "REVIEW_BLOCK"
-                        parsed["approved"] = False
-                        parsed["blocking_issues"] = [f"Full diff proof missing: {why_full}"]
-                        parsed["full_diff_reviewed"] = False
             finally:
                 try:
                     await adapter.close(grace_s=0.3)
@@ -1647,23 +1675,28 @@ async def run_candidate_review(
             except Exception:
                 pass
 
+    full_reviewed = bool(parsed["approved"] and parsed["full_diff_reviewed"])
+    if parsed["approved"] and diff_bundle.diff_truncated:
+        proven = False
+        if reviewer_provider == Provider.CODEX.value and review_executor is None:
+            proven, proof_reason = _verify_fixed_sha_full_diff_read(turn_events, diff_bundle=diff_bundle)
+            if not proven and not allow_partial:
+                parsed.update(verdict="REVIEW_BLOCK", approved=False,
+                              blocking_issues=[f"Full diff proof missing: {proof_reason}"])
+        full_reviewed = full_reviewed and proven
+    if parsed["approved"] and (not diff_bundle.diff_complete or not (full_reviewed or allow_partial)):
+        raise MissionError("FORMAL_REVIEW_REQUIRED", "A complete fixed-SHA diff review is required.")
     verdict_norm = "approved" if parsed["approved"] else (
         "needs_human" if parsed["verdict"] == "REVIEW_BLOCK" else "changes_requested"
     )
-    if parsed["approved"] and (
-        not diff_bundle.diff_complete or not parsed["full_diff_reviewed"]
-        or (diff_bundle.diff_truncated and review_executor is not None)
-    ):
-        raise MissionError("FORMAL_REVIEW_REQUIRED", "候选需要完整 diff 的审阅凭证。")
-
-    full_reviewed = bool(parsed["full_diff_reviewed"]) and parsed["approved"]
+    review_prefix = ("wfrev_full_" if full_reviewed else "wfrev_partial_") if diff_bundle.diff_truncated else "wfrev_"
     receipt_id = f"rcpt_{uuid.uuid4().hex[:12]}"
     task_id = f"wfc_{cand.candidate_id}"
 
     receipt = ReviewReceipt(
         receipt_id=receipt_id,
         task_id=task_id,
-        review_run_id=f"wfrev_full_{uuid.uuid4().hex[:8]}" if diff_bundle.diff_truncated else f"wfrev_{uuid.uuid4().hex[:8]}",
+        review_run_id=f"{review_prefix}{uuid.uuid4().hex[:8]}",
         handoff_id=f"wfh_{cand.candidate_id}",
         base_commit_sha=cand.target_base_commit_sha,
         candidate_head_sha=cand.candidate_head_sha,
@@ -1696,7 +1729,10 @@ async def run_candidate_review(
         gate_receipt_ids_sha256=gate_ids_sha,
         reviewer_provider=reviewer_provider,
         reviewer_model=reviewer_model,
-        reviewer_spec_json=compute_policy_json(policy),
+        reviewer_spec_json=json.dumps({
+            **policy.to_dict(), "same_provider_review": reviewer_provider in contributing,
+            "diff_truncated": diff_bundle.diff_truncated and not full_reviewed,
+        }, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
         verdict=verdict_norm,
         full_diff_reviewed=full_reviewed,
         status="valid",

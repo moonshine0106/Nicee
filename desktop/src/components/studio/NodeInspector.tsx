@@ -13,7 +13,8 @@ import type {
   WorkflowNodeDto,
   WorkflowValidationResult,
 } from "../../shared/types";
-import { MODEL_ID_RE } from "../../shared/types";
+import { firstModelForProvider } from "../../shared/providerModels";
+import { MODEL_ID_RE, ACTIVE_PROVIDERS, providerLabel } from "../../shared/types";
 import { NiceIcon } from "../ui/NiceIcon";
 import { NODE_KIND_ICON, NODE_KIND_LABEL } from "./WorkflowCanvas";
 
@@ -153,21 +154,20 @@ export function NodeInspector({
               value={selectedNode.model.provider}
               onChange={(e) => {
                 const provider = e.target.value as ModelProvider;
-                const first = catalog.find((item) => item.provider === provider) ?? catalog[0];
+                const first = firstModelForProvider(catalog, provider);
                 setCustomInvalid(false);
                 onUpdateNode(selectedNode.node_id, (node) => ({
                   ...node,
                   model: {
                     provider,
-                    native_model: first?.native_model ?? (provider === "codex" ? "gpt-6.2-sol" : "gemini-4-hydrogen"),
+                    native_model: first?.native_model ?? "",
                     reasoning_level: first?.supported_reasoning_levels[0] ?? "medium",
-                    is_custom: false,
+                    is_custom: !first,
                   },
                 }));
               }}
             >
-              <option value="antigravity">Antigravity</option>
-              <option value="codex">Codex</option>
+              {ACTIVE_PROVIDERS.map(p => <option key={p} value={p}>{providerLabel(p)}</option>)}
             </select>
 
             <label htmlFor={`${baseId}-reasoning`} className="visually-hidden">

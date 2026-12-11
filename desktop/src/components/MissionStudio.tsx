@@ -28,6 +28,7 @@ interface MissionStudioProps {
     workflow: WorkflowGraphDto;
   }) => Promise<boolean>;
   onDeletePreset: (presetId: string) => Promise<void>;
+  onApplySuggestedModels: () => void;
   onStageModelChange: (stageId: StageId, selection: StageModelSelection) => void;
   onGoalChange: (goal: string) => void;
   onPauseAfterPlanChange: (checked: boolean) => void;
@@ -50,6 +51,7 @@ export function MissionStudio({
   onSavePreset,
   onSaveWorkflowPreset,
   onDeletePreset,
+  onApplySuggestedModels,
   onStageModelChange,
   onGoalChange,
   onPauseAfterPlanChange,
@@ -68,9 +70,7 @@ export function MissionStudio({
   const [isEditingWorkflow, setIsEditingWorkflow] = useState(false);
 
   const catalog =
-    studio.workspace && studio.workspace.models_catalog.length > 0
-      ? studio.workspace.models_catalog
-      : FALLBACK_MODEL_CATALOG;
+    studio.workspace?.models_catalog ?? FALLBACK_MODEL_CATALOG;
 
   const activePreset = studio.presets.find((p) => p.preset_id === studio.selectedPresetId) ?? null;
   const activeMission = studio.activeMissionDetail;
@@ -183,6 +183,7 @@ export function MissionStudio({
             canLaunch={canLaunch}
             phaseBRunnable={runnableStatus.runnable}
             phaseBReason={runnableStatus.reason}
+            onApplySuggestedModels={onApplySuggestedModels}
             onStageModelChange={onStageModelChange}
             onOpenWorkflowEditor={() => setIsEditingWorkflow(true)}
             onGoalChange={onGoalChange}

@@ -102,6 +102,7 @@ function main(): void {
       const l2Smoke = execFileSync(electronBin, [path.join(DESKTOP_ROOT, "tests", "l2-gates-smoke.cjs")],
         { cwd: DESKTOP_ROOT, encoding: "utf8", timeout: 30000 });
       assert.match(l2Smoke, /L2_GATES_SMOKE_PASS/);
+      assert.match(l2Smoke, /PROVIDER_UI_SMOKE_PASS/);
     }
     console.log("ELECTRON_SMOKE_PASS:", JSON.stringify({ studio: parsed, m2: m2Parsed, packaged: Boolean(packagedExe) }));
   } finally {

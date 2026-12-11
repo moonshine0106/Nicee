@@ -27,18 +27,10 @@ from nice.core.models import QualityGateResult
 from nice.core.workspace import capture_git_snapshot, verify_isolated_workspace
 from nice.runtime.process import IS_WINDOWS, resolve_codex_executable, spawn_managed_process
 
-_PROXY_ENV_KEYS = frozenset(
-    {
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "no_proxy",
-    }
-)
+_L2_RUNTIME_ENV_KEYS = {"PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE",
+    "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+    "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+    "LANG", "TZ", "VIRTUAL_ENV", "PYTHONUTF8", "NUMBER_OF_PROCESSORS", "OS", "LC_ALL", "LC_CTYPE", "LC_MESSAGES"}
 
 _NET_CATEGORY_TO_PROFILE = {
     0: "Public",
@@ -457,7 +449,9 @@ class QualityGateRunner:
         gate_tmp = Path(tempfile.mkdtemp(prefix="nice_gate_tmp_"))
         if sandbox_enforced:
             _grant_user_cleanup_acl(gate_tmp)
-        env = {k: v for k, v in os.environ.items() if k not in _PROXY_ENV_KEYS}
+        # Candidate commands must not inherit provider keys/tokens or credential-bearing URLs.
+        # A small allowlist also covers newly named secrets, without breaking tool lookup.
+        env = {k: v for k, v in os.environ.items() if k.upper() in _L2_RUNTIME_ENV_KEYS}
         env["TEMP"] = str(gate_tmp)
         env["TMP"] = str(gate_tmp)
         env["PYTHONDONTWRITEBYTECODE"] = "1"

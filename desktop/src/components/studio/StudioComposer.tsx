@@ -1,7 +1,8 @@
 import { useMemo, useState } from "react";
 import { Add, Play, Sliders, Trash } from "reicon-react";
 import type { ModelCatalogEntry, ModelProvider, StageId, StageModelSelection } from "../../shared/types";
-import { MODEL_ID_RE } from "../../shared/types";
+import { firstModelForProvider, missingModel, suggestModel } from "../../shared/providerModels";
+import { MODEL_ID_RE, ACTIVE_PROVIDERS, providerLabel } from "../../shared/types";
 import { analyzeWorkflowAdvisories, isStandardFourStageGraph } from "../../shared/workflowGraph";
 import type { MissionStudioState } from "../../state/missionState";
 import { NiceIcon } from "../ui/NiceIcon";
@@ -26,6 +27,7 @@ interface StudioComposerProps {
   canLaunch: boolean;
   phaseBRunnable: boolean;
   phaseBReason: string | null;
+  onApplySuggestedModels: () => void;
   onStageModelChange: (stageId: StageId, selection: StageModelSelection) => void;
   onOpenWorkflowEditor: () => void;
   onGoalChange: (goal: string) => void;
@@ -51,6 +53,7 @@ export function StudioComposer({
   canLaunch,
   phaseBRunnable,
   phaseBReason,
+  onApplySuggestedModels,
   onStageModelChange,
   onOpenWorkflowEditor,
   onGoalChange,
@@ -73,16 +76,20 @@ export function StudioComposer({
     [studio.activeWorkflow],
   );
 
+  const replacements = !studio.workspace || studio.workflowSource !== "manual" ? [] :
+    studio.activeWorkflow.nodes.filter(n => missingModel(catalog, n.model)).map(n => ({
+      node: n, suggested: suggestModel(catalog, n.model, n.kind === "review"),
+    }));
   const handleProviderChange = (stageId: StageId, provider: ModelProvider) => {
-    const firstMatch = catalog.find((entry) => entry.provider === provider) ?? catalog[0];
-    const nextModel = firstMatch?.native_model ?? (provider === "codex" ? "gpt-6.2-sol" : "gemini-4-hydrogen");
+    const firstMatch = firstModelForProvider(catalog, provider);
+    const nextModel = firstMatch?.native_model ?? "";
     const nextReason = firstMatch?.supported_reasoning_levels[0] ?? "medium";
     setCustomInvalidStages((prev) => ({ ...prev, [stageId]: false }));
     onStageModelChange(stageId, {
       provider,
       native_model: nextModel,
       reasoning_level: nextReason,
-      is_custom: false,
+      is_custom: !firstMatch,
     });
   };
 
@@ -249,6 +256,15 @@ export function StudioComposer({
         </div>
       )}
 
+      {replacements.length > 0 && <div className="provider-warning" role="status">
+        以下模型未探测到，已有预设未更改。
+        <ul>{replacements.map(({ node, suggested }) => <li key={node.node_id}>
+          {node.title}：{providerLabel(node.model.provider)} / {node.model.native_model}
+          {suggested && <> → {providerLabel(suggested.provider)} / {suggested.native_model}</>}
+        </li>)}</ul>
+        {replacements.some(r => r.suggested) && <button type="button" className="btn-inline-link"
+          onClick={onApplySuggestedModels}>替换当前草稿中的缺失模型</button>}
+      </div>}
       {/* Frameless 4-Stage Model Row (standard linear template) OR Custom DAG Summary Strip */}
       {isStandardGraph ? (
         <div className="stage-selectors-container">
@@ -283,8 +299,7 @@ export function StudioComposer({
                       value={sel.provider}
                       onChange={(e) => handleProviderChange(id, e.target.value as ModelProvider)}
                     >
-                      <option value="antigravity">Antigravity</option>
-                      <option value="codex">Codex</option>
+                      {ACTIVE_PROVIDERS.map(p => <option key={p} value={p}>{providerLabel(p)}</option>)}
                     </select>
 
                     <label htmlFor={`${baseId}-${id}-reasoning`} className="visually-hidden">

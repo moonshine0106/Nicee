@@ -28,20 +28,27 @@ test("bill keeps partial turn, gate, unknown quota and missing provider distinct
   assert.equal(bill.modelTime, "3.5 秒（部分：2/3 条有计时）");
   assert.equal(bill.gateTime, "8 秒（部分：2/3 条有计时）");
   assert.equal(bill.providers[0].usage, "用量实测 1、估算 1、未知 1");
-  assert.equal(bill.providers[1].attempts, "未知（无尝试记录）");
-  assert.deepEqual(bill.providers[1].quotas, []);
+  assert.deepEqual(bill.providers.map(p => p.id), ["codex"]);
   assert.equal(bill.failedGates, undefined);
   const quota = { provider: "codex", limit_id: "codex", plan_type: "", primary_used_percent: 0,
     primary_window_mins: 300, primary_resets_at: null, secondary_used_percent: 92, secondary_window_mins: 10080,
     secondary_resets_at: null, ordinary_usage_allowed: true, rate_limit_reached_type: "", cooldown_until_epoch_s: null,
     observation: "observed", observed_at: "2026-01-02T03:04:05Z" };
-  const saved = buildTaskBill({ ...mission, provider_quotas: [quota, { ...quota, provider: "antigravity",
+  const saved = buildTaskBill({ ...mission, telemetry_summary: telemetry, provider_quotas: [quota, { ...quota, provider: "antigravity",
     observation: "unknown" }] }, run);
   assert.deepEqual(saved.providers[0].quotas, ["codex：5 小时已用 0%、7 天已用 92%（2026-01-02T03:04:05Z）"]);
-  assert.deepEqual(saved.providers[1].quotas, []);
+  assert.deepEqual(saved.providers.map(p => p.id), ["codex"]);
   assert.equal(buildTaskBill({ ...mission, telemetry_summary: { ...telemetry, mission_id: "other" } }, run).modelTime, "未知");
   assert.equal(buildTaskBill({ ...mission, telemetry_summary: { ...telemetry,
     by_provider: [{ ...row, timed_call_count: undefined }] } }, run).modelTime, "3.5 秒（覆盖范围未知）");
+});
+
+test("provider bill reflects only telemetry and recorded model runs, not catalog-only providers", () => {
+  const dsh = { ...row, provider: "deepseek_harness", call_count: 2 };
+  const opNode = { provider: "opencode", attempt_no: 1 } as WorkflowNodeRunDto;
+  const bill = buildTaskBill({ ...mission, telemetry_summary: { ...telemetry, by_provider: [dsh] } }, { ...run, nodes: [opNode] });
+  assert.deepEqual(bill.providers.map(p => p.label), ["DeepSeek Harness", "OpenCode"]);
+  assert.equal(bill.providers[1].attempts, "未知（无尝试记录）");
 });
 
 test("explicit rework evidence is separate from plain retries, an unexecuted fix and an earlier candidate", () => {

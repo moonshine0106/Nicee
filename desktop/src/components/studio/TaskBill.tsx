@@ -13,6 +13,7 @@ export function TaskBill({ mission, run }: { mission: MissionDetailDto; run: Wor
           {bill.gateCount != null && `（${bill.gateCount} 条不同门禁记录）`}</p>
         <p className="text-muted">按记录累计，含并发；模型回合可能包含工具执行，不是纯等待。模型自行运行的测试无法单独计时。</p>
         <ul className="wf-source-list" aria-label="模型尝试记录">
+          {bill.providers.length === 0 && <li>未记录可归属的模型调用，用量未知。</li>}
           {bill.providers.map(p => <li key={p.id}>
             <strong>{p.label}</strong>：{p.attempts} · 回合耗时 {p.timing}{p.usage && ` · ${p.usage}`}
           </li>)}

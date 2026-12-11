@@ -9,6 +9,7 @@ import type {
   WorkflowGraphDto,
 } from "./shared/types";
 import {
+  applySuggestedModels,
   applyGateCommandsChange,
   applyGoalChange,
   applyMissionDetail,
@@ -107,6 +108,20 @@ export function App() {
         errorBanner: { code: "WORKER_UNAVAILABLE", message: String(err) },
       }));
     }
+  }, []);
+
+  const handleRefreshModels = useCallback(async () => {
+    const handle = studioRef.current.workspace?.workspace_handle;
+    if (!handle || studioRef.current.busyAction) return;
+    setStudio(cur => ({ ...cur, busyAction: "discover_models" }));
+    const res = await window.niceDesktop.discoverModels(handle).catch(() => null);
+    setStudio(cur => {
+      if (cur.workspace?.workspace_handle !== handle || cur.busyAction !== "discover_models") return cur;
+      if (!res?.ok || !res.discovery) return { ...cur, busyAction: null, errorBanner: res?.error ??
+        { code: "DISCOVERY_FAILED", message: "重新扫描 CLI 失败。" } };
+      return { ...cur, busyAction: null, errorBanner: null, workspace: { ...cur.workspace,
+        models_catalog: res.discovery.models_catalog, providers_status: res.discovery.providers_status } };
+    });
   }, []);
 
   const handleSavePreset = useCallback(async (name: string) => {
@@ -325,7 +340,7 @@ export function App() {
 
   return (
     <div className="app-shell">
-      <TopBar studio={studio} onBindWorkspace={(mode) => void handleBindWorkspace(mode)} />
+      <TopBar studio={studio} onRefreshModels={() => void handleRefreshModels()} onBindWorkspace={(mode) => void handleBindWorkspace(mode)} />
 
       <main className="workbench is-studio">
         <MissionStudio
@@ -347,6 +362,7 @@ export function App() {
           onSavePreset={handleSavePreset}
           onSaveWorkflowPreset={handleSaveWorkflowPreset}
           onDeletePreset={handleDeletePreset}
+          onApplySuggestedModels={() => { routeRequestSeqRef.current++; setStudio(applySuggestedModels); }}
           onStageModelChange={(stageId: StageId, sel: StageModelSelection) =>
             setStudio((cur) => applyStageModelChange(cur, stageId, sel))
           }

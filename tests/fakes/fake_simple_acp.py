@@ -1,0 +1,67 @@
+"""Offline ACP fixture for the public protocol; never launches another executable."""
+import json
+import sys
+
+dialect = sys.argv[1]
+sid = "fixture-acp"
+dsh = dialect == "dsh"
+models = ['[ "deepseek-official", "flash" ]', '["deepseek-official","pro"]'] if dsh else ["local/fast", "local/smart"]
+current = {"model": models[0], "dialect-effort": "high", "mode":"build"}
+config_trace = []
+
+def write(**msg):
+    print(json.dumps({"jsonrpc":"2.0", **msg}), flush=True)
+
+def result(i,r):
+    write(id=i,result=r)
+
+def options():
+    m = [{"name":"Flash" if i==0 else "Pro", "value":v} for i,v in enumerate(models)]
+    out = [{"id":"model","category":"model","type":"select","currentValue":current["model"],
+            "options":[{"group":"official","options":[{"group":"inner","options":m}]}] if dsh else m},
+           {"id":"dialect-effort","category":"thought_level","type":"select","currentValue":current["dialect-effort"],
+            "options":[{"value":v} for v in ("off","high")]}]
+    if not dsh:
+        out.append({"id":"mode","category":"mode","currentValue":current["mode"],"options":[{"value":v} for v in ("build","plan")]})
+    return out
+
+pending = None
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, i, p = msg.get("method"), msg.get("id"), msg.get("params",{})
+    if method == "initialize":
+        result(i, {"protocolVersion":1,"agentInfo":{"version":"0.0-test"}})
+    elif method == "session/new":
+        result(i, {"sessionId":sid, "configOptions":options()})
+    elif method == "session/set_config_option":
+        current[p["configId"]] = p["value"]
+        config_trace.append(p["configId"])
+        result(i, {"configOptions":options()})
+    elif method == "session/prompt":
+        prompt=p["prompt"][0]["text"]
+        if prompt == "hang":
+            pending=i
+            continue
+        if prompt == "truncated":
+            result(i, {"stopReason":"max_tokens"})
+            continue
+        if prompt.startswith("permission"):
+            opts=[{"kind":"allow_always","optionId":"once","name":"Allow once"},{"kind":"reject_once","optionId":"reject"}]
+            if "only-always" not in prompt:
+                opts += [{"kind":"allow_once","optionId":"the-once"}]
+            write(id=731,method="session/request_permission",params={"sessionId":sid,"options":opts,"toolCall":{
+                  "title":"Write file","name":"edit_file","kind":"edit","rawInput":{"file_path":"smoke.txt"}}})
+            reply=json.loads(sys.stdin.readline())["result"]["outcome"]
+            text=reply.get("optionId") or reply["outcome"]
+        else:
+            text=json.dumps({"settings":current,"sent":config_trace})
+        write(method="session/update",params={"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}})
+        r={"stopReason":"end_turn"}
+        if prompt=="usage":
+            r["usage"]={"input_tokens":9,"outputTokens":4,"totalTokens":13}
+        result(i,r)
+    elif method=="session/cancel" and pending is not None:
+        result(pending, {"stopReason":"cancelled"})
+        pending=None
+    else:
+        write(id=i,error={"code":-32601,"message":"unknown method"})

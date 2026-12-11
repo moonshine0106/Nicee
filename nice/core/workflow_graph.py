@@ -9,6 +9,7 @@ import re
 from typing import Any
 
 from nice.adapters.base import MissionError
+from nice.adapters.registry import ACTIVE_PROVIDERS
 
 WORKFLOW_NODE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 WORKFLOW_EDGE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -20,8 +21,8 @@ MAX_INSTRUCTIONS_CHARS = 2000
 MAX_REWORK_ROUNDS = 5
 DEFAULT_REWORK_ROUNDS = 2
 
-VALID_PROVIDERS: frozenset[str] = frozenset({"antigravity", "codex"})
-VALID_REASONING_LEVELS: frozenset[str] = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
+VALID_PROVIDERS: frozenset[str] = frozenset(p.value for p in ACTIVE_PROVIDERS)
+VALID_REASONING_LEVELS: frozenset[str] = frozenset({"off", "low", "medium", "high", "xhigh", "max", "ultra"})
 VALID_NODE_KINDS: frozenset[str] = frozenset({"plan", "execute", "review", "summarize"})
 VALID_EXECUTION_MODES: frozenset[str] = frozenset({"answer", "modify_code"})
 VALID_REVIEW_TARGETS: frozenset[str] = frozenset({"auto", "plan", "candidate_diff", "review_feedback"})
@@ -620,6 +621,29 @@ def has_conflicting_stage_models(
         ):
             return True
     return False
+
+
+def pick_adaptive_stage_models(models_catalog: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
+    """Recommend only live entries; callers with a saved preset must not use this."""
+    entries = [m for m in models_catalog if m.get("available") is True
+               and m.get("provider") in VALID_PROVIDERS and isinstance(m.get("native_model"), str)
+               and VALID_MODEL_ID_RE.fullmatch(m["native_model"])]
+    if not entries:
+        return {}
+    ordered = sorted(dict.fromkeys(m["provider"] for m in entries),
+                     key=lambda p: list(ACTIVE_PROVIDERS).index(p))
+    writer = ordered[0]
+    reviewer = next((p for p in ordered if p != writer), writer)
+
+    def pick(provider: str, preferred: str, level: str) -> dict[str, str]:
+        options = [m for m in entries if m["provider"] == provider]
+        m = next((item for item in options if item["native_model"] == preferred), options[0])
+        levels = [v for v in (m.get("supported_reasoning_levels") or []) if v in VALID_REASONING_LEVELS]
+        return {"provider": provider, "native_model": m["native_model"],
+                "reasoning_level": level if not levels or level in levels else levels[0]}
+
+    return {"1": pick(writer, "gemini-4-neon", "high"), "2": pick(reviewer, "gpt-6.2-sol", "high"),
+            "3": pick(writer, "gemini-4-hydrogen", "medium"), "4": pick(reviewer, "gpt-6.2-sol", "high")}
 
 
 def build_default_four_stage_workflow(

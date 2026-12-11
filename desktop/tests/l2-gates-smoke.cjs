@@ -10,8 +10,12 @@ app.setPath("userData", scratch);
 
 async function check() {
   const reg = new WorkflowStateRegistry();
+  const dsh = { provider: "deepseek_harness", native_model: "deepseek-official/fixture", available: true,
+    supported_reasoning_levels: ["off", "high"] };
+  const dsStatus = { provider: dsh.provider, installed: true, authenticated: true, models_available: true, status: "ready" };
+  const opStatus = { provider: "opencode", installed: true, authenticated: false, models_available: false, status: "auth_required" };
   const workspace = reg.registerWorkspace(scratch, { repo_label: "Test", repo_common_dir_sha256: "a".repeat(64),
-    target_branch: "main", head_sha: "1".repeat(40), working_tree_clean: true, models_catalog: [],
+    target_branch: "main", head_sha: "1".repeat(40), working_tree_clean: true, models_catalog: [dsh], providers_status: [dsStatus, opStatus],
     git_isolation_ok: true, warnings: [], gate_environment: { local_ready: true, strict_offline_ready: false,
       strict_offline_network_policy: "unverified_firewall_disabled", strict_offline_reason: "Public=False" } });
   const summary = { workspace_handle: workspace.workspace_handle, mission_id: "msn_fixture", mission_handle: "m_fixture",
@@ -35,6 +39,21 @@ async function check() {
   let release; const launches = [], retries = [], checkpoints = [];
   ipcMain.handle("nice:list-presets", () => [DEFAULT_BUILT_IN_PRESET]);
   ipcMain.handle("nice:select-workspace-dialog", () => ({ workspace }));
+  let scans = 0;
+  const diffOffsets = [];
+  ipcMain.handle("nice:discover-models", (_, handle) => {
+    assert.equal(handle, workspace.workspace_handle); scans++;
+    return { ok: true, discovery: { models_catalog: [dsh], providers_status: [{ ...dsStatus, cli_version: "fixture-v2" }, opStatus] } };
+  });
+  ipcMain.handle("nice:get-workflow-candidate-diff", (_, req) => {
+    assert.equal(req.candidate_id, candidate.candidate_id);
+    diffOffsets.push(req.offset_chars);
+    const txt = req.offset_chars === 0 ? "first\n" : "last\n";
+    return { ok: true, page: { candidate_id: candidate.candidate_id, candidate_head_sha: candidate.candidate_head_sha,
+      target_base_commit_sha: candidate.target_base_commit_sha, diff_sha256: candidate.diff_sha256,
+      offset_chars: req.offset_chars, limit_chars: 60000, total_chars: 11, has_more: req.offset_chars === 0,
+      next_offset: req.offset_chars === 0 ? 6 : null, diff_chunk: txt, diff_stat: "", files_changed: [], protected_paths_touched: [] } };
+  });
   ipcMain.handle("nice:list-missions", () => ({ ok: true, missions: [summary] }));
   ipcMain.handle("nice:get-mission-detail", () => ({ ok: true, mission: detail }));
   ipcMain.handle("nice:launch-mission", (_, req) => {
@@ -64,6 +83,13 @@ async function check() {
   await win.loadFile(path.resolve(__dirname, "../dist/index.html"));
   await js("document.querySelector('[data-workspace-action=create]').click()");
   await wait(() => js("!!document.querySelector('.wf-run-inspector')"), "bound fixture");
+  assert.equal(await js(`document.querySelector('select[id$="-plan-provider"]').value`), "deepseek_harness");
+  await js("document.querySelector('.provider-status summary').click()");
+  assert.match(await js("document.querySelector('.provider-status-panel').innerText"), /OpenCode[\s\S]*登录：否/);
+  await js("document.querySelector('.provider-status button').click()");
+  await wait(() => js("document.querySelector('.provider-status-panel').innerText.includes('fixture-v2')"), "updated CLI status");
+  assert.equal(scans, 1);
+  await js("document.querySelector('.provider-status summary').click()");
   await js("document.querySelector('.gate-disclosure > summary').click()");
   assert.equal(await js("document.querySelector('.gate-toolbar input').checked"), false);
   assert.equal(await js("document.querySelector('.gate-body [role=status]')"), null);
@@ -85,9 +111,19 @@ async function check() {
   await js("document.querySelector('[role=tab][id$=wf-tab-candidates]').click()");
   await wait(() => js("document.querySelector('.wf-candidates-panel')?.innerText.includes('测试未通过')"), "candidate panel failure");
   candidate.gates_passed = true; candidate.gate_failure = null;
+  candidate.same_provider_review = true; candidate.diff_truncated = true;
+  candidate.eligible_reviewer_providers = ["deepseek_harness"];
   win.webContents.send("nice:workflow-event", { type: "mission_state_changed", detail });
   await wait(() => js("document.querySelector('.wf-candidates-panel')?.innerText.includes('已通过')"), "L2 succeeded");
   assert.equal(await js("document.querySelector('.wf-candidates-panel').innerText.includes('测试未通过')"), false);
+  assert.match(await js("document.querySelector('.wf-candidates-panel').innerText"), /单 Provider 同源审阅。.*只审阅了部分 diff。/s);
+  const diffButton = name => js(`[...document.querySelectorAll('.wf-candidates-panel button')].find(b=>b.innerText===${JSON.stringify(name)}).click()`);
+  await diffButton("加载 Diff");
+  await wait(() => js("document.querySelector('.wf-diff-box')?.textContent.includes('first')"), "first page of full diff");
+  await diffButton("加载更多 Diff");
+  await wait(() => js("document.querySelector('.wf-diff-box')?.textContent.includes('last')"), "second page of full diff");
+  assert.deepEqual(diffOffsets.slice(-2), [0, 6]);
+  console.log("PROVIDER_UI_SMOKE_PASS");
   await js("document.querySelector('[role=tab][id$=wf-tab-node]').click()");
   await wait(() => js("document.querySelector('.wf-run-inspector').innerText.includes('继续流程')"), "explicit continue after L2");
   assert.equal(checkpoints.length, 0);

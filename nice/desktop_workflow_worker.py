@@ -43,7 +43,8 @@ from nice.adapters.base import (
     NiceError,
     UnsupportedSchemaVersionError,
 )
-from nice.config import APPROVED_PROFILES, ModelProfileName, PermissionMode, Provider
+from nice.adapters.registry import ACTIVE_PROVIDERS, create_adapter, get_provider_spec
+from nice.config import PermissionMode, Provider
 from nice.core.approval import ApprovalBroker
 from nice.core.discovery import discover_provider_capabilities
 from nice.core.models import (
@@ -52,6 +53,7 @@ from nice.core.models import (
     ApprovalType,
     MissionRecord,
     RiskLevel,
+    StagePolicySpec,
     WorkflowCandidateGateRecord,
     WorkflowCandidateReviewRecord,
     WorkflowMergeAuthorizationRecord,
@@ -69,6 +71,8 @@ from nice.core.workflow_candidates import (
     authorize_candidate_protected_paths,
     compute_candidate_binding_snapshot_sha256,
     build_sanitized_gate_failure_summary,
+    candidate_review_warnings,
+    frozen_manual_review_provider,
     compute_eligible_reviewer_providers,
     get_candidate_diff_paginated,
     is_candidate_protected_paths_authorized,
@@ -81,13 +85,15 @@ from nice.core.workflow_candidates import (
 from nice.core.workflow_graph import (
     apply_pause_after_plan_to_graph,
     build_default_four_stage_workflow,
+    pick_adaptive_stage_models,
     has_conflicting_stage_models,
     parse_and_validate_workflow_graph,
 )
-from nice.core.workflow_policy import _matches_same_live_owner
+from nice.core.workflow_policy import _matches_same_live_owner, _profile_for_provider_and_model
 from nice.core.workflow_planner import (
     MAX_PLANNER_GENERATION_CALLS,
     PlannerCancelledCleanupError,
+    choose_planner_model,
     generate_workflow_dag_on_demand,
     is_auto_route_enabled,
     route_workflow_template,
@@ -385,7 +391,7 @@ def _serialize_workflow_candidates_dto(
         parent_ids = _safe_json_loads(c.parent_candidate_ids_json, [])
         protected_authorized = is_candidate_protected_paths_authorized(c)
         eligible_reviewers = list(
-            compute_eligible_reviewer_providers(contributing, is_high_risk=c.is_high_risk)
+            compute_eligible_reviewer_providers(contributing, is_high_risk=c.is_high_risk, manual_review_provider=frozen_manual_review_provider(wf_run))
         )
 
         c_gates = gates_by_candidate.get(c.candidate_id, [])
@@ -411,21 +417,7 @@ def _serialize_workflow_candidates_dto(
         except MissionError:
             gates_passed = False
 
-        valid_rev = next(
-            (
-                r
-                for r in reversed(c_revs)
-                if r.status == "valid"
-                and r.verdict == "approved"
-                and r.candidate_head_sha == c.candidate_head_sha
-                and r.target_base_commit_sha == c.target_base_commit_sha
-                and r.target_head_sha_at_review == c.target_base_commit_sha
-                and r.diff_sha256 == c.diff_sha256
-                and r.gate_commands_sha256 == wf_run.gate_commands_sha256
-                and (not c.is_high_risk or r.reviewer_provider in eligible_reviewers)
-            ),
-            None,
-        )
+        valid_rev = None
         b_sha = ""
         if gates_passed:
             b_sha = compute_candidate_binding_snapshot_sha256(
@@ -438,8 +430,15 @@ def _serialize_workflow_candidates_dto(
                 gate_commands_sha256=wf_run.gate_commands_sha256,
                 gate_receipt_ids_sha256=gate_ids_sha,
             )
-            if valid_rev is not None and valid_rev.binding_snapshot_sha256 != b_sha:
-                valid_rev = None
+            newest_bound = next((r for r in reversed(c_revs) if (
+                r.status == "valid" and r.binding_snapshot_sha256 == b_sha
+                and r.candidate_head_sha == c.candidate_head_sha
+                and r.target_base_commit_sha == c.target_base_commit_sha
+                and r.target_head_sha_at_review == c.target_base_commit_sha
+                and r.diff_sha256 == c.diff_sha256 and r.gate_commands_sha256 == wf_run.gate_commands_sha256
+                and r.gate_receipt_ids_sha256 == gate_ids_sha)), None)
+            if newest_bound and newest_bound.verdict == "approved" and newest_bound.reviewer_provider in eligible_reviewers:
+                valid_rev = newest_bound
 
         has_inflight_auth = any(a.status in ("executing_git", "ref_landed") for a in c_auths)
         ready_to_merge = bool(
@@ -452,9 +451,14 @@ def _serialize_workflow_candidates_dto(
             and gates_passed
             and valid_rev is not None
         )
+        def review_flags(r: WorkflowCandidateReviewRecord) -> dict[str, bool]:
+            return candidate_review_warnings(c, r, store.get_review_receipt(r.receipt_id))
+        flags_by_receipt = {r.receipt_id: review_flags(r) for r in c_revs}
+        active_flags = flags_by_receipt[valid_rev.receipt_id] if valid_rev else {}
         pending_merge_dto: dict[str, Any] | None = None
         if ready_to_merge and valid_rev is not None:
             pending_merge_dto = {
+                **active_flags,
                 "mission_id": mission.mission_id,
                 "candidate_id": c.candidate_id,
                 "owner_generation": int(mission.owner_generation),
@@ -493,6 +497,7 @@ def _serialize_workflow_candidates_dto(
                 "protected_authorized": protected_authorized,
                 "is_high_risk": bool(c.is_high_risk),
                 "contributing_providers": contributing,
+                **active_flags,
                 "eligible_reviewer_providers": eligible_reviewers,
                 "parent_candidate_ids": parent_ids,
                 "gates_configured": gates_configured,
@@ -505,7 +510,7 @@ def _serialize_workflow_candidates_dto(
                     }
                     for g in c_gates
                 ],
-                "reviews": [asdict(r) for r in c_revs],
+                "reviews": [{**asdict(r), **flags_by_receipt[r.receipt_id]} for r in c_revs],
                 "merge_authorizations": [asdict(a) for a in c_auths],
                 "has_inflight_merge": has_inflight_auth,
                 "ready_to_merge": ready_to_merge,
@@ -1344,58 +1349,55 @@ class WorkflowWorkerServer:
 
     def _build_models_catalog(self, cwd: Path, *, mock_mode: bool = False) -> list[dict[str, Any]]:
         catalog: list[dict[str, Any]] = []
-        probed_live = False
-        probed_ok: dict[str, bool] = {"antigravity": False, "codex": False}
+        capabilities: dict[str, Any] = {}
+        simulated = mock_mode or (not self._enable_live_discovery and self._planner_adapter_factory is not None)
         if not mock_mode and self._enable_live_discovery and self._loop is not None:
-            probed_live = True
             fut = asyncio.run_coroutine_threadsafe(
-                asyncio.wait_for(
-                    discover_provider_capabilities(cwd, timeout_s=_MODEL_DISCOVERY_TIMEOUT_S),
-                    timeout=_MODEL_DISCOVERY_TIMEOUT_S,
-                ),
-                self._loop,
+                discover_provider_capabilities(cwd, timeout_s=_MODEL_DISCOVERY_TIMEOUT_S), self._loop
             )
             try:
-                # Leave the event loop time to close the adapters after the probe expires.
-                cap = fut.result(timeout=_MODEL_DISCOVERY_TIMEOUT_S + _MODEL_DISCOVERY_CLEANUP_GRACE_S)
-                for prov_key in ("antigravity", "codex"):
-                    prov_data = cap.get(prov_key) or {}
-                    if prov_data.get("ok"):
-                        probed_ok[prov_key] = True
-                        for m in prov_data.get("models") or []:
-                            catalog.append(
-                                {
-                                    "provider": prov_key,
-                                    "native_model": m["id"],
-                                    "supported_reasoning_levels": list(m.get("supported_reasoning_efforts") or ["medium", "high"]),
-                                    "available": True,
-                                    "note": m.get("display_name") or "",
-                                }
-                            )
+                capabilities = fut.result(timeout=_MODEL_DISCOVERY_TIMEOUT_S + _MODEL_DISCOVERY_CLEANUP_GRACE_S)
             except TimeoutError:
                 fut.cancel()
             except Exception:
                 pass
-        known_pairs = {(c["provider"], c["native_model"]) for c in catalog}
-        for prof in APPROVED_PROFILES.values():
-            pair = (prof.provider.value, prof.native_model)
-            if pair not in known_pairs:
-                efforts = (
-                    ["low", "medium", "high", "xhigh"]
-                    if prof.provider == Provider.ANTIGRAVITY
-                    else ["medium", "high", "xhigh"]
-                )
-                # P2-9: When live discovery ran and a provider probe failed, NEVER mark fallback models as available!
-                is_avail = (not probed_live) or probed_ok.get(prof.provider.value, False)
-                catalog.append(
-                    {
-                        "provider": prof.provider.value,
-                        "native_model": prof.native_model,
-                        "supported_reasoning_levels": efforts,
-                        "available": is_avail,
-                        "note": prof.role_summary if is_avail else f"{prof.role_summary} (探测不可用)",
-                    }
-                )
+
+        statuses = []
+        for provider in ACTIVE_PROVIDERS:
+            key = provider.value
+            spec = get_provider_spec(provider)
+            data = capabilities.get(key) or {}
+            ok = data.get("ok") is True and bool(data.get("models"))
+            status = data.get("status") or ("ready" if ok else "probe_failed")
+            auth = data.get("authenticated")
+            if not isinstance(auth, bool):
+                auth = {"authenticated": True, "auth_required": False, "unauthenticated": False}.get(data.get("auth_status"))
+            reason = scrub_secret_text(str(data.get("error") or ""), max_len=300)
+            statuses.append({"provider": key, "display_name": spec.display_name, "status": status,
+                             "installed": data.get("installed"), "authenticated": auth, "models_available": ok and any(isinstance(m, dict) and m.get("available", True) for m in data.get("models", ())),
+                             "ok": ok, "cli_version": data.get("cli_version") or "", "version": data.get("cli_version") or "",
+                             "error": reason or None})
+            seen = set()
+            if ok:
+                for m in data["models"]:
+                    if not isinstance(m, dict) or not m.get("id") or m["id"] in seen:
+                        continue
+                    seen.add(m["id"])
+                    catalog.append({"provider": key, "native_model": m["id"], "available": m.get("available", True) is True,
+                                    "supported_reasoning_levels": list(m.get("supported_reasoning_efforts")
+                                       or data.get("reasoning_options") or [spec.default_reasoning]),
+                                    "note": str(m.get("display_name") or "")})
+            for model, label in spec.fallback_models:
+                if model in seen:
+                    continue
+                simulated_entry = simulated and provider in (Provider.CODEX, Provider.ANTIGRAVITY)
+                catalog.append({"provider": key, "native_model": model, "available": simulated_entry,
+                                "supported_reasoning_levels": list(spec.default_reasoning_levels),
+                                "note": f"{label} ({'模拟' if simulated_entry else '未探测到'})"})
+        statuses.append({"provider": "claude_code", "display_name": "Claude Code (Beta)", "status": "not_implemented",
+                         "installed": None, "authenticated": None, "models_available": False,
+                         "ok": False, "cli_version": "", "version": "", "error": "Phase 2 尚未接入", "beta": True})
+        self._last_providers_status = statuses
         return catalog
 
     def _validate_bound_repo_path(self, params: dict[str, Any]) -> Path:
@@ -1637,28 +1639,34 @@ class WorkflowWorkerServer:
             prev_errs: list[dict[str, Any]],
             on_before_dispatch: Callable[[], None],
         ) -> str:
-            from nice.adapters.antigravity import AntigravityAdapter
             from nice.adapters.base import (
                 AdapterApprovalDecision,
                 AdapterApprovalRequest,
                 AdapterEvent,
             )
 
+            selection = choose_planner_model(catalog)
+            if selection is None:
+                raise MissionError("PLANNER_PROVIDER_UNAVAILABLE", "没有探测到可用的规划模型。")
+            provider = Provider(selection.provider)
             adapter = (
                 self._planner_adapter_factory()
                 if self._planner_adapter_factory is not None
-                else AntigravityAdapter()
+                else create_adapter(provider, cwd=repo_root)
             )
             cancelled = False
             try:
                 await adapter.start()
-                session = await adapter.open_session(
-                    cwd=repo_root,
-                    model_profile=ModelProfileName.NEON,
-                    reasoning_level="medium",
-                    permission_mode=PermissionMode.READ_ONLY,
-                    expected_repo_root=repo_root,
-                )
+                opts: dict[str, Any] = {"cwd": repo_root, "model_profile": _profile_for_provider_and_model(provider, selection.native_model),
+                                        "reasoning_level": selection.reasoning_level, "permission_mode": PermissionMode.READ_ONLY,
+                                        "stage_policy": StagePolicySpec(stage=1, provider=provider, native_model=selection.native_model,
+                                            reasoning_level=selection.reasoning_level, required_permission_mode=PermissionMode.READ_ONLY,
+                                            target_branch="", base_commit_sha="")}
+                if get_provider_spec(provider).capabilities.protocol == "acp":
+                    opts["expected_repo_root"] = repo_root
+                if provider not in (Provider.CODEX, Provider.ANTIGRAVITY):
+                    opts["native_model"] = selection.native_model
+                session = await adapter.open_session(**opts)
 
                 async def _on_event(_ev: AdapterEvent) -> None:
                     return None
@@ -1796,6 +1804,7 @@ class WorkflowWorkerServer:
                     "head_sha": head_sha,
                     "working_tree_clean": bool(snap.is_clean),
                     "models_catalog": catalog,
+                    "providers_status": self._last_providers_status,
                     "git_isolation_ok": git_iso_ok,
                     "gate_environment": probe_gate_environment(),
                     "warnings": warnings,
@@ -1803,10 +1812,10 @@ class WorkflowWorkerServer:
                 }
 
         if method == "discover_models":
-            cwd = Path(str(params.get("cwd") or self._bound_repo_root or Path.cwd())).resolve()
-            assert self._loop is not None
-            fut = asyncio.run_coroutine_threadsafe(discover_provider_capabilities(cwd), self._loop)
-            return fut.result(timeout=30.0)
+            cwd = self._validate_bound_repo_path(params)
+            catalog = self._build_models_catalog(cwd, mock_mode=self._default_mock_mode)
+            self._last_models_catalog = list(catalog)
+            return {"models_catalog": catalog, "providers_status": self._last_providers_status}
 
         if method == "list_missions":
             store, _ = self._require_bound()
@@ -1928,7 +1937,7 @@ class WorkflowWorkerServer:
                 )
 
             quotas = []
-            for prov_name in ("codex", "antigravity"):
+            for prov_name in ACTIVE_PROVIDERS:
                 quotas.extend(store.list_provider_quota_snapshots(provider=prov_name, limit=4))
 
             decision = route_workflow_template(
@@ -1970,7 +1979,7 @@ class WorkflowWorkerServer:
                 mock_mode=mock_mode,
             )
             quotas = []
-            for prov_name in ("codex", "antigravity"):
+            for prov_name in ACTIVE_PROVIDERS:
                 quotas.extend(store.list_provider_quota_snapshots(provider=prov_name, limit=4))
 
             common_dir = resolve_git_common_dir(repo_root)
@@ -2211,7 +2220,7 @@ class WorkflowWorkerServer:
                     mock_mode=mock_mode,
                 )
                 route_quotas = []
-                for prov_name in ("codex", "antigravity"):
+                for prov_name in ACTIVE_PROVIDERS:
                     route_quotas.extend(store.list_provider_quota_snapshots(provider=prov_name, limit=4))
                 if auto_route_mode == "on_demand":
                     common_dir = resolve_git_common_dir(repo_root)
@@ -2290,7 +2299,7 @@ class WorkflowWorkerServer:
                     enforce_generated_policy = True
             else:
                 graph = build_default_four_stage_workflow(
-                    raw_stage_map,
+                    raw_stage_map if raw_stage_map is not None else pick_adaptive_stage_models(getattr(self, "_last_models_catalog", []) or []),
                     pause_after_plan_approved=pause_after_plan_approved,
                 )
             graph = apply_pause_after_plan_to_graph(
@@ -2846,11 +2855,14 @@ class WorkflowWorkerServer:
                     reasoning_level=rev_reasoning,
                     require_sandboxed_gates=self._dag_scheduler.require_sandboxed_gates,
                     review_executor=_mock_candidate_review if mock_rev else None,
+                    custom_argv_by_provider=self._dag_scheduler.custom_argv_by_provider,
                     budget_manager=self._dag_scheduler.budget_manager,
                 )
                 self._push_mission_snapshot(mission_id)
                 bundle = _serialize_mission_bundle(store, mission_id, workspace_handle=self._bound_workspace_handle)
-                bundle["candidate_review"] = asdict(rev_ev)
+                reviewed_candidate = store.get_workflow_candidate(candidate_id)
+                flags = candidate_review_warnings(reviewed_candidate, rev_ev, store.get_review_receipt(rev_ev.receipt_id)) if reviewed_candidate else {}
+                bundle["candidate_review"] = {**asdict(rev_ev), **flags}
                 return bundle
 
             self._spawn_candidate_rpc(req_id, mission_id, _run_review_bg())

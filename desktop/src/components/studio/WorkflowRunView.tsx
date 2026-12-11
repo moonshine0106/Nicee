@@ -7,7 +7,6 @@ import type {
   MissionEventDto,
   MissionRecoveryRequest,
   ModelCatalogEntry,
-  ModelProvider,
   WorkflowCandidateDiffPageDto,
   WorkflowCandidateDto,
   WorkflowCheckpointAction,
@@ -238,13 +237,17 @@ export function WorkflowRunView({
         offset_chars: offset,
         limit_chars: 60_000,
       });
-      if (!res.ok || !res.page) {
+      const candidate = candidates.find(c => c.candidate_id === candidateId);
+      const page = res.page;
+      if (!res.ok || !candidate || !page || page.candidate_id !== candidateId || page.offset_chars !== offset ||
+          page.target_base_commit_sha !== candidate.target_base_commit_sha || page.candidate_head_sha !== candidate.candidate_head_sha ||
+          page.diff_sha256 !== candidate.diff_sha256 || (append && page.diff_sha256 !== existing?.page.diff_sha256)) {
         setDiffByCandidateId((cur) => ({
           ...cur,
           [candidateId]: {
             ...cur[candidateId],
             loading: false,
-            error: res.error?.message ?? "加载 Diff 失败",
+            text: "", error: res.error?.message ?? "Diff 已变化或不可用，请重新加载。",
           },
         }));
         return;
@@ -258,7 +261,7 @@ export function WorkflowRunView({
         },
       }));
     },
-    [activeMission.summary.mission_handle, diffByCandidateId],
+    [activeMission.summary.mission_handle, candidates, diffByCandidateId],
   );
 
   const handleAuthorizeProtectedPaths = useCallback(
@@ -327,19 +330,14 @@ export function WorkflowRunView({
     async (cand: WorkflowCandidateDto) => {
       if (typeof window.niceDesktop?.runWorkflowCandidateReview !== "function") return;
       const eligible = cand.eligible_reviewer_providers;
-      const eligibleCatalog = catalog.filter((m) => eligible.includes(m.provider));
+      const eligibleCatalog = catalog.filter((m) => m.available && eligible.includes(m.provider));
       const chosen =
         eligibleCatalog.find((m) => `${m.provider}:${m.native_model}` === reviewerModelChoice) ??
-        eligibleCatalog[0] ??
-        (eligible.includes("codex")
-          ? { provider: "codex" as ModelProvider, native_model: "gpt-6.2-sol", supported_reasoning_levels: ["high"] }
-          : eligible.includes("antigravity")
-            ? { provider: "antigravity" as ModelProvider, native_model: "gemini-4-hydrogen", supported_reasoning_levels: ["high"] }
-            : null);
+        eligibleCatalog[0];
       if (!chosen) {
         onWorkflowActionError?.({
           code: "INDEPENDENT_REVIEWER_UNAVAILABLE",
-          message: "高风险候选缺少可用独立审阅模型。",
+          message: "未探测到可用审阅模型，请重新扫描 CLI。",
         });
         return;
       }
@@ -1390,27 +1388,34 @@ export function WorkflowRunView({
                   {/* Independent L3 Review & CAS Merge */}
                   <div className="wf-run-block">
                     <div className="wf-source-head">
-                      <span className="wf-field-label">L3 独立审阅与双 SHA 合并</span>
+                      <span className="wf-field-label">L3 审阅与双 SHA 合并</span>
                       <span className="text-muted">
                         贡献来源：{selectedCandidate.contributing_providers.join(", ") || "无"}
-                        {selectedCandidate.is_high_risk ? " · 高风险（需不同 Provider 独立审阅）" : ""}
+                        {selectedCandidate.is_high_risk ? " · 高风险" : ""}
                       </span>
                     </div>
 
-                    {selectedCandidate.eligible_reviewer_providers.length === 0 ? (
+                    {(selectedCandidate.same_provider_review || selectedCandidate.diff_truncated) && (
+                      <div className="provider-warning" role="note">
+                        {selectedCandidate.same_provider_review && <strong>单 Provider 同源审阅。 </strong>}
+                        {selectedCandidate.diff_truncated && <strong>只审阅了部分 diff。 </strong>}
+                        仅可人工确认合并。请先查看下方可分页的完整 Diff。
+                      </div>
+                    )}
+                    {selectedCandidate.eligible_reviewer_providers.length === 0 && (
                       <p className="wf-run-error-text">
-                        该高风险候选由所有可用 Provider 共同编写，暂无符合条件的独立审阅者（INDEPENDENT_REVIEWER_UNAVAILABLE）。候选已安全保留，可先指定单个父源重跑或等待其他独立审阅途径。
+                        暂无可选审阅模型。候选已保留，可在 CLI 状态中重新扫描。
                       </p>
-                    ) : (
+                    )}
                       <div className="wf-action-buttons">
                         <select
-                          aria-label="选择独立审阅模型"
+                          aria-label="选择审阅模型"
                           className="nice-select wf-review-select"
                           value={reviewerModelChoice}
                           onChange={(e) => setReviewerModelChoice(e.target.value)}
                         >
                           {catalog
-                            .filter((m) => selectedCandidate.eligible_reviewer_providers.includes(m.provider))
+                            .filter((m) => m.available && selectedCandidate.eligible_reviewer_providers.includes(m.provider))
                             .map((m) => {
                               const k = `${m.provider}:${m.native_model}`;
                               return (
@@ -1423,10 +1428,10 @@ export function WorkflowRunView({
                         <button
                           type="button"
                           className="btn-secondary"
-                          disabled={effectiveBusy || !selectedCandidate.gates_passed}
+                          disabled={effectiveBusy || !selectedCandidate.gates_passed || !catalog.some(m => m.available && selectedCandidate.eligible_reviewer_providers.includes(m.provider))}
                           onClick={() => void handleRunIndependentReview(selectedCandidate)}
                         >
-                          执行独立审阅
+                          执行审阅
                         </button>
                         <button
                           type="button"
@@ -1448,7 +1453,6 @@ export function WorkflowRunView({
                           批准并原子合并
                         </button>
                       </div>
-                    )}
                     {hasInflightMerge && (
                       <p className="wf-run-error-text">
                         当前任务存在未结的合并授权（executing_git / ref_landed），已禁止并发合并其他候选，请先执行「对账未结合并」。
@@ -1487,7 +1491,7 @@ export function WorkflowRunView({
                     {diffByCandidateId[selectedCandidate.candidate_id]?.error && (
                       <p className="wf-run-error-text">{diffByCandidateId[selectedCandidate.candidate_id].error}</p>
                     )}
-                    {diffByCandidateId[selectedCandidate.candidate_id]?.text && (
+                    {diffByCandidateId[selectedCandidate.candidate_id]?.page.diff_sha256 === selectedCandidate.diff_sha256 && diffByCandidateId[selectedCandidate.candidate_id]?.text && (
                       <pre className="wf-run-output wf-diff-box mono">
                         {diffByCandidateId[selectedCandidate.candidate_id].text}
                       </pre>

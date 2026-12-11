@@ -28,6 +28,9 @@ from nice.core.project_policy import (
 from nice.core.scrubbing import scrub_secret_text
 from nice.core.store import NiceStore
 from nice.core.workflow_candidates import (
+    candidate_review_contributors,
+    candidate_review_warnings,
+    frozen_manual_review_provider,
     compute_candidate_binding_snapshot_sha256,
     compute_eligible_reviewer_providers,
     is_candidate_protected_paths_authorized,
@@ -161,13 +164,12 @@ class WorkflowCandidateMergeService:
             force_strict=force_strict,
         )
 
-        try:
-            contributing = json.loads(cand.contributing_providers_json or "[]")
-        except Exception:
-            contributing = []
+        contributing = candidate_review_contributors(cand)
+        manual_provider = frozen_manual_review_provider(wf_run)
         effective_high_risk = bool(cand.is_high_risk or is_workflow_run_high_risk(wf_run))
-        eligible_reviewers = set(
-            compute_eligible_reviewer_providers(contributing, is_high_risk=effective_high_risk)
+        eligible_reviewers = compute_eligible_reviewer_providers(
+            contributing, is_high_risk=effective_high_risk or force_strict,
+            manual_review_provider=None if force_strict else manual_provider,
         )
 
         expected_binding_sha = compute_candidate_binding_snapshot_sha256(
@@ -194,15 +196,15 @@ class WorkflowCandidateMergeService:
             and r.binding_snapshot_sha256 == expected_binding_sha
         ]
         review_ev = matching_reviews[-1] if matching_reviews else None
-        if review_ev is None or review_ev.verdict != "approved" or not review_ev.full_diff_reviewed:
+        if review_ev is None or review_ev.verdict != "approved":
             raise MissionError(
                 "L3_REVIEW_EVIDENCE_INVALID",
                 f"Candidate `{candidate_id}` lacks valid approved L3 review bound to current diff, plan/workflow snapshot, target baseline, and gates.",
             )
-        if effective_high_risk and review_ev.reviewer_provider not in eligible_reviewers:
+        if not contributing or review_ev.reviewer_provider not in eligible_reviewers:
             raise MissionError(
                 "INDEPENDENT_REVIEWER_UNAVAILABLE",
-                f"High-risk candidate requires independent reviewer not in {contributing}.",
+                f"Candidate reviewer is not eligible for this merge (contributors: {contributing}).",
             )
 
         receipt = self.store.get_review_receipt(review_ev.receipt_id)
@@ -215,8 +217,7 @@ class WorkflowCandidateMergeService:
             or receipt.target_base_commit_sha != review_ev.target_head_sha_at_review
             or receipt.diff_sha256 != review_ev.diff_sha256
             or not receipt.diff_complete
-            or not receipt.full_diff_reviewed
-            or (receipt.diff_truncated and not receipt.review_run_id.startswith("wfrev_full_"))
+            or receipt.full_diff_reviewed != review_ev.full_diff_reviewed
             or receipt.gate_ids != tuple(g.gate_id for g in ordered_gates)
         ):
             raise MissionError(
@@ -224,11 +225,21 @@ class WorkflowCandidateMergeService:
                 f"Underlying ReviewReceipt `{review_ev.receipt_id}` is invalid, incomplete, or bound to stale diff/gates.",
             )
 
+        warnings = candidate_review_warnings(cand, review_ev, receipt)
+        if not receipt.full_diff_reviewed or warnings["diff_truncated"]:
+            explicit_partial = (
+                not force_strict and manual_provider == review_ev.reviewer_provider
+                and receipt.diff_truncated and not receipt.full_diff_reviewed
+                and receipt.review_run_id.startswith("wfrev_partial_")
+            )
+            if not explicit_partial:
+                raise MissionError("L3_REVIEW_EVIDENCE_INVALID", "Missing full fixed-SHA review evidence.")
         return {
             "mission": mission,
             "wf_run": wf_run,
             "candidate": cand,
             "review_evidence": review_ev,
+            **warnings,
             "receipt": receipt,
             "gate_evidences": ordered_gates,
             "gate_receipt_ids_sha256": gate_receipt_ids_sha256,
@@ -352,6 +363,13 @@ class WorkflowCandidateMergeService:
                 ("diff_sha256", expected_diff_sha256, review_ev.diff_sha256),
                 ("gate_receipt_ids_sha256", expected_gate_receipt_ids_sha256, gate_receipt_ids_sha256),
             )
+            limited_review = pre["diff_truncated"] or (
+                pre["same_provider_review"] and frozen_manual_review_provider(pre["wf_run"])
+            )
+            if limited_review and any(not expected for _, expected, _ in snapshot_checks):
+                raise MissionError(
+                    "MERGE_SNAPSHOT_REQUIRED", "Limited review requires the complete human-confirmed merge snapshot.",
+                )
             for field_name, exp_val, live_val in snapshot_checks:
                 if exp_val is not None and exp_val != live_val:
                     raise MissionError(

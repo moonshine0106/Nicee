@@ -1,3 +1,4 @@
+import { ACTIVE_PROVIDERS } from "../src/shared/types";
 import { approvalChangedDuringRead } from "../src/shared/types";
 import fs from "node:fs";
 import path from "node:path";
@@ -210,8 +211,8 @@ export function validateIpcSender<W extends { isDestroyed: () => boolean; webCon
 /* ========================= Mission Presets & Workflow Security ========================= */
 
 export const STAGE_IDS: readonly StageId[] = ["plan", "plan_review", "implement", "code_review"];
-const VALID_PROVIDERS = new Set(["antigravity", "codex"]);
-const VALID_REASONING = new Set(["low", "medium", "high", "xhigh", "max", "ultra"]);
+const VALID_PROVIDERS = new Set<string>(ACTIVE_PROVIDERS);
+const VALID_REASONING = new Set(["off", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const VALID_RECOVERY_ACTIONS = new Set<MissionRecoveryAction>(["resume", "force_takeover", "abort"]);
 const VALID_CHECKPOINT_ACTIONS = new Set<WorkflowCheckpointAction>(["continue", "rework", "abort"]);
 const PRESET_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;

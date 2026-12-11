@@ -160,6 +160,7 @@ class DesktopReadProjectionTests(unittest.TestCase):
         rs = [r, replace(r, evidence_id="rb", candidate_id="B"),
               replace(r, evidence_id="r2", receipt_id="newest")]
         store.list_mission_workflow_candidate_reviews.return_value = rs
+        store.get_review_receipt.return_value = Mock(diff_truncated=False)
         auth = WorkflowMergeAuthorizationRecord("id", "m", "B", 1, "rb", "binding", "base", "ref", "head",
                                                 "main", "base", "diff", "ids", status="executing_git")
         store.list_workflow_merge_authorizations.return_value = [auth]
@@ -167,7 +168,8 @@ class DesktopReadProjectionTests(unittest.TestCase):
             b_dto, c_dto, a_dto = _serialize_workflow_candidates_dto(store, m, wf)
             self.assertEqual([call.args[2].candidate_id for call in check.call_args_list], ["B", "C", "A"])
             self.assertEqual(a_dto["gates"], [asdict(x) | {"argv": ["test"]} for x in (gs[0], gs[2])])
-            self.assertEqual(a_dto["reviews"], [asdict(rs[0]), asdict(rs[2])])
+            self.assertEqual(a_dto["reviews"], [asdict(x) | {"same_provider_review": False, "diff_truncated": False}
+                                                for x in (rs[0], rs[2])])
             self.assertEqual(b_dto["merge_authorizations"], [asdict(auth)])
             self.assertEqual(c_dto["gates"], [])
             self.assertEqual(c_dto["reviews"], [])

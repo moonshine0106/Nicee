@@ -17,7 +17,7 @@ import time
 from typing import Any, Awaitable, Callable, Sequence
 import uuid
 
-from nice.adapters.antigravity import AntigravityAdapter
+from nice.adapters.registry import ACTIVE_PROVIDERS, create_adapter, get_provider_spec
 from nice.adapters.base import (
     AdapterApprovalDecision,
     AdapterApprovalRequest,
@@ -62,7 +62,6 @@ from nice.core.workflow_policy import (
     _matches_same_live_owner,
     _parse_final_review_json,
     _profile_for_provider_and_model,
-    compute_policy_json,
     extract_single_json_object,
     parse_plan_review_verdict,
 )
@@ -103,6 +102,7 @@ from nice.core.workflow_candidates import (
     collect_effective_candidate_ids_for_node,
     compute_candidate_binding_snapshot_sha256,
     compute_eligible_reviewer_providers,
+    frozen_manual_review_provider,
     inspect_candidate_range,
     is_candidate_protected_paths_authorized,
     is_workflow_run_high_risk,
@@ -116,6 +116,7 @@ from nice.core.workflow_candidates import (
     verify_candidate_l2_evidence,
 )
 from nice.core.workflow_planner import (
+    singleton_review_provider,
     _compute_effective_write_candidate_flow,
     validate_generated_workflow_policy,
 )
@@ -528,6 +529,7 @@ class WorkflowDagScheduler:
         gate_runner: QualityGateRunner | None = None,
         require_sandboxed_gates: bool = True,
         worktree_root: Path | str | None = None,
+        custom_argv_by_provider: dict[str, Sequence[str]] | None = None,
         agy_custom_argv: Sequence[str] | None = None,
         codex_custom_argv: Sequence[str] | None = None,
         node_executor: NodeExecutor | None = None,
@@ -553,8 +555,7 @@ class WorkflowDagScheduler:
         self.gate_runner = gate_runner or QualityGateRunner()
         self.require_sandboxed_gates = require_sandboxed_gates
         self._worktree_root = Path(worktree_root).resolve() if worktree_root else None
-        self.agy_custom_argv = agy_custom_argv
-        self.codex_custom_argv = codex_custom_argv
+        self.custom_argv_by_provider = {Provider.ANTIGRAVITY: agy_custom_argv, Provider.CODEX: codex_custom_argv, **(custom_argv_by_provider or {})}
         self._custom_node_executor = node_executor
         self._stream_callback = stream_callback
         self._on_approval_created = on_approval_created
@@ -594,6 +595,24 @@ class WorkflowDagScheduler:
         self._suspended_missions: set[str] = set()
         self._mission_loops: dict[str, asyncio.AbstractEventLoop] = {}
         self._active_node_tasks: dict[str, set[asyncio.Task[Any]]] = {}
+
+    # The original injection attributes remain live aliases; quota probes, panel
+    # reviews and scheduled turns must all resolve the same per-provider command.
+    @property
+    def codex_custom_argv(self) -> Sequence[str] | None:
+        return self.custom_argv_by_provider.get(Provider.CODEX)
+
+    @codex_custom_argv.setter
+    def codex_custom_argv(self, argv: Sequence[str] | None) -> None:
+        self.custom_argv_by_provider[Provider.CODEX] = argv
+
+    @property
+    def agy_custom_argv(self) -> Sequence[str] | None:
+        return self.custom_argv_by_provider.get(Provider.ANTIGRAVITY)
+
+    @agy_custom_argv.setter
+    def agy_custom_argv(self, argv: Sequence[str] | None) -> None:
+        self.custom_argv_by_provider[Provider.ANTIGRAVITY] = argv
 
     def _worktree_root_for(self, repo_root: Path) -> Path:
         if self._worktree_root is not None:
@@ -685,7 +704,7 @@ class WorkflowDagScheduler:
         )
         latest_quotas: list[ProviderQuotaSnapshotRecord] = []
         try:
-            for prov_name in ("codex", "antigravity"):
+            for prov_name in ACTIVE_PROVIDERS:
                 latest_quotas.extend(self.store.list_provider_quota_snapshots(provider=prov_name, limit=4))
         except Exception:
             latest_quotas = []
@@ -768,6 +787,7 @@ class WorkflowDagScheduler:
             "goal": prompt,
             "gate_commands": normalized_gates,
             "gate_commands_sha256": gates_sha,
+            "manual_review_provider": singleton_review_provider(graph, models_catalog or ()),
             "workflow_source": str(workflow_source or "manual"),
             "gate_mode": "strict_offline" if bound_policy and bound_policy.auto_merge_local else gate_mode,
             "mock_mode": bool(mock_mode),
@@ -1111,15 +1131,9 @@ class WorkflowDagScheduler:
                 except Exception:
                     pass
 
-        adapter: AntigravityAdapter | CodexAdapter = (
-            AntigravityAdapter(cwd=cwd, argv=self.agy_custom_argv)
-            if provider == Provider.ANTIGRAVITY
-            else CodexAdapter(
-                cwd=cwd,
-                argv=self.codex_custom_argv,
-                on_rate_limits_updated=self._record_codex_quota_snapshots,
-            )
-        )
+        capabilities = get_provider_spec(provider).capabilities
+        adapter = create_adapter(provider, cwd=cwd, custom_argv=self.custom_argv_by_provider.get(provider),
+                                 on_rate_limits_updated=self._record_codex_quota_snapshots)
 
         saw_delta = False
 
@@ -1183,7 +1197,7 @@ class WorkflowDagScheduler:
                 req=req,
                 authorized_workspace=cwd,
                 read_only_enforce=(not is_write_node),
-                acp_stage3_guard=(is_write_node and provider == Provider.ANTIGRAVITY),
+                acp_stage3_guard=(is_write_node and capabilities.protocol == "acp"),
                 forbidden_roots=self.store.sensitive_paths() if hasattr(self.store, "sensitive_paths") else (),
                 declared_protected_paths=declared_protected,
                 on_approval_created=_notify_apr if self._on_approval_created is not None else None,
@@ -1221,14 +1235,18 @@ class WorkflowDagScheduler:
                 "reasoning_level": node.model.reasoning_level,
                 "permission_mode": perm_mode,
                 "stage_policy": policy,
-                "require_protocol_evidence": True,
+                "require_protocol_evidence": provider in {Provider.CODEX, Provider.ANTIGRAVITY},
             }
-            if isinstance(adapter, AntigravityAdapter):
+            if capabilities.protocol == "acp":
                 open_kwargs["expected_repo_root"] = repo_root
+            if provider not in {Provider.CODEX, Provider.ANTIGRAVITY}:
+                open_kwargs["native_model"] = node.model.native_model
+                open_kwargs["workspace_verified_isolated"] = is_write_node
+                open_kwargs["managed_worktree_root"] = self._worktree_root_for(repo_root)
 
             effective_resume_sid = (
                 str(resume_session_id).strip()
-                if (not is_write_node and resume_session_id and str(resume_session_id).strip())
+                if (capabilities.supports_session_resume and not is_write_node and resume_session_id and str(resume_session_id).strip())
                 else None
             )
             if effective_resume_sid:
@@ -1254,7 +1272,7 @@ class WorkflowDagScheduler:
             else:
                 handle = await adapter.open_session(**open_kwargs)
 
-            if isinstance(adapter, CodexAdapter):
+            if capabilities.supports_quota_probe:
                 fresh_snaps: list[ProviderQuotaSnapshotRecord] = []
                 try:
                     fresh_snaps = await adapter.read_rate_limits(timeout_s=5.0)
@@ -1334,7 +1352,7 @@ class WorkflowDagScheduler:
                     message=turn_res.error,
                 )
                 resets_at: int | None = None
-                if isinstance(adapter, CodexAdapter):
+                if capabilities.supports_quota_probe:
                     latest_snaps = self.store.list_provider_quota_snapshots("codex", limit=10)
                     for s in latest_snaps:
                         if s.limit_id == "codex" or not s.limit_id:
@@ -1351,14 +1369,14 @@ class WorkflowDagScheduler:
                     side_effect_observed=bool(turn_res.side_effect_observed),
                     side_effect_uncertain=bool(turn_res.side_effect_uncertain),
                 )
-            if turn_res.status != "completed" or turn_res.output_incomplete:
+            if turn_res.status != "completed" or turn_res.output_incomplete or turn_res.error:
                 self.scrubber.finish(run_id, stream_id, completed=False)
                 raise MissionError(
                     "INCOMPLETE_NODE_TURN",
                     f"Node `{node.title}` turn incomplete (status={turn_res.status!r}): {turn_res.error or 'turn did not finish cleanly'}",
                 )
-            if provider == Provider.CODEX and not saw_delta and turn_res.text:
-                # Codex may deliver a completed agentMessage without deltas.
+            if not saw_delta and turn_res.text:
+                # Some CLIs return a final message without streaming deltas.
                 emit_speech(self.scrubber.feed(run_id, stream_id, turn_res.text))
             emit_speech(self.scrubber.finish(run_id, stream_id, completed=True))
 
@@ -2647,8 +2665,9 @@ class WorkflowDagScheduler:
                     ps = str(n.model.provider).strip()
                     if ps and ps not in contributing:
                         contributing.append(ps)
-        eligible = compute_eligible_reviewer_providers(contributing, is_high_risk=is_high_risk)
-        return True, has_unreviewed, eligible, diff_truncated_req_codex
+        manual_provider = frozen_manual_review_provider(self.store.get_workflow_run(mission.mission_id))
+        eligible = compute_eligible_reviewer_providers(contributing, is_high_risk=is_high_risk, manual_review_provider=manual_provider)
+        return True, has_unreviewed, eligible, diff_truncated_req_codex and manual_provider is None
 
     async def _refresh_provider_quota(
         self,
@@ -3220,7 +3239,7 @@ class WorkflowDagScheduler:
                                     node_id=node_id,
                                 )
                             cand_elig = compute_eligible_reviewer_providers(
-                                cand_contrib, is_high_risk=effective_high_risk
+                                cand_contrib, is_high_risk=effective_high_risk, manual_review_provider=frozen_manual_review_provider(latest_wf)
                             )
                             early_pause_code: str | None = None
                             early_pause_msg = ""
@@ -4089,7 +4108,7 @@ class WorkflowDagScheduler:
                         or post_live_range.is_high_risk
                         or bool(post_live_range.all_protected_touched)
                     )
-                    eligible = compute_eligible_reviewer_providers(contrib, is_high_risk=post_high_risk)
+                    eligible = compute_eligible_reviewer_providers(contrib, is_high_risk=post_high_risk, manual_review_provider=frozen_manual_review_provider(latest_wf))
                     if post_high_risk and spec.model.provider not in eligible:
                         res = WorkflowNodeExecutionResult(
                             output_text=res.output_text,
@@ -4200,7 +4219,7 @@ class WorkflowDagScheduler:
                                     gate_receipt_ids_sha256=g_ids_sha,
                                     reviewer_provider=spec.model.provider,
                                     reviewer_model=spec.model.native_model,
-                                    reviewer_spec_json=compute_policy_json(pol),
+                                    reviewer_spec_json=json.dumps({**pol.to_dict(), "same_provider_review": spec.model.provider in contrib, "diff_truncated": False}, sort_keys=True),
                                     verdict=rev_verdict_norm,
                                     full_diff_reviewed=bool(parsed_rev["full_diff_reviewed"]),
                                     status="valid",

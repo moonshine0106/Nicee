@@ -1,5 +1,7 @@
 import type { MissionDetailDto, WorkflowNodeRunDto, WorkflowRunDetailDto } from "./types";
 
+import { providerLabel } from "./types";
+
 export function isClosedRun(status: string) {
   return status === "completed" || status === "failed" || status === "cancelled";
 }
@@ -37,7 +39,7 @@ function excerpt(value: unknown) {
 export function buildTaskBill(mission: MissionDetailDto, run: WorkflowRunDetailDto) {
   const telemetry = mission.telemetry_summary?.mission_id === run.mission_id ? mission.telemetry_summary : null;
   const rows = telemetry?.by_provider ?? [];
-  const providers = [...new Set(["codex", "antigravity", ...rows.map(r => r.provider)])].map(id => {
+  const providers = [...new Set([...rows.map(r => r.provider), ...run.nodes.map(n => n.provider).filter(Boolean)])].map(id => {
     const row = rows.find(r => r.provider === id);
     const attempts = row?.call_count ?? 0;
     const observed = row?.observed_call_count ?? 0;
@@ -58,7 +60,7 @@ export function buildTaskBill(mission: MissionDetailDto, run: WorkflowRunDetailD
         return known.length ? [`${q.limit_id || id}：${known.join("、")}（${q.observed_at}）`] : [];
       });
     return {
-      id, label: id === "codex" ? "Codex" : id === "antigravity" ? "Antigravity" : id,
+      id, label: providerLabel(id),
       attempts: attempts ? `${attempts} 条尝试记录` : "未知（无尝试记录）",
       usage: attempts ? `用量实测 ${observed}、估算 ${attempts - observed - unknown}、未知 ${unknown}` : null,
       timing: timing(row?.total_duration_s ?? null, row?.timed_call_count, attempts), quotas,

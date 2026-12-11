@@ -15,6 +15,7 @@ import type {
   WorkflowRoutePreviewDto,
   WorkflowSourceKind,
 } from "../shared/types";
+import { suggestModel, missingModel } from "../shared/providerModels";
 import { compareDecimalSeq } from "../shared/types";
 import {
   cloneWorkflowGraph,
@@ -39,21 +40,21 @@ export const FALLBACK_MODEL_CATALOG: ModelCatalogEntry[] = [
     provider: "antigravity",
     native_model: "gemini-4-neon",
     supported_reasoning_levels: ["medium", "high", "xhigh"],
-    available: true,
+    available: false,
     note: "Complex planning & creative architecture",
   },
   {
     provider: "antigravity",
     native_model: "gemini-4-hydrogen",
     supported_reasoning_levels: ["low", "medium", "high"],
-    available: true,
+    available: false,
     note: "Standard implementation workhorse",
   },
   {
     provider: "codex",
     native_model: "gpt-6.2-sol",
     supported_reasoning_levels: ["medium", "high"],
-    available: true,
+    available: false,
     note: "Architecture review, security audit & hard debugging",
   },
 ];
@@ -181,8 +182,13 @@ export function applyWorkspaceBound(
   workspace: BoundWorkspaceInfo,
 ): MissionStudioState {
   // P1-4: Switching workspaces MUST invalidate any previously routed/generated graph + source + risk declarations
-  const reset = resetWorkflowToSelectedPreset(state);
-  return {
+  const firstFactoryBind = !state.workspace && state.selectedPresetId === "default-three-model-loop" &&
+    state.workflowSource === "manual" &&
+    JSON.stringify(state.activeWorkflow) === JSON.stringify(stageModelsToWorkflowGraph(DEFAULT_STAGE_MODELS));
+  const reset = state.workflowSource === "manual"
+    ? { stageModels: state.stageModels, activeWorkflow: state.activeWorkflow }
+    : resetWorkflowToSelectedPreset(state);
+  const next: MissionStudioState = {
     ...state,
     workspace,
     ...reset,
@@ -194,6 +200,20 @@ export function applyWorkspaceBound(
     declaredProtectedPaths: [],
     errorBanner: null,
   };
+  return firstFactoryBind ? applySuggestedModels(next) : next;
+}
+
+// Edits the current draft only. A recommendation never saves a preset or changes the DAG shape.
+export function applySuggestedModels(state: MissionStudioState): MissionStudioState {
+  const catalog = state.workspace?.models_catalog ?? [];
+  if (!catalog.some(m => m.available) || state.workflowSource !== "manual") return state;
+  const graph = cloneWorkflowGraph(state.activeWorkflow);
+  for (const n of graph.nodes) {
+    if (!missingModel(catalog, n.model)) continue;
+    const next = suggestModel(catalog, n.model, n.kind === "review");
+    if (next) n.model = next;
+  }
+  return { ...state, activeWorkflow: graph, stageModels: deriveStageModelsFromWorkflow(graph, state.stageModels) };
 }
 
 export function applyGoalChange(state: MissionStudioState, goal: string): MissionStudioState {
@@ -241,6 +261,10 @@ export function applyPresetsLoaded(
     return state;
   }
   const current = presets.find((p) => p.preset_id === state.selectedPresetId) ?? presets[0];
+  if (!state.presets.length && state.workspace && current.preset_id === "default-three-model-loop") {
+    // The asynchronous initial preset read may complete after bind or a user's first edit.
+    return { ...state, presets };
+  }
   return {
     ...state,
     presets,

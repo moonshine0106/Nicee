@@ -155,6 +155,7 @@ class JsonRpcStdioTransport:
         params: dict[str, Any] | None = None,
         *,
         timeout_s: float = DEFAULT_RPC_TIMEOUT_S,
+        before_send: Callable[[], None] | None = None,
     ) -> Any:
         if not self.is_running:
             raise TransportClosedError(
@@ -178,7 +179,10 @@ class JsonRpcStdioTransport:
             # Cover BOTH write/drain AND awaiting response within a single timeout boundary.
             async with asyncio.timeout(timeout_s if timeout_s > 0 else None):
                 try:
-                    await self._write_json(payload)
+                    if before_send is None:
+                        await self._write_json(payload)
+                    else:
+                        await self._write_json(payload, before_send=before_send)
                 except (BrokenPipeError, ConnectionResetError, OSError) as exc:
                     raise TransportClosedError(
                         f"Failed to write JSON-RPC request `{method}`: {exc}",
@@ -186,7 +190,7 @@ class JsonRpcStdioTransport:
                         stderr_tail=self.stderr_tail,
                     ) from exc
                 return await fut
-        except (asyncio.TimeoutError, asyncio.CancelledError, TransportClosedError):
+        except BaseException:
             self._pending.pop(req_id, None)
             if not fut.done():
                 fut.cancel()
@@ -268,6 +272,7 @@ class JsonRpcStdioTransport:
         obj: dict[str, Any],
         *,
         finalize_under_lock: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> None:
         assert self._proc is not None and self._proc.stdin is not None
         async with self._write_lock:
@@ -275,6 +280,8 @@ class JsonRpcStdioTransport:
                 raise BrokenPipeError("stdin is closing")
             final_obj = finalize_under_lock(obj) if finalize_under_lock is not None else obj
             raw = (json.dumps(final_obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            if before_send is not None:
+                before_send()
             self._proc.stdin.write(raw)
             await self._proc.stdin.drain()
 

@@ -29,8 +29,15 @@ export interface AppMeta {
 /* ========================= Mission Studio DTOs ========================= */
 
 export type StageId = "plan" | "plan_review" | "implement" | "code_review";
-export type ModelProvider = "antigravity" | "codex";
-export type ReasoningLevel = "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+export const PROVIDER_LABELS = {
+  antigravity: "Antigravity", codex: "Codex", deepseek_harness: "DeepSeek Harness", opencode: "OpenCode",
+} as const;
+export type ModelProvider = keyof typeof PROVIDER_LABELS;
+export const ACTIVE_PROVIDERS = Object.keys(PROVIDER_LABELS) as ModelProvider[];
+export function providerLabel(id: string) {
+  return Object.hasOwn(PROVIDER_LABELS, id) ? PROVIDER_LABELS[id as ModelProvider] : id;
+}
+export type ReasoningLevel = "off" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
 export type WorkflowNodeKind = "plan" | "execute" | "review" | "summarize";
 export type ExecuteNodeMode = "answer" | "modify_code";
 export type ReviewNodeTarget = "auto" | "plan" | "candidate_diff" | "review_feedback";
@@ -145,7 +152,23 @@ export interface GateEnvironmentDto {
   strict_offline_reason: string;
 }
 
+export interface ProviderStatusDto {
+  provider: ModelProvider;
+  status: "ready" | "not_installed" | "auth_required" | "auth_unknown" | "no_models" | "probe_failed" | "error";
+  auth_status?: string;
+  installed: boolean | null;
+  authenticated: boolean | null;
+  models_available: boolean;
+  cli_version?: string | null;
+  error?: string | null;
+}
+export interface ModelDiscoveryDto {
+  models_catalog: ModelCatalogEntry[];
+  providers_status: ProviderStatusDto[];
+}
+
 export interface BoundWorkspaceInfo {
+  providers_status?: ProviderStatusDto[];
   gate_environment?: GateEnvironmentDto;
   workspace_handle: string;
   repo_label: string;
@@ -311,6 +334,8 @@ export interface WorkflowCandidateGateDto {
 }
 
 export interface WorkflowCandidateReviewDto {
+  same_provider_review?: boolean;
+  diff_truncated?: boolean;
   evidence_id: string;
   receipt_id: string;
   reviewer_provider: ModelProvider | string;
@@ -342,6 +367,8 @@ export interface WorkflowMergeAuthorizationDto {
 }
 
 export interface WorkflowCandidateMergeSnapshotDto {
+  same_provider_review?: boolean;
+  diff_truncated?: boolean;
   mission_id: string;
   candidate_id: string;
   owner_generation: number;
@@ -367,6 +394,8 @@ export interface GateFailureDto {
 }
 
 export interface WorkflowCandidateDto {
+  same_provider_review?: boolean;
+  diff_truncated?: boolean;
   gate_failure?: GateFailureDto | null;
   candidate_id: string;
   mission_id: string;
@@ -791,6 +820,7 @@ export interface NiceDesktopApi {
 
   // Mission Studio APIs
   selectWorkspaceDialog: (mode?: "open" | "create") => Promise<SelectWorkspaceOutcome>;
+  discoverModels: (workspaceHandle: string) => Promise<{ ok: boolean; discovery?: ModelDiscoveryDto; error?: BridgeErrorPayload }>;
   listPresets: () => Promise<MissionPreset[]>;
   savePreset: (req: SavePresetRequest) => Promise<{ ok: boolean; preset?: MissionPreset; error?: BridgeErrorPayload }>;
   deletePreset: (presetId: string) => Promise<{ ok: boolean; error?: BridgeErrorPayload }>;

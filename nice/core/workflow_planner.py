@@ -22,6 +22,7 @@ from typing import Any, Awaitable, Callable, Iterable, Sequence
 import uuid
 
 from nice.adapters.base import MissionError
+from nice.adapters.registry import ACTIVE_PROVIDERS, get_provider_spec
 from nice.config import (
     APPROVED_PROFILES,
     DEFAULT_PROTECTED_PATH_PATTERNS,
@@ -304,7 +305,7 @@ def _normalize_catalog(
             continue
         provider = str(entry.get("provider") or "").strip()
         native_model = str(entry.get("native_model") or "").strip()
-        if not provider or not native_model:
+        if provider not in ACTIVE_PROVIDERS or not native_model:
             continue
         raw_levels = entry.get("supported_reasoning_levels")
         if isinstance(raw_levels, (list, tuple)) and raw_levels:
@@ -462,6 +463,29 @@ def _pick_model_from_catalog(
         native_model=preferred_model,
         reasoning_level=preferred_reasoning,
     )
+
+
+def singleton_review_provider(graph: WorkflowGraphSnapshot, catalog: Sequence[dict[str, Any]]) -> str | None:
+    """A missing second installation differs from an exhausted quota or a user-selected preset."""
+    live = {m.get("provider") for m in catalog if m.get("available") is True and m.get("provider") in ACTIVE_PROVIDERS}
+    if len(live) == 1 and live == {n.model.provider for n in graph.nodes}:
+        return str(next(iter(live)))
+    return None
+
+
+def _independent_available(graph: WorkflowGraphSnapshot, eligible: Sequence[str]) -> bool:
+    writers = {n.model.provider for n in graph.nodes if n.kind == "execute" and n.execution_mode == "modify_code"}
+    return bool(set(eligible) - writers) if writers else True
+
+
+def choose_planner_model(catalog: Sequence[dict[str, Any]]) -> WorkflowNodeModel | None:
+    active = {m["provider"] for m in catalog if m.get("available", True)}
+    provider = next((p for p in ACTIVE_PROVIDERS if p in active), None)
+    if provider is None:
+        return None
+    return _pick_model_from_catalog(catalog, provider=provider.value,
+                                    preferred_model="gemini-4-neon" if provider == Provider.ANTIGRAVITY else get_provider_spec(provider).default_model,
+                                    preferred_reasoning="medium")
 
 
 def _extract_repo_context_paths(repo_context: dict[str, Any] | None) -> list[str]:
@@ -774,6 +798,11 @@ def validate_generated_workflow_policy(
                     )
                 )
 
+    manual_provider = singleton_review_provider(parsed_graph, catalog)
+    if manual_provider and write_nodes:
+        warnings.append({"code": "SAME_PROVIDER_REVIEW", "severity": "warning",
+                         "message": "单 Provider 同源审阅：候选需要人工确认合并，不能用于无人值守自动合并。"})
+
     # --- Rule 2: High-risk / protected path mandatory cross-provider independent review(plan) ---
     if is_high_risk and write_nodes:
         qualifying_plan_review_ids: set[str] = set()
@@ -786,7 +815,7 @@ def validate_generated_workflow_policy(
             if not upstream_plans:
                 continue
             plan_providers = {p.model.provider for p in upstream_plans}
-            if n.model.provider not in plan_providers:
+            if n.model.provider not in plan_providers or n.model.provider == manual_provider:
                 qualifying_plan_review_ids.add(n.node_id)
 
         # Check every path from any entry node (in-degree 0) to every modify_code node crosses a qualifying review(plan)
@@ -870,10 +899,10 @@ def validate_generated_workflow_policy(
                 }
             )
             elig_by_indep = list(
-                compute_eligible_reviewer_providers(contributing, is_high_risk=is_high_risk)
+                compute_eligible_reviewer_providers(contributing, is_high_risk=is_high_risk, manual_review_provider=manual_provider)
             )
             elig_avail = [p for p in elig_by_indep if p in avail_providers]
-            if diff_truncated_requires_codex:
+            if diff_truncated_requires_codex and not manual_provider:
                 elig_avail = [p for p in elig_avail if p == "codex"]
 
             if eligible_intersection is None:
@@ -907,10 +936,10 @@ def validate_generated_workflow_policy(
                 contributing_write_ids |= consumed_by_write.get(wid, set())
             contributing = sorted({node_by_id[wid].model.provider for wid in contributing_write_ids})
             elig_by_indep = list(
-                compute_eligible_reviewer_providers(contributing, is_high_risk=is_high_risk)
+                compute_eligible_reviewer_providers(contributing, is_high_risk=is_high_risk, manual_review_provider=manual_provider)
             )
             elig_avail = [p for p in elig_by_indep if p in avail_providers]
-            if diff_truncated_requires_codex:
+            if diff_truncated_requires_codex and not manual_provider:
                 elig_avail = [p for p in elig_avail if p == "codex"]
 
             if rn.model.provider not in elig_avail:
@@ -1034,42 +1063,41 @@ def _build_template_graph(
     preferred_non_final_provider: str | None = None,
 ) -> WorkflowGraphSnapshot:
     """Build one of the deterministic v2 DAG templates validated by `parse_and_validate_workflow_graph`."""
-    non_final_provider = "antigravity"
-    if (
-        not offload_non_final_to_antigravity
-        and preferred_non_final_provider in ("antigravity", "codex")
-    ):
+    available = [p.value for p in ACTIVE_PROVIDERS if any(
+        e["provider"] == p and e.get("available", True) for e in catalog)]
+    non_final_provider = available[0] if available else "antigravity"
+    if not offload_non_final_to_antigravity and preferred_non_final_provider in available:
         non_final_provider = preferred_non_final_provider
 
     m_neon_med = _pick_model_from_catalog(
         catalog,
         provider=non_final_provider,
-        preferred_model="gemini-4-neon" if non_final_provider == "antigravity" else "gpt-6.2-sol",
+        preferred_model="gemini-4-neon" if non_final_provider == "antigravity" else get_provider_spec(non_final_provider).default_model,
         preferred_reasoning="medium",
     )
     m_neon_high = _pick_model_from_catalog(
         catalog,
         provider=non_final_provider,
-        preferred_model="gemini-4-neon" if non_final_provider == "antigravity" else "gpt-6.2-sol",
+        preferred_model="gemini-4-neon" if non_final_provider == "antigravity" else get_provider_spec(non_final_provider).default_model,
         preferred_reasoning="high",
     )
     m_h2_med = _pick_model_from_catalog(
         catalog,
         provider=non_final_provider,
-        preferred_model="gemini-4-hydrogen" if non_final_provider == "antigravity" else "gpt-6.2-sol",
+        preferred_model=get_provider_spec(non_final_provider).default_model,
         preferred_reasoning="medium",
     )
-    review_provider = "codex" if non_final_provider == "antigravity" else "antigravity"
+    review_provider = next((p for p in available if p != non_final_provider), non_final_provider if available else "codex")
     m_rev_med = _pick_model_from_catalog(
         catalog,
         provider=review_provider,
-        preferred_model="gpt-6.2-sol" if review_provider == "codex" else "gemini-4-neon",
+        preferred_model="gemini-4-neon" if review_provider == "antigravity" else get_provider_spec(review_provider).default_model,
         preferred_reasoning="medium",
     )
     m_rev_high = _pick_model_from_catalog(
         catalog,
         provider=review_provider,
-        preferred_model="gpt-6.2-sol" if review_provider == "codex" else "gemini-4-neon",
+        preferred_model="gemini-4-neon" if review_provider == "antigravity" else get_provider_spec(review_provider).default_model,
         preferred_reasoning="high",
     )
 
@@ -1313,7 +1341,7 @@ def route_workflow_template(
     preferred_non_final = ctx.get("preferred_non_final_provider")
     offload_non_final = codex_pressure in ("soft_headroom_low", "hard_blocked")
 
-    if offload_non_final and preferred_non_final == "codex":
+    if offload_non_final and preferred_non_final == "codex" and "antigravity" in avail_providers:
         reasons.append("codex_soft_headroom_offload_non_final_to_antigravity")
     elif codex_pressure == "soft_headroom_low":
         reasons.append("codex_soft_headroom_preserved_for_final_review")
@@ -1326,7 +1354,7 @@ def route_workflow_template(
     elif is_high_risk or has_deep_keyword or is_cross_module:
         template_id = "deep"
         risk_level = "high" if is_high_risk else "medium"
-        reasons.append("template_deep_cross_provider_plan_and_final_review")
+        reasons.append("template_deep_cross_provider_plan_and_final_review" if len(avail_providers) > 1 else "template_deep_plan_and_final_review")
     else:
         has_lean_kw = any(k in low for k in _LEAN_LOCAL_KEYWORDS)
         has_std_kw = any(k in low for k in _STANDARD_SCOPE_KEYWORDS)
@@ -1349,13 +1377,13 @@ def route_workflow_template(
 
     graph = _build_template_graph(
         template_id,
-        catalog=catalog,
+        catalog=[{**e, "available": e["available"] and e["provider"] in avail_providers} for e in catalog],
         pause_after_plan_approved=pause_after_plan,
         offload_non_final_to_antigravity=offload_non_final,
         preferred_non_final_provider=str(preferred_non_final) if isinstance(preferred_non_final, str) else None,
     )
 
-    if codex_pressure == "soft_headroom_low" and allow_write:
+    if codex_pressure == "soft_headroom_low" and allow_write and any(n.model.provider == "codex" for n in graph.nodes):
         p_used = quota_detail.get("primary_used_percent")
         s_used = quota_detail.get("secondary_used_percent")
         warnings.append(
@@ -1364,7 +1392,7 @@ def route_workflow_template(
                 "severity": "warning",
                 "message": (
                     f"Codex 额度已触及软保护阈值（primary={p_used}% / secondary={s_used}%），"
-                    "已自动将非终审节点优先分配给 Antigravity，为 Codex 独立终审保留余量。"
+                    "优先将非终审节点分配给其他可用 Provider，为终审保留余量。"
                 ),
             }
         )
@@ -1401,7 +1429,7 @@ def route_workflow_template(
 
     independent_reviewer_available = True
     if allow_write:
-        if not policy_val.eligible_final_review_providers:
+        if not _independent_available(graph, policy_val.eligible_final_review_providers):
             independent_reviewer_available = False
             requires_human = True
             warnings.append(
@@ -1423,7 +1451,7 @@ def route_workflow_template(
                 }
             )
 
-    if is_high_risk and allow_write and "codex" not in avail_providers:
+    if is_high_risk and allow_write and not independent_reviewer_available:
         requires_human = True
 
     return WorkflowRouteDecision(
@@ -1581,9 +1609,9 @@ async def generate_workflow_dag_on_demand(
     store: NiceStore | None = None,
     mission_id: str | None = None,
     owner_generation: int | None = None,
-    planner_provider: str = Provider.ANTIGRAVITY.value,
-    planner_model: str = APPROVED_PROFILES[ModelProfileName.NEON].native_model,
-    planner_reasoning: str = "medium",
+    planner_provider: str | None = None,
+    planner_model: str | None = None,
+    planner_reasoning: str | None = None,
     now_epoch_s: float | None = None,
 ) -> OnDemandDagGenerationResult:
     """Phase 4D.2 bounded on-demand DAG generation (hard cap <= 2 read-only calls).
@@ -1648,7 +1676,7 @@ async def generate_workflow_dag_on_demand(
             deliverable=deep_pv.deliverable,
             allow_write=bool(allow_write),
             codex_quota_pressure=codex_pressure_fb,
-            independent_reviewer_available=bool(deep_pv.eligible_final_review_providers),
+            independent_reviewer_available=_independent_available(deep_graph, deep_pv.eligible_final_review_providers),
             eligible_final_review_providers=deep_pv.eligible_final_review_providers,
             estimated_node_count=len(deep_graph.nodes),
             estimated_calls=len(deep_graph.nodes),
@@ -1656,6 +1684,15 @@ async def generate_workflow_dag_on_demand(
             policy_validation=deep_pv,
             planner_calls_used=0,
         )
+
+    planner_selection = choose_planner_model(catalog)
+    if planner_selection is None:
+        return OnDemandDagGenerationResult(ok=False, error_code="PLANNER_PROVIDER_UNAVAILABLE",
+                                           error_message="没有探测到可用的规划模型。",
+                                           fallback_decision=fallback_decision, requires_human=True)
+    planner_provider = planner_provider or planner_selection.provider
+    planner_model = planner_model or planner_selection.native_model
+    planner_reasoning = planner_reasoning or planner_selection.reasoning_level
 
     # P1-3: Fail-closed when budget accounting is required or partially configured
     if require_budget_context or budget_manager is not None:
@@ -1777,7 +1814,8 @@ async def generate_workflow_dag_on_demand(
                     if allow_write
                     else None
                 ),
-                diff_truncated_requires_codex=diff_truncated_requires_codex,
+                diff_truncated_requires_codex=(diff_truncated_requires_codex
+                    and singleton_review_provider(fallback_decision.graph, catalog) is None),
                 now_epoch_s=now_epoch_s,
             )
             if not b_dec.allowed:
@@ -2013,13 +2051,13 @@ async def generate_workflow_dag_on_demand(
                 reasons=tuple(gen_reasons),
                 warnings=policy_val.warnings,
                 requires_human_confirmation=bool(
-                    policy_val.is_high_risk or not policy_val.deliverable
+                    policy_val.is_high_risk or not policy_val.deliverable or not _independent_available(parsed_graph, policy_val.eligible_final_review_providers)
                 ),
                 recommend_on_demand_generation=False,
                 deliverable=policy_val.deliverable,
                 allow_write=bool(allow_write),
                 codex_quota_pressure=codex_pressure,
-                independent_reviewer_available=bool(policy_val.eligible_final_review_providers),
+                independent_reviewer_available=_independent_available(parsed_graph, policy_val.eligible_final_review_providers),
                 eligible_final_review_providers=policy_val.eligible_final_review_providers,
                 estimated_node_count=len(parsed_graph.nodes),
                 estimated_calls=len(parsed_graph.nodes),

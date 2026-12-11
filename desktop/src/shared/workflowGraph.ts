@@ -15,7 +15,7 @@ import type {
   WorkflowValidationIssue,
   WorkflowValidationResult,
 } from "./types";
-import { isValidModelId } from "./types";
+import { ACTIVE_PROVIDERS, isValidModelId } from "./types";
 
 export const WORKFLOW_NODE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 export const WORKFLOW_EDGE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
@@ -25,8 +25,8 @@ export const MAX_WORKFLOW_EDGES = 96;
 export const MAX_REWORK_ROUNDS = 5;
 export const DEFAULT_REWORK_ROUNDS = 2;
 
-const VALID_PROVIDERS = new Set(["antigravity", "codex"]);
-const VALID_REASONING = new Set(["low", "medium", "high", "xhigh", "max", "ultra"]);
+const VALID_PROVIDERS = new Set<string>(ACTIVE_PROVIDERS);
+const VALID_REASONING = new Set(["off", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const VALID_NODE_KINDS = new Set<WorkflowNodeKind>(["plan", "execute", "review", "summarize"]);
 const VALID_EXECUTION_MODES = new Set<ExecuteNodeMode>(["answer", "modify_code"]);
 const VALID_REVIEW_TARGETS = new Set<ReviewNodeTarget>(["auto", "plan", "candidate_diff", "review_feedback"]);
@@ -798,7 +798,7 @@ export function analyzeWorkflowAdvisories(graph: WorkflowGraphDto): WorkflowAdvi
       code: "CROSS_PROVIDER_HIGH_RISK_MIX",
       severity: "warning",
       title: `跨 Provider 混写高风险预警（${node.title}）`,
-      message: `节点「${node.title}」产出的候选将同时包含 Antigravity 与 Codex 的代码贡献。普通低风险任务可正常运行，但若命中高风险目标或受保护路径（如 auth/、migrations/、security/），合并前将因缺少第三家独立 Provider 而无法完成正式独立审阅（INDEPENDENT_REVIEWER_UNAVAILABLE）。高风险改动建议让参与同一整合分支的写节点统一使用同一 Provider（例如全部用 Antigravity 的 Hydrogen 前端 + Neon 后端/联调，保留 Codex 负责终审；或全部用 Codex 编写、Antigravity 终审）。`,
+      message: `节点「${node.title}」产出的候选包含多个 Provider 的贡献（${providers.join("、")}）。优先保留未参与编写的 Provider 做独立审阅；如只能同源审阅，须由你确认合并，不能无人值守合并。`,
       node_ids: affectedIds,
     });
   }

@@ -85,6 +85,9 @@ export function buildIsolatedPythonEnv({ useWindowsProfile = false } = {}): Reco
   if (process.platform === "win32" && useWindowsProfile) {
     allowKeys.push("USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA");
   }
+  allowKeys.push("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "DSH_HOME", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR",
+    "NICE_AGY_EXE", "NICE_CODEX_EXE", "NICE_DSH_EXE", "NICE_OPENCODE_EXE");
   const env: Record<string, string> = {};
   for (const k of allowKeys) {
     const val = process.env[k];
