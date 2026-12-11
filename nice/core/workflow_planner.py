@@ -688,6 +688,7 @@ def validate_generated_workflow_policy(
     enforce_model_whitelist: bool = True,
     allow_custom_models: bool = False,
     gate_commands: Sequence[Any] | None = None,
+    gate_source: str = "manual",
     declared_protected_paths: Sequence[str] = (),
     provider_quotas: Sequence[ProviderQuotaSnapshotRecord | dict[str, Any]] | None = None,
     budget_policy: BudgetPolicy | None = None,
@@ -989,8 +990,11 @@ def validate_generated_workflow_policy(
     # --- Rule 5: L2 / L3 delivery hard threshold ---
     deliverable = True
     if write_nodes:
-        # P1-5: Never treat `gate_commands=None` as configured L2 gates.
-        gates_configured = bool(gate_commands)
+        # P1-5: Never treat `gate_commands=None` as configured L2 gates in manual mode.
+        # In `gate_source="auto"` mode, Nice discovers & executes real L2 gates against the
+        # committed candidate before allowing `ready_to_merge` or merge.
+        auto_gate_pending = (gate_source == "auto") and not gate_commands
+        gates_configured = bool(gate_commands) or auto_gate_pending
         all_terminal_run_gates = all(
             (twn.gate_policy or "run") == "run" for twn in terminal_write_nodes
         )
@@ -1330,12 +1334,14 @@ def route_workflow_template(
         reasons.extend(r for r in on_demand_reasons if r not in reasons)
 
     raw_gates = ctx.get("gate_commands")
+    gate_source = "auto" if str(ctx.get("gate_source") or "manual").strip() == "auto" else "manual"
     if "has_gate_commands" in ctx:
         has_gate_commands = bool(ctx["has_gate_commands"])
     elif raw_gates is not None:
         has_gate_commands = len(list(raw_gates)) > 0
     else:
         has_gate_commands = False
+    auto_gate_pending = (gate_source == "auto") and not has_gate_commands
 
     pause_after_plan = bool(ctx.get("pause_after_plan_approved", False))
     preferred_non_final = ctx.get("preferred_non_final_provider")
@@ -1416,6 +1422,7 @@ def route_workflow_template(
         allowed_models_catalog=catalog,
         enforce_model_whitelist=True,
         gate_commands=list(raw_gates) if raw_gates is not None else ([["__configured__"]] if has_gate_commands else []),
+        gate_source=gate_source,
         declared_protected_paths=all_protected,
         provider_quotas=provider_quotas,
         budget_policy=policy,
@@ -1442,7 +1449,7 @@ def route_workflow_template(
                     ),
                 }
             )
-        elif not has_gate_commands:
+        elif not has_gate_commands and not auto_gate_pending:
             warnings.append(
                 {
                     "code": "NO_GATE_COMMANDS_CONFIGURED",
@@ -1464,7 +1471,7 @@ def route_workflow_template(
         warnings=tuple(warnings),
         requires_human_confirmation=requires_human,
         recommend_on_demand_generation=rec_on_demand,
-        deliverable=policy_val.deliverable if has_gate_commands else False,
+        deliverable=policy_val.deliverable if (has_gate_commands or auto_gate_pending) else False,
         allow_write=bool(allow_write),
         codex_quota_pressure=codex_pressure,
         independent_reviewer_available=independent_reviewer_available,
@@ -1657,6 +1664,7 @@ async def generate_workflow_dag_on_demand(
             allowed_models_catalog=catalog,
             enforce_model_whitelist=True,
             gate_commands=gate_commands,
+            gate_source="auto" if str(ctx.get("gate_source") or "manual").strip() == "auto" else "manual",
             provider_quotas=provider_quotas,
             budget_policy=policy,
             diff_truncated_requires_codex=diff_truncated_requires_codex,
@@ -2021,6 +2029,7 @@ async def generate_workflow_dag_on_demand(
             allowed_models_catalog=catalog,
             enforce_model_whitelist=True,
             gate_commands=gate_commands,
+            gate_source="auto" if str(ctx.get("gate_source") or "manual").strip() == "auto" else "manual",
             declared_protected_paths=declared_prot,
             provider_quotas=provider_quotas,
             budget_policy=policy,

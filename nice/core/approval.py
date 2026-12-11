@@ -621,6 +621,7 @@ class ApprovalBroker:
         timeout_s: float | None = None,
         read_only_enforce: bool = False,
         acp_stage3_guard: bool = False,
+        auto_allow_worktree_commands: bool = False,
         forbidden_roots: Sequence[Path | str] = (),
         declared_protected_paths: Sequence[str] = (),
         on_approval_created: Callable[[ApprovalRecord], Awaitable[None]] | None = None,
@@ -932,6 +933,46 @@ class ApprovalBroker:
                         )
                         if not still_pending:
                             return pol_dec
+
+            if (
+                auto_allow_worktree_commands
+                and not has_bound_policy
+                and workspace is not None
+                and req.category == "command_execution"
+                and risk.level not in ("high", "critical")
+                and not risk.out_of_workspace
+                and not risk.reasons
+            ):
+                wt_real = Path(os.path.realpath(str(workspace)))
+                forbidden_cmd_roots: list[Path] = [Path(os.path.realpath(str(wt_real / ".git")))]
+                try:
+                    forbidden_cmd_roots.append(Path(os.path.realpath(str(resolve_git_common_dir(wt_real)))))
+                except Exception:
+                    pass
+                for root in forbidden_roots:
+                    if root:
+                        forbidden_cmd_roots.append(Path(os.path.realpath(str(root))))
+                cmd_paths_safe = True
+                for raw_t in req.target_paths:
+                    resolved_t, err_t = _resolve_strict_no_escape(raw_t, wt_real)
+                    if err_t is not None or resolved_t is None:
+                        cmd_paths_safe = False
+                        break
+                    if any(is_path_within(resolved_t, froot) for froot in forbidden_cmd_roots):
+                        cmd_paths_safe = False
+                        break
+                    rel_posix = resolved_t.relative_to(wt_real).as_posix()
+                    if _matches_protected_pattern(rel_posix, DEFAULT_PROTECTED_PATH_PATTERNS) is not None:
+                        cmd_paths_safe = False
+                        break
+                if cmd_paths_safe:
+                    return await asyncio.to_thread(
+                        _commit_under_io_lock,
+                        ApprovalStatus.APPROVED,
+                        decided_by="worktree_command_guard",
+                        comment="Auto-approved non-high-risk command inside isolated worktree.",
+                        want_allow=True,
+                    )
 
             # The same time budget covers queueing, notification and the prompt.
             async with asyncio.timeout_at(deadline) as timer:

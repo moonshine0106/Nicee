@@ -1144,6 +1144,8 @@ export function validateLaunchMissionRequest(
       pause_after_plan_approved: boolean;
       gate_commands: string[][];
       gate_mode: NonNullable<LaunchMissionRequest["gate_mode"]>;
+      gate_source?: "auto" | "manual";
+      auto_route_mode?: "off" | "template";
       workflow?: WorkflowGraphDto;
       max_concurrency?: number;
       workflow_source?: "manual" | "auto_route" | "generated";
@@ -1170,6 +1172,12 @@ export function validateLaunchMissionRequest(
   }
   if (obj.gate_mode !== undefined && obj.gate_mode !== "local" && obj.gate_mode !== "strict_offline") {
     return { ok: false, error: { code: "INVALID_ARGS", message: "无效的质量门禁模式。" } };
+  }
+  if (obj.gate_source !== undefined && obj.gate_source !== "auto" && obj.gate_source !== "manual") {
+    return { ok: false, error: { code: "INVALID_ARGS", message: "无效的门禁来源设置。" } };
+  }
+  if (obj.auto_route_mode !== undefined && obj.auto_route_mode !== "off" && obj.auto_route_mode !== "template") {
+    return { ok: false, error: { code: "INVALID_ARGS", message: "无效的自动路由模式。" } };
   }
   if (!Array.isArray(obj.gate_commands) || obj.gate_commands.length > 20) {
     return { ok: false, error: { code: "INVALID_ARGS", message: "gate_commands must be an array (max 20 rows)." } };
@@ -1281,6 +1289,8 @@ export function validateLaunchMissionRequest(
     goal,
     stage_models: stageModels,
     gate_mode: obj.gate_mode ?? "local",
+    ...(obj.gate_source !== undefined ? { gate_source: obj.gate_source } : {}),
+    ...(obj.auto_route_mode !== undefined ? { auto_route_mode: obj.auto_route_mode } : {}),
     pause_after_plan_approved: Boolean(obj.pause_after_plan_approved),
     gate_commands: gateCommands,
     ...(validatedWorkflow ? { workflow: validatedWorkflow } : {}),

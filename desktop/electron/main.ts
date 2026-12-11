@@ -481,6 +481,8 @@ function registerIpcHandlers(): void {
       stage_models: validated.stage_models,
       pause_after_plan_approved: validated.pause_after_plan_approved,
       gate_mode: validated.gate_mode,
+      ...(validated.gate_source !== undefined ? { gate_source: validated.gate_source } : {}),
+      ...(validated.auto_route_mode !== undefined ? { auto_route_mode: validated.auto_route_mode } : {}),
       gate_commands: validated.gate_commands,
       ...(validated.workflow ? { workflow: validated.workflow } : {}),
       ...(validated.max_concurrency !== undefined ? { max_concurrency: validated.max_concurrency } : {}),
@@ -566,6 +568,7 @@ function registerIpcHandlers(): void {
         allow_write: validated.allow_write,
         pause_after_plan_approved: validated.pause_after_plan_approved,
         gate_commands: validated.gate_commands,
+        gate_source: validated.gate_commands.length === 0 ? "auto" : "manual",
       });
       if (!rpc.ok || !rpc.result) {
         return {

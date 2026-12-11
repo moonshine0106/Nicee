@@ -81,6 +81,7 @@ from nice.core.workflow_candidates import (
     run_candidate_gates,
     run_candidate_review,
     verify_candidate_l2_evidence,
+    workflow_gate_source,
 )
 from nice.core.workflow_graph import (
     apply_pause_after_plan_to_graph,
@@ -372,8 +373,17 @@ def _serialize_workflow_candidates_dto(
     store: NiceStore,
     mission: MissionRecord,
     wf_run: Any,
+    *,
+    node_runs: Sequence[Any] = (),
 ) -> list[dict[str, Any]]:
     cands = store.list_workflow_candidates(mission.mission_id)
+    node_runs_by_cand: dict[str, Any] = {}
+    for nr in node_runs:
+        cid = getattr(nr, "candidate_id", None)
+        if cid:
+            prev = node_runs_by_cand.get(cid)
+            if prev is None or int(getattr(nr, "attempt_no", 0)) >= int(getattr(prev, "attempt_no", 0)):
+                node_runs_by_cand[cid] = nr
     gates_by_candidate = _group_by_candidate_id(store.list_mission_workflow_candidate_gates(mission.mission_id))
     reviews_by_candidate = _group_by_candidate_id(
         store.list_mission_workflow_candidate_reviews(mission.mission_id)
@@ -403,6 +413,19 @@ def _serialize_workflow_candidates_dto(
             and g.candidate_head_sha == c.candidate_head_sha and g.gate_commands_sha256 == wf_run.gate_commands_sha256
         }
         gate_failure = _gate_failure_projection(store, list(current_evidence.values()))
+        cand_nr = node_runs_by_cand.get(c.candidate_id)
+        cand_nr_out = _safe_json_loads(cand_nr.output_json, {}) if cand_nr is not None else {}
+        auto_gate_det = cand_nr_out.get("auto_gate_detection") if isinstance(cand_nr_out, dict) else None
+        if not isinstance(auto_gate_det, dict):
+            auto_gate_det = None
+        if gate_failure is None and cand_nr is not None and not current_evidence:
+            if cand_nr.error_code in ("AUTO_GATE_ENV_UNSUPPORTED", "AUTO_GATE_NO_TESTS_FOUND"):
+                gate_failure = {
+                    "error_code": cand_nr.error_code,
+                    "category": str(cand_nr_out.get("l2_failure_category") or "environment_or_infra_failure"),
+                    "reason": str(cand_nr_out.get("l2_failure_reason") or cand_nr.error_code.lower()),
+                    "summary": str(cand_nr_out.get("l2_failure_summary") or cand_nr.error_message or ""),
+                }
         gates_configured = bool(gate_cmds)
         gates_passed = False
         gate_ids_sha = ""
@@ -451,10 +474,42 @@ def _serialize_workflow_candidates_dto(
             and gates_passed
             and valid_rev is not None
         )
-        def review_flags(r: WorkflowCandidateReviewRecord) -> dict[str, bool]:
-            return candidate_review_warnings(c, r, store.get_review_receipt(r.receipt_id))
-        flags_by_receipt = {r.receipt_id: review_flags(r) for r in c_revs}
-        active_flags = flags_by_receipt[valid_rev.receipt_id] if valid_rev else {}
+        def review_meta(r: WorkflowCandidateReviewRecord) -> dict[str, Any]:
+            receipt = store.get_review_receipt(r.receipt_id)
+            meta: dict[str, Any] = dict(candidate_review_warnings(c, r, receipt))
+            raw_verdict = getattr(receipt, "verdict_raw", None) if receipt is not None else None
+            if isinstance(raw_verdict, str) and raw_verdict.strip():
+                issues: list[str] = []
+                try:
+                    from nice.core.workflow_policy import extract_single_json_object
+
+                    parsed_rv = extract_single_json_object(raw_verdict)
+                    raw_issues = parsed_rv.get("blocking_issues") or parsed_rv.get("findings")
+                    if isinstance(raw_issues, list):
+                        for item in raw_issues[:10]:
+                            if isinstance(item, str) and item.strip():
+                                issues.append(scrub_secret_text(item.strip(), max_len=400))
+                            elif isinstance(item, dict):
+                                txt = str(item.get("detail") or item.get("title") or item.get("message") or "").strip()
+                                if txt:
+                                    issues.append(scrub_secret_text(txt, max_len=400))
+                except Exception:
+                    pass
+                if issues:
+                    meta["blocking_issues"] = issues
+                else:
+                    meta["verdict_summary"] = scrub_secret_text(raw_verdict.strip(), max_len=600)
+            return meta
+
+        meta_by_receipt = {r.receipt_id: review_meta(r) for r in c_revs}
+        active_flags = (
+            {
+                "same_provider_review": bool(meta_by_receipt[valid_rev.receipt_id].get("same_provider_review")),
+                "diff_truncated": bool(meta_by_receipt[valid_rev.receipt_id].get("diff_truncated")),
+            }
+            if valid_rev
+            else {}
+        )
         pending_merge_dto: dict[str, Any] | None = None
         if ready_to_merge and valid_rev is not None:
             pending_merge_dto = {
@@ -503,6 +558,7 @@ def _serialize_workflow_candidates_dto(
                 "gates_configured": gates_configured,
                 "gates_passed": gates_passed,
                 "gate_failure": gate_failure,
+                **({"auto_gate_detection": auto_gate_det} if auto_gate_det is not None else {}),
                 "gates": [
                     {
                         **asdict(g),
@@ -510,7 +566,7 @@ def _serialize_workflow_candidates_dto(
                     }
                     for g in c_gates
                 ],
-                "reviews": [{**asdict(r), **flags_by_receipt[r.receipt_id]} for r in c_revs],
+                "reviews": [{**asdict(r), **meta_by_receipt[r.receipt_id]} for r in c_revs],
                 "merge_authorizations": [asdict(a) for a in c_auths],
                 "has_inflight_merge": has_inflight_auth,
                 "ready_to_merge": ready_to_merge,
@@ -705,7 +761,8 @@ def _serialize_mission_bundle(
             "base_commit_sha": wf_run.base_commit_sha,
             "gate_commands": parse_gate_commands_from_run(wf_run),
             "gate_commands_sha256": wf_run.gate_commands_sha256,
-            "candidates": _serialize_workflow_candidates_dto(store, mission, wf_run),
+            "gate_source": workflow_gate_source(wf_run),
+            "candidates": _serialize_workflow_candidates_dto(store, mission, wf_run, node_runs=node_runs),
             "nodes": [
                 _serialize_workflow_node_run_dto(
                     nr,
@@ -1921,6 +1978,9 @@ class WorkflowWorkerServer:
             if gate_list is not None:
                 repo_ctx["gate_commands"] = gate_list
                 repo_ctx["has_gate_commands"] = len(gate_list) > 0
+            raw_preview_gate_source = str(params.get("gate_source") or "").strip().lower()
+            if raw_preview_gate_source in ("auto", "manual"):
+                repo_ctx["gate_source"] = raw_preview_gate_source
             if "pause_after_plan_approved" in params:
                 repo_ctx["pause_after_plan_approved"] = pause_after_plan
             else:
@@ -2130,6 +2190,10 @@ class WorkflowWorkerServer:
             gate_mode = params.get("gate_mode", "local")
             if gate_mode not in ("local", "strict_offline"):
                 raise WorkerProtocolError("INVALID_PARAMS", "`gate_mode` must be local or strict_offline.")
+            raw_gate_source = params.get("gate_source", "manual")
+            if raw_gate_source not in ("manual", "auto"):
+                raise WorkerProtocolError("INVALID_PARAMS", "`gate_source` must be manual or auto.")
+            gate_source = "manual" if gate_commands else str(raw_gate_source)
             raw_policy_id = params.get("project_policy_id")
             if raw_policy_id is not None and (not isinstance(raw_policy_id, str) or not raw_policy_id.strip()):
                 raise WorkerProtocolError("INVALID_PARAMS", "`project_policy_id` must be a non-empty string if provided.")
@@ -2140,7 +2204,7 @@ class WorkflowWorkerServer:
             if policy and policy.auto_merge_local:
                 gate_mode = "strict_offline"
             # On-demand generation itself may cost a planner call; check before routing.
-            if gate_commands and gate_mode == "strict_offline":
+            if (gate_commands or gate_source == "auto") and gate_mode == "strict_offline":
                 env = probe_gate_environment(gate_mode)
                 if not env["strict_offline_ready"]:
                     recovery = (
@@ -2213,7 +2277,9 @@ class WorkflowWorkerServer:
                         "INVALID_ARGS",
                         "工作流节点模型与 stage_models 冲突，请保持一致后再启动。",
                     )
-            elif auto_route_mode and auto_route_mode not in ("off", "none", "false", "0") and is_auto_route_enabled():
+            elif auto_route_mode == "template" or (
+                auto_route_mode and auto_route_mode not in ("off", "none", "false", "0") and is_auto_route_enabled()
+            ):
                 cached_cat = getattr(self, "_last_models_catalog", None)
                 route_catalog = list(cached_cat) if isinstance(cached_cat, list) and cached_cat else self._build_models_catalog(
                     repo_root,
@@ -2248,6 +2314,7 @@ class WorkflowWorkerServer:
                         {
                             "gate_commands": gate_commands,
                             "has_gate_commands": len(gate_commands) > 0,
+                            "gate_source": gate_source,
                             "pause_after_plan_approved": pause_after_plan_approved,
                             "declared_protected_paths": declared_protected_paths,
                         },
@@ -2283,6 +2350,7 @@ class WorkflowWorkerServer:
                         {
                             "gate_commands": gate_commands,
                             "has_gate_commands": len(gate_commands) > 0,
+                            "gate_source": gate_source,
                             "pause_after_plan_approved": pause_after_plan_approved,
                             "declared_protected_paths": declared_protected_paths,
                         },
@@ -2337,6 +2405,7 @@ class WorkflowWorkerServer:
                 declared_protected_paths=declared_protected_paths,
                 project_policy_id=project_policy_id,
                 gate_mode=gate_mode,
+                gate_source=gate_source,
                 supervisor_pid=self._supervisor_pid,
                 supervisor_create_time_ns=self._supervisor_create_time_ns,
                 worker_pid=os.getpid(),

@@ -169,7 +169,7 @@ export function StudioComposer({
           id={`${baseId}-goal`}
           className="goal-textarea"
           rows={2}
-          placeholder="输入任务目标（Ctrl/Cmd + Enter 启动）"
+          placeholder="输入一句任务目标，例如「做个贪吃蛇小游戏」（Ctrl/Cmd + Enter 启动）"
           value={studio.goal}
           onChange={(e) => onGoalChange(e.target.value)}
           onKeyDown={(e) => {
@@ -180,28 +180,13 @@ export function StudioComposer({
           }}
         />
         <div className="goal-composer-bar">
-          <label htmlFor={`${baseId}-pause-plan`} className="checkbox-inline">
-            <input
-              id={`${baseId}-pause-plan`}
-              type="checkbox"
-              checked={studio.pauseAfterPlanApproved}
-              onChange={(e) => onPauseAfterPlanChange(e.target.checked)}
-            />
-            <span>方案通过后暂停确认</span>
-          </label>
+          <span className="text-muted">
+            {studio.gateCommands.length > 0
+              ? `已指定 ${studio.gateCommands.length} 条自定义验证命令`
+              : "无需预配：Nice 将自动选模型、选流程并独立运行验证测试"}
+          </span>
 
           <div className="goal-composer-actions">
-            {onPreviewWorkflowRoute && (
-              <button
-                type="button"
-                className="btn-ghost"
-                disabled={isBusy || studio.workspace === null || studio.goal.trim().length === 0}
-                onClick={() => void onPreviewWorkflowRoute()}
-              >
-                <NiceIcon icon={Sliders} />
-                <span>{studio.busyAction === "preview_route" ? "匹配中…" : "智能匹配模板"}</span>
-              </button>
-            )}
             <button
               type="button"
               className="btn-primary-pill"
@@ -265,6 +250,52 @@ export function StudioComposer({
         {replacements.some(r => r.suggested) && <button type="button" className="btn-inline-link"
           onClick={onApplySuggestedModels}>替换当前草稿中的缺失模型</button>}
       </div>}
+      {/* Progressive-Disclosure Advanced Options: Models, Workflow, and Manual Quality Gates */}
+      <details className="gate-disclosure" open={studio.gateCommands.length > 0 || studio.hasCustomWorkflowConfig}>
+        <summary className="gate-summary">
+          <NiceIcon icon={Sliders} />
+          <span>高级选项（模型、流程与质量门禁）</span>
+          {(studio.gateCommands.length > 0 || studio.hasCustomWorkflowConfig) && (
+            <span className="text-muted tabular-nums">
+              ({[
+                studio.hasCustomWorkflowConfig ? "已自定义流程" : "",
+                studio.gateCommands.length > 0 ? `${studio.gateCommands.length} 条门禁` : "",
+              ].filter(Boolean).join(" · ")})
+            </span>
+          )}
+        </summary>
+
+        <div className="advanced-options-panel">
+          <div className="goal-composer-bar">
+            <label htmlFor={`${baseId}-pause-plan`} className="checkbox-inline">
+              <input
+                id={`${baseId}-pause-plan`}
+                type="checkbox"
+                checked={studio.pauseAfterPlanApproved}
+                onChange={(e) => onPauseAfterPlanChange(e.target.checked)}
+              />
+              <span>方案通过后暂停确认</span>
+            </label>
+
+            <div className="goal-composer-actions">
+              {onPreviewWorkflowRoute && (
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  disabled={isBusy || studio.workspace === null || studio.goal.trim().length === 0}
+                  onClick={() => void onPreviewWorkflowRoute()}
+                >
+                  <NiceIcon icon={Sliders} />
+                  <span>{studio.busyAction === "preview_route" ? "匹配中…" : "智能匹配模板"}</span>
+                </button>
+              )}
+              <button type="button" className="btn-ghost" onClick={onOpenWorkflowEditor}>
+                <NiceIcon icon={Sliders} />
+                <span>编辑画布</span>
+              </button>
+            </div>
+          </div>
+
       {/* Frameless 4-Stage Model Row (standard linear template) OR Custom DAG Summary Strip */}
       {isStandardGraph ? (
         <div className="stage-selectors-container">
@@ -433,16 +464,7 @@ export function StudioComposer({
           )}
         </div>
       )}
-
-      {/* Progressive-Disclosure Quality Gate Commands */}
-      <details className="gate-disclosure" open={studio.gateCommands.length > 0}>
-        <summary className="gate-summary">
-          <NiceIcon icon={Sliders} />
-          <span>质量门禁</span>
-          {studio.gateCommands.length > 0 && (
-            <span className="text-muted tabular-nums">({studio.gateCommands.length})</span>
-          )}
-        </summary>
+        </div>
 
         <div className="gate-body">
           <div className="gate-toolbar">
@@ -453,9 +475,14 @@ export function StudioComposer({
             </label>
             <button type="button" className="btn-ghost" disabled={isBusy} onClick={addGateCommandRow}>
               <NiceIcon icon={Add} />
-              <span>添加命令</span>
+              <span>手动添加命令</span>
             </button>
           </div>
+          {studio.gateCommands.length === 0 && (
+            <p className="wf-field-hint">
+              默认留空：Nice 会在实现提交后自动探测并独立运行项目测试；如本机缺少运行环境或无测试，将保留候选并如实报告，不会误报交付。
+            </p>
+          )}
 
           {studio.gateMode === "strict_offline" && studio.workspace?.gate_environment?.strict_offline_ready === false && (
             <p role="status" className="text-warn">

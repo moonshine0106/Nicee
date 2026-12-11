@@ -237,6 +237,8 @@ export function App() {
     setStudio((cur) => ({ ...cur, busyAction: "launch_mission", errorBanner: null }));
     const launchStageModels = deriveStageModelsFromWorkflow(snap.activeWorkflow, snap.stageModels);
     const isRoutedOrGenerated = snap.workflowSource !== "manual";
+    const useAutoTemplateRoute = !isRoutedOrGenerated && !snap.hasCustomWorkflowConfig;
+    const gateSource = snap.gateCommands.length === 0 ? "auto" : "manual";
     const res = await window.niceDesktop.launchMission({
       workspace_handle: snap.workspace.workspace_handle,
       goal: snap.goal,
@@ -244,7 +246,10 @@ export function App() {
       pause_after_plan_approved: snap.pauseAfterPlanApproved,
       gate_commands: snap.gateCommands,
       gate_mode: snap.gateMode,
-      workflow: snap.activeWorkflow,
+      gate_source: gateSource,
+      ...(useAutoTemplateRoute
+        ? { auto_route_mode: "template" as const }
+        : { workflow: snap.activeWorkflow }),
       ...(isRoutedOrGenerated
         ? {
             workflow_source: snap.workflowSource,

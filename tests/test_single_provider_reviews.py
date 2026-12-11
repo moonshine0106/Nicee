@@ -35,7 +35,7 @@ class TestSingleProviderReviews(unittest.TestCase):
         async def write_node(mission, node, sources, cwd):
             p = cwd / ".github" / "workflows" / "demo.yml"
             p.parent.mkdir(parents=True)
-            p.write_text("name: smoke\n" + "# sample line\n" * 2600 + "# final line\n", encoding="utf-8")
+            p.write_text("name: smoke\n" + "# sample line\n" * 12000 + "# final line\n", encoding="utf-8")
             return WorkflowNodeExecutionResult(output_text="Added a synthetic CI fixture")
 
         asyncio.run(self.scheduler.run_workflow(mission.mission_id, node_executor=write_node))

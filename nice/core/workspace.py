@@ -1683,7 +1683,7 @@ def compute_commit_diff(
     base_sha: str,
     head_sha: str,
     *,
-    max_diff_chars: int = 24000,
+    max_diff_chars: int = 160000,
 ) -> CommitDiffBundle:
     """Compute strict commit-to-commit diff bundle between `base_sha` and `head_sha` (P0-3).
 

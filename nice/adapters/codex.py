@@ -410,7 +410,7 @@ def _extract_codex_approval_request(
     cwd = str(params.get("cwd")) if params.get("cwd") else None
 
     if method in ("item/commandExecution/requestApproval", "execCommandApproval"):
-        cmd = str(params.get("command") or params.get("parsedCmd") or "")
+        cmd = _normalize_codex_command(params) or str(params.get("parsedCmd") or "")
         return AdapterApprovalRequest(
             provider=Provider.CODEX,
             model_profile=ModelProfileName.SOL,
@@ -630,6 +630,7 @@ class CodexAdapter:
         self._active_turns: dict[str, _ActiveTurnState] = {}
         self._thread_locks: dict[str, asyncio.Lock] = {}
         self._verified_threads: dict[str, dict[str, Any]] = {}
+        self._readonly_git_diff_ranges: dict[str, tuple[str, str]] = {}
         self._last_rate_limits: dict[str, ProviderQuotaSnapshotRecord] = {}
         self._last_account_id: str = ""
         self._last_ordinary_usage_allowed: bool | None = None
@@ -927,6 +928,7 @@ class CodexAdapter:
         workspace_verified_isolated: bool = False,
         stage_policy: StagePolicySpec | None = None,
         require_protocol_evidence: bool = False,
+        readonly_git_diff_range: tuple[str, str] | None = None,
     ) -> SessionHandle:
         if stage_policy is not None:
             if stage_policy.provider != Provider.CODEX:
@@ -1047,6 +1049,14 @@ class CodexAdapter:
                 effective_reasoning=effort,
                 effective_sandbox_or_mode=f"sandbox={sandbox},approval={approval_policy}",
             )
+
+        if readonly_git_diff_range is not None and permission_mode == PermissionMode.READ_ONLY:
+            self._readonly_git_diff_ranges[tid] = (
+                str(readonly_git_diff_range[0]),
+                str(readonly_git_diff_range[1]),
+            )
+        else:
+            self._readonly_git_diff_ranges.pop(tid, None)
 
         return SessionHandle(
             provider=Provider.CODEX,
@@ -1839,6 +1849,28 @@ class CodexAdapter:
             return True
         return False
 
+    def _is_allowed_readonly_git_diff(
+        self,
+        state: _ActiveTurnState,
+        method: str,
+        params: dict[str, Any],
+        command_override: str | None = None,
+    ) -> bool:
+        if method not in ("item/commandExecution/requestApproval", "execCommandApproval"):
+            return False
+        diff_range = self._readonly_git_diff_ranges.get(state.thread_id)
+        if diff_range is None:
+            return False
+        cmd = command_override or _normalize_codex_command(params) or str(params.get("parsedCmd") or "")
+        if not cmd:
+            item_id_ref = str(params.get("itemId") or params.get("item_id") or "")
+            cmd = state.command_strings.get(item_id_ref, "") if item_id_ref else ""
+        if not cmd:
+            return False
+        from nice.core.workflow_policy import _is_exact_full_git_diff_command
+
+        return _is_exact_full_git_diff_command(cmd, base_sha=diff_range[0], head_sha=diff_range[1])
+
     def _guard_server_response_under_lock(
         self,
         method: str,
@@ -1854,7 +1886,8 @@ class CodexAdapter:
         if self._is_thread_drifted(state):
             return _build_codex_approval_reply(method, params, approved=False, cancel_turn=True)
         if state.session.permission_mode == PermissionMode.READ_ONLY:
-            return _build_codex_approval_reply(method, params, approved=False)
+            if not self._is_allowed_readonly_git_diff(state, method, params):
+                return _build_codex_approval_reply(method, params, approved=False)
         if isinstance(result, DeferredApprovalReply):
             try:
                 if not result.consume():
@@ -1908,9 +1941,15 @@ class CodexAdapter:
         if self._is_thread_drifted(state):
             return _build_codex_approval_reply(method, params, approved=False, cancel_turn=True)
 
-        # Second-layer hard READ_ONLY enforcement inside adapter (P0-6)
+        # Second-layer hard READ_ONLY enforcement inside adapter (P0-6),
+        # permitting ONLY the explicitly bound fixed-SHA read-only `git diff` during truncated review.
+        allow_exact_readonly_diff = False
         if state.session.permission_mode == PermissionMode.READ_ONLY:
-            return _build_codex_approval_reply(method, params, approved=False)
+            allow_exact_readonly_diff = self._is_allowed_readonly_git_diff(
+                state, method, params, command_override=req.command
+            )
+            if not allow_exact_readonly_diff:
+                return _build_codex_approval_reply(method, params, approved=False)
 
         decision: AdapterApprovalDecision = await state.on_approval(req)
 
@@ -1919,7 +1958,8 @@ class CodexAdapter:
             return _build_codex_approval_reply(method, params, approved=False, cancel_turn=True)
 
         if decision.approved:
-            await self._record_side_effect(state, f"codex_approved:{req.category}:{req.summary[:80]}", confirmed=False)
+            if not allow_exact_readonly_diff:
+                await self._record_side_effect(state, f"codex_approved:{req.category}:{req.summary[:80]}", confirmed=False)
             # Re-check drift AFTER side-effect persistence await; final check also runs synchronously inside `_write_lock`!
             if self._is_thread_drifted(state) or self._transport is None or not self._transport.is_running:
                 return _build_codex_approval_reply(method, params, approved=False, cancel_turn=True)

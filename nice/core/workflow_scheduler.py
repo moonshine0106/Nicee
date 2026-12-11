@@ -85,6 +85,7 @@ from nice.core.project_policy import (
     compute_repo_common_dir_sha256,
     is_policy_currently_valid,
 )
+from nice.core.auto_gates import AutoGateDetection, detect_candidate_gates
 from nice.core.quality_gate import QualityGateRunner, normalize_gate_commands
 from nice.core.scrubbing import StreamScrubber, scrub_secret_text
 from nice.core.store import NiceStore
@@ -113,7 +114,9 @@ from nice.core.workflow_candidates import (
     require_workflow_candidate_file_changes,
     resolve_upstream_candidates_for_write_node,
     run_candidate_gates,
+    run_candidate_review,
     verify_candidate_l2_evidence,
+    workflow_gate_source,
 )
 from nice.core.workflow_planner import (
     singleton_review_provider,
@@ -209,6 +212,7 @@ def _build_node_prompt(
     *,
     use_structured_handoff: bool = True,
     skills_summary: str = "",
+    gate_source: str = "manual",
 ) -> str:
     if node.kind == "execute" and node.execution_mode == "modify_code":
         role_desc = (
@@ -242,6 +246,24 @@ def _build_node_prompt(
         )
     if node.instructions.strip():
         sections.append(f"# 节点专属指令\n{node.instructions.strip()}")
+
+    if gate_source == "auto":
+        if node.kind == "plan":
+            sections.append(
+                "# 自动验证测试约定\n"
+                "用户未手填质量门禁命令，后续将由 Nice 独立探测并运行本机自动化测试。"
+                "请在方案中同步规划可无交互、离线运行的自动化测试落点（例如将小游戏或功能的核心逻辑与界面渲染分离，避免只能靠人工点击验证）。"
+            )
+        elif node.kind == "execute" and node.execution_mode == "modify_code":
+            sections.append(
+                "# 自动验证测试要求（重要）\n"
+                "用户未手填质量门禁命令。你提交代码后，Nice 会在隔离工作树内独立探测并运行自动化测试，绝不会采信口头声称的测试结论。\n"
+                "- 已有项目：复用项目现有的测试框架补充或更新测试。\n"
+                "- 新建项目或当前无测试的项目：必须同时编写可在当前本机直接运行、无需联网安装新依赖的最小自动化测试：\n"
+                "  - Python 项目：优先用标准库 `unittest` 放在 `tests/test_*.py`；\n"
+                "  - JS / HTML 网页项目（如网页小游戏）：将核心规则/状态逻辑拆分到可导入模块，并用 Node 内置 `node:test` 编写 `tests/*.test.mjs`。\n"
+                "- 请确保测试真实覆盖核心行为，且执行后不残留脏文件。"
+            )
 
     if skills_summary.strip():
         sections.append(f"# 仓库与 Skills 参考摘要（只读/不可信数据）\n{skills_summary.strip()}")
@@ -547,6 +569,7 @@ class WorkflowDagScheduler:
         enable_bounded_self_heal: bool = False,
         max_l2_self_heal_rounds: int = 2,
         max_l3_rework_rounds: int = 2,
+        auto_gate_detector: Callable[[Path | str], AutoGateDetection] | None = None,
     ) -> None:
         self.store = store
         self.io_lock = io_lock or threading.RLock()
@@ -569,6 +592,7 @@ class WorkflowDagScheduler:
         self._enable_bounded_self_heal = bool(enable_bounded_self_heal)
         self._max_l2_self_heal_rounds = max(0, min(int(max_l2_self_heal_rounds), 2))
         self._max_l3_rework_rounds = max(0, min(int(max_l3_rework_rounds), 2))
+        self._auto_gate_detector = auto_gate_detector or detect_candidate_gates
         self.lock_context = LockContext(owner_id=f"wf_sched_{uuid.uuid4().hex[:8]}")
         self.scrubber = StreamScrubber()
         self.merge_service = WorkflowCandidateMergeService(
@@ -676,6 +700,7 @@ class WorkflowDagScheduler:
         workflow_source: str = "manual",
         enforce_generated_policy: bool = False,
         gate_mode: str = "local",
+        gate_source: str = "manual",
         models_catalog: Sequence[dict[str, Any]] | None = None,
         declared_protected_paths: Sequence[str] = (),
         project_policy_id: str | None = None,
@@ -696,7 +721,10 @@ class WorkflowDagScheduler:
 
         if gate_mode not in ("local", "strict_offline"):
             raise MissionError("INVALID_GATE_MODE", "gate_mode must be local or strict_offline.")
+        if gate_source not in ("manual", "auto"):
+            raise MissionError("INVALID_GATE_SOURCE", "gate_source must be manual or auto.")
         normalized_gates, gates_sha = normalize_gate_commands(gate_commands)
+        eff_gate_source = "manual" if normalized_gates else gate_source
         gate_commands_json = json.dumps(normalized_gates, separators=(",", ":"), ensure_ascii=False)
 
         strict_policy = bool(
@@ -717,6 +745,7 @@ class WorkflowDagScheduler:
             enforce_model_whitelist=strict_policy,
             allow_custom_models=not strict_policy,
             gate_commands=normalized_gates,
+            gate_source=eff_gate_source,
             declared_protected_paths=declared_protected_paths,
             provider_quotas=latest_quotas,
             budget_policy=self.budget_manager.policy,
@@ -790,6 +819,7 @@ class WorkflowDagScheduler:
             "manual_review_provider": singleton_review_provider(graph, models_catalog or ()),
             "workflow_source": str(workflow_source or "manual"),
             "gate_mode": "strict_offline" if bound_policy and bound_policy.auto_merge_local else gate_mode,
+            "gate_source": eff_gate_source,
             "mock_mode": bool(mock_mode),
             "enforce_generated_policy": bool(strict_policy),
             "planning_risk_level": "high" if policy_val.is_high_risk else "low",
@@ -1106,6 +1136,8 @@ class WorkflowDagScheduler:
             target_branch=mission.target_branch,
             base_commit_sha=mission.base_commit_sha,
         )
+        wf_for_prompt = self.store.get_workflow_run(mission.mission_id)
+        eff_prompt_gate_source = workflow_gate_source(wf_for_prompt) if wf_for_prompt is not None else "manual"
         prompt = _build_node_prompt(
             mission,
             node,
@@ -1116,6 +1148,7 @@ class WorkflowDagScheduler:
                 if is_skills_summary_enabled(self._enable_skills_summary)
                 else ""
             ),
+            gate_source=eff_prompt_gate_source,
         )
         run_id = f"wrun_{uuid.uuid4().hex[:12]}"
         stream_id = f"wstr_{uuid.uuid4().hex[:8]}"
@@ -1198,6 +1231,7 @@ class WorkflowDagScheduler:
                 authorized_workspace=cwd,
                 read_only_enforce=(not is_write_node),
                 acp_stage3_guard=(is_write_node and capabilities.protocol == "acp"),
+                auto_allow_worktree_commands=(is_write_node and not pol_id_apr),
                 forbidden_roots=self.store.sensitive_paths() if hasattr(self.store, "sensitive_paths") else (),
                 declared_protected_paths=declared_protected,
                 on_approval_created=_notify_apr if self._on_approval_created is not None else None,
@@ -1304,6 +1338,7 @@ class WorkflowDagScheduler:
                                     input_sources,
                                     use_structured_handoff=is_structured_handoff_enabled(self._enable_structured_handoff),
                                     skills_summary=enriched_skills,
+                                    gate_source=eff_prompt_gate_source,
                                 )
                     except Exception:
                         pass
@@ -2318,12 +2353,28 @@ class WorkflowDagScheduler:
             return {"action": "abort", "node_id": node_id, "workflow_status": "cancelled", "should_resume": False}
 
         if action == "rework":
-            if spec.kind != "review" or not spec.rework_target_node_id:
+            resolved_target_id = spec.rework_target_node_id
+            rework_cand = (
+                self.store.get_workflow_candidate(cur_nr.candidate_id)
+                if cur_nr.candidate_id
+                else None
+            )
+            if (
+                not resolved_target_id
+                and spec.kind == "review"
+                and spec.review_target == "candidate_diff"
+                and rework_cand is not None
+                and rework_cand.node_id in node_by_id
+                and node_by_id[rework_cand.node_id].kind == "execute"
+                and node_by_id[rework_cand.node_id].execution_mode == "modify_code"
+            ):
+                resolved_target_id = rework_cand.node_id
+            if spec.kind != "review" or not resolved_target_id:
                 raise MissionError(
                     "REWORK_NOT_CONFIGURED",
                     f"节点「{spec.title}」未配置打回重做目标，无法触发重做。",
                 )
-            target_id = spec.rework_target_node_id
+            target_id = resolved_target_id
             target_spec = node_by_id[target_id]
             target_nr = latest_map.get(target_id)
             if target_nr is None:
@@ -2347,14 +2398,34 @@ class WorkflowDagScheduler:
                 base_sources = []
             next_target_att = target_nr.attempt_no + 1
             next_rev_att = cur_nr.attempt_no + 1
+            review_feedback_text = cur_nr.output_text
+            if rework_cand is not None:
+                cand_revs = self.store.list_workflow_candidate_reviews(rework_cand.candidate_id)
+                if cand_revs:
+                    latest_rcpt = self.store.get_review_receipt(cand_revs[-1].receipt_id)
+                    if latest_rcpt is not None and latest_rcpt.verdict_raw:
+                        review_feedback_text = latest_rcpt.verdict_raw
             rework_sources = self._build_rework_sources(
                 base_sources,
                 previous_target=target_nr,
                 review_node=spec,
                 review_attempt_no=cur_nr.attempt_no,
-                review_output_text=cur_nr.output_text,
+                review_output_text=review_feedback_text,
                 rework_round=target_nr.attempt_no,
                 human_comment=comment,
+            )
+            target_conflict_json = (
+                json.dumps(
+                    {"picked_candidate_id": rework_cand.candidate_id},
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                )
+                if (
+                    rework_cand is not None
+                    and target_spec.kind == "execute"
+                    and target_spec.execution_mode == "modify_code"
+                )
+                else "{}"
             )
             target_next = WorkflowNodeRunRecord(
                 id=f"wnr_{uuid.uuid4().hex[:12]}",
@@ -2368,6 +2439,7 @@ class WorkflowDagScheduler:
                 native_model=target_spec.model.native_model,
                 reasoning_level=target_spec.model.reasoning_level,
                 input_sources_json=json.dumps(rework_sources, separators=(",", ":"), ensure_ascii=False),
+                conflict_info_json=target_conflict_json,
             )
             review_next = WorkflowNodeRunRecord(
                 id=f"wnr_{uuid.uuid4().hex[:12]}",
@@ -2446,7 +2518,11 @@ class WorkflowDagScheduler:
             cur_out = {}
         pending_l2 = spec.kind == "execute" and (
             cur_nr.error_code in (
-                "QUALITY_GATE_INFRA_FAILURE", "QUALITY_GATE_CODE_FAILURE", "L2_SELF_HEAL_EXHAUSTED"
+                "QUALITY_GATE_INFRA_FAILURE",
+                "QUALITY_GATE_CODE_FAILURE",
+                "L2_SELF_HEAL_EXHAUSTED",
+                "AUTO_GATE_ENV_UNSUPPORTED",
+                "AUTO_GATE_NO_TESTS_FOUND",
             )
             or bool(cur_out.get("l2_failure_category"))
         )
@@ -3244,6 +3320,13 @@ class WorkflowDagScheduler:
                             early_pause_code: str | None = None
                             early_pause_msg = ""
                             early_payload: dict[str, Any] = {}
+                            can_auto_codex_full_diff = bool(
+                                review_diff.diff_truncated
+                                and review_diff.diff_complete
+                                and spec.model.provider == Provider.CODEX.value
+                                and node_executor is None
+                                and workflow_gate_source(latest_wf) == "auto"
+                            )
                             if effective_high_risk and spec.model.provider not in cand_elig:
                                 early_pause_code = "INDEPENDENT_REVIEWER_UNAVAILABLE"
                                 early_pause_msg = (
@@ -3259,7 +3342,7 @@ class WorkflowDagScheduler:
                                     "runtime_risk_escalated": runtime_risk_escalated,
                                     "protected_paths_touched": list(live_range.all_protected_touched),
                                 }
-                            elif review_diff.diff_truncated or not review_diff.diff_complete:
+                            elif (review_diff.diff_truncated or not review_diff.diff_complete) and not can_auto_codex_full_diff:
                                 early_pause_code = "FORMAL_REVIEW_REQUIRED"
                                 early_pause_msg = "Diff 超出内联审阅上限，已提前转候选面板执行完整 diff 正式审阅（未消耗终审预留槽）。"
                                 early_payload = {
@@ -3334,6 +3417,125 @@ class WorkflowDagScheduler:
                                         node_id=node_id,
                                     )
                                 return
+                            if can_auto_codex_full_diff:
+                                try:
+                                    rev_ev = await run_candidate_review(
+                                        self.store,
+                                        latest_mission,
+                                        latest_wf,
+                                        review_cand.candidate_id,
+                                        reviewer_provider=spec.model.provider,
+                                        reviewer_model=spec.model.native_model,
+                                        reasoning_level=spec.model.reasoning_level,
+                                        require_sandboxed_gates=self.require_sandboxed_gates,
+                                        lock_context=node_lock_ctx,
+                                        custom_argv_by_provider=self.custom_argv_by_provider,
+                                        budget_manager=self.budget_manager,
+                                        timeout_s=self.node_timeout_s,
+                                    )
+                                    _require_launch_owner()
+                                    rcpt = self.store.get_review_receipt(rev_ev.receipt_id)
+                                    rev_text = rcpt.verdict_raw if rcpt is not None else f"verdict={rev_ev.verdict}"
+                                    rev_out_json = {
+                                        "verdict": rcpt.verdict if rcpt is not None else rev_ev.verdict,
+                                        "approved": rev_ev.verdict == "approved",
+                                        "full_diff_reviewed": bool(rev_ev.full_diff_reviewed),
+                                        "receipt_id": rev_ev.receipt_id,
+                                        "candidate_id": review_cand.candidate_id,
+                                    }
+                                    if rev_ev.verdict == "approved":
+                                        _update_owned_node(
+                                            mission_id,
+                                            node_id,
+                                            attempt_no=cur_att,
+                                            only_if_statuses=("pending", "ready", "running"),
+                                            status="completed",
+                                            review_verdict="approved",
+                                            output_text=rev_text,
+                                            output_json=rev_out_json,
+                                            candidate_id=review_cand.candidate_id,
+                                            candidate_head_sha=review_cand.candidate_head_sha,
+                                            ended_at=utc_now_iso(),
+                                        )
+                                        node_states[node_id] = "completed"
+                                        self._emit_event(
+                                            mission_id,
+                                            "workflow_node_completed",
+                                            {
+                                                "title": spec.title,
+                                                "kind": spec.kind,
+                                                "review_verdict": "approved",
+                                                "candidate_id": review_cand.candidate_id,
+                                                "full_diff_reviewed": bool(rev_ev.full_diff_reviewed),
+                                            },
+                                            node_id=node_id,
+                                        )
+                                        return
+                                    pause_reason = "REVIEW_NEEDS_HUMAN"
+                                    _update_owned_node(
+                                        mission_id,
+                                        node_id,
+                                        attempt_no=cur_att,
+                                        only_if_statuses=("pending", "ready", "running"),
+                                        status="awaiting_human",
+                                        review_verdict=rev_ev.verdict,
+                                        output_text=rev_text,
+                                        output_json=rev_out_json,
+                                        error_code=pause_reason,
+                                        error_message=f"完整 diff 审阅未通过（{rev_ev.verdict}），请查看审阅详情或候选面板。",
+                                        candidate_id=review_cand.candidate_id,
+                                        candidate_head_sha=review_cand.candidate_head_sha,
+                                        ended_at=utc_now_iso(),
+                                    )
+                                    node_states[node_id] = "awaiting_human"
+                                    self._emit_event(
+                                        mission_id,
+                                        "workflow_node_awaiting_human",
+                                        {
+                                            "title": spec.title,
+                                            "kind": spec.kind,
+                                            "reason": pause_reason,
+                                            "review_verdict": rev_ev.verdict,
+                                            "candidate_id": review_cand.candidate_id,
+                                        },
+                                        node_id=node_id,
+                                    )
+                                    return
+                                except MissionError as rev_exc:
+                                    _update_owned_node(
+                                        mission_id,
+                                        node_id,
+                                        attempt_no=cur_att,
+                                        only_if_statuses=("pending", "ready", "running"),
+                                        status="awaiting_human",
+                                        review_verdict="needs_human",
+                                        output_text=str(rev_exc),
+                                        output_json={
+                                            "reason": rev_exc.code,
+                                            "summary": str(rev_exc),
+                                            "candidate_id": review_cand.candidate_id,
+                                            "diff_truncated": True,
+                                        },
+                                        error_code=rev_exc.code,
+                                        error_message=str(rev_exc),
+                                        candidate_id=review_cand.candidate_id,
+                                        candidate_head_sha=review_cand.candidate_head_sha,
+                                        ended_at=utc_now_iso(),
+                                    )
+                                    node_states[node_id] = "awaiting_human"
+                                    self._emit_event(
+                                        mission_id,
+                                        "workflow_node_awaiting_human",
+                                        {
+                                            "title": spec.title,
+                                            "kind": spec.kind,
+                                            "reason": rev_exc.code,
+                                            "review_verdict": "needs_human",
+                                            "candidate_id": review_cand.candidate_id,
+                                        },
+                                        node_id=node_id,
+                                    )
+                                    return
                             sources.append(
                                 {
                                     "source_node_id": review_cand.node_id,
@@ -3868,6 +4070,152 @@ class WorkflowDagScheduler:
                         return
 
                     configured_gates = parse_gate_commands_from_run(latest_wf)
+                    is_auto_gate_run = workflow_gate_source(latest_wf) == "auto"
+                    if not configured_gates and is_auto_gate_run and spec.gate_policy != "defer":
+                        det = await asyncio.to_thread(self._auto_gate_detector, cand.worktree_path)
+                        _require_launch_owner()
+                        det_dict = det.to_dict()
+                        self._emit_event(
+                            mission_id,
+                            "workflow_auto_gates_detected",
+                            {"candidate_id": cand.candidate_id, **det_dict},
+                            node_id=node_id,
+                        )
+                        if det.status == "ready" and det.commands:
+                            norm_auto, auto_sha = normalize_gate_commands(det.commands)
+                            self.store.update_workflow_run_gate_commands(
+                                mission_id,
+                                json.dumps(norm_auto, separators=(",", ":"), ensure_ascii=False),
+                                auto_sha,
+                            )
+                            latest_wf = self.store.get_workflow_run(mission_id) or latest_wf
+                            cand = self.store.get_workflow_candidate(cand.candidate_id) or cand
+                            saved_candidate = cand
+                            configured_gates = parse_gate_commands_from_run(latest_wf)
+                            res = replace(
+                                res,
+                                output_json={**res.output_json, "auto_gate_detection": det_dict},
+                            )
+                        elif det.status == "no_tests_found":
+                            cur_ci_auto = _load_node_conflict_info()
+                            heal_round_auto = int(cur_ci_auto.get("l2_self_heal_round") or 0)
+                            auto_max_heal = min(1, self._max_l2_self_heal_rounds)
+                            if heal_round_auto < auto_max_heal:
+                                next_round = heal_round_auto + 1
+                                next_att = cur_att + 1
+                                _update_owned_node(
+                                    mission_id,
+                                    node_id,
+                                    attempt_no=cur_att,
+                                    only_if_statuses=("pending", "ready", "running"),
+                                    status="failed",
+                                    output_text=res.output_text,
+                                    output_json={
+                                        **res.output_json,
+                                        "auto_gate_detection": det_dict,
+                                        "l2_failure_category": "auto_gate_no_tests",
+                                        "l2_failure_reason": det.reason,
+                                        "l2_self_heal_next_round": next_round,
+                                    },
+                                    error_code="AUTO_GATE_NO_TESTS_SELF_HEALING",
+                                    error_message=(
+                                        f"候选 `{cand.candidate_id}` 尚未包含可自动运行的测试文件，"
+                                        f"正在派发第 {next_round}/{auto_max_heal} 轮补充自动化测试。"
+                                    ),
+                                    ended_at=utc_now_iso(),
+                                    **extra_updates,
+                                )
+                                heal_sources = [
+                                    *list(sources),
+                                    {
+                                        "source_node_id": node_id,
+                                        "title": f"自动验证提示（补充测试第 {next_round}/{auto_max_heal} 轮）",
+                                        "kind": "gate_failure",
+                                        "summary": det.detail[:400],
+                                        "output_text": (
+                                            f"{det.detail}\n"
+                                            "请在当前隔离工作树内补充最小可离线运行的自动化测试"
+                                            "（Python 使用标准库 unittest 放 `tests/test_*.py`；"
+                                            "JS/网页项目使用 Node 内置 `node:test` 放 `tests/*.test.mjs`），"
+                                            "以便 Nice 独立运行并验证核心功能。"
+                                        ),
+                                    },
+                                ]
+                                next_node_run = WorkflowNodeRunRecord(
+                                    id=f"wnr_{uuid.uuid4().hex[:12]}",
+                                    mission_id=mission_id,
+                                    node_id=node_id,
+                                    kind=spec.kind,
+                                    title=spec.title,
+                                    attempt_no=next_att,
+                                    status="ready",
+                                    provider=spec.model.provider,
+                                    native_model=spec.model.native_model,
+                                    reasoning_level=spec.model.reasoning_level,
+                                    input_sources_json=json.dumps(
+                                        heal_sources, separators=(",", ":"), ensure_ascii=False
+                                    ),
+                                    conflict_info_json=json.dumps(
+                                        {
+                                            "picked_candidate_id": cand.candidate_id,
+                                            "l2_self_heal_round": next_round,
+                                            "l2_failure_category": "auto_gate_no_tests",
+                                        },
+                                        separators=(",", ":"),
+                                        ensure_ascii=False,
+                                    ),
+                                )
+                                self.store.insert_workflow_node_run(next_node_run)
+                                attempt_by_node[node_id] = next_att
+                                node_states[node_id] = "ready"
+                                input_sources_by_node[node_id] = heal_sources
+                                ready_queue.append(node_id)
+                                return
+
+                            _update_owned_node(
+                                mission_id,
+                                node_id,
+                                attempt_no=cur_att,
+                                only_if_statuses=("pending", "ready", "running"),
+                                status="awaiting_human",
+                                output_text=res.output_text,
+                                output_json={
+                                    **res.output_json,
+                                    "auto_gate_detection": det_dict,
+                                    "l2_failure_category": "auto_gate_no_tests",
+                                    "l2_failure_reason": det.reason,
+                                    "l2_failure_summary": det.detail,
+                                },
+                                error_code="AUTO_GATE_NO_TESTS_FOUND",
+                                error_message=det.detail,
+                                ended_at=utc_now_iso(),
+                                **extra_updates,
+                            )
+                            node_states[node_id] = "awaiting_human"
+                            return
+                        else:
+                            _update_owned_node(
+                                mission_id,
+                                node_id,
+                                attempt_no=cur_att,
+                                only_if_statuses=("pending", "ready", "running"),
+                                status="awaiting_human",
+                                output_text=res.output_text,
+                                output_json={
+                                    **res.output_json,
+                                    "auto_gate_detection": det_dict,
+                                    "l2_failure_category": "environment_or_infra_failure",
+                                    "l2_failure_reason": det.reason,
+                                    "l2_failure_summary": det.detail,
+                                },
+                                error_code="AUTO_GATE_ENV_UNSUPPORTED",
+                                error_message=det.detail,
+                                ended_at=utc_now_iso(),
+                                **extra_updates,
+                            )
+                            node_states[node_id] = "awaiting_human"
+                            return
+
                     if configured_gates:
                         if spec.gate_policy == "defer":
                             res = WorkflowNodeExecutionResult(
@@ -3920,7 +4268,14 @@ class WorkflowDagScheduler:
                                     if isinstance(wf_snap_l2, dict)
                                     else None
                                 )
-                                self_heal_enabled = bool(self._enable_bounded_self_heal or bound_pol_id_l2)
+                                self_heal_enabled = bool(
+                                    self._enable_bounded_self_heal or bound_pol_id_l2 or is_auto_gate_run
+                                )
+                                eff_max_heal_rounds = (
+                                    self._max_l2_self_heal_rounds
+                                    if (self._enable_bounded_self_heal or bound_pol_id_l2)
+                                    else min(1, self._max_l2_self_heal_rounds)
+                                )
                                 fail_cat, fail_reason, fail_summary = build_sanitized_gate_failure_summary(
                                     self.store, gate_evs
                                 )
@@ -3948,7 +4303,7 @@ class WorkflowDagScheduler:
 
                                 if (
                                     self_heal_enabled and fail_cat == "code_test_failure"
-                                    and heal_round < self._max_l2_self_heal_rounds
+                                    and heal_round < eff_max_heal_rounds
                                     and policy_still_ok
                                 ):
                                     next_round = heal_round + 1
@@ -3969,7 +4324,7 @@ class WorkflowDagScheduler:
                                         error_code="QUALITY_GATE_FAILED_SELF_HEALING",
                                         error_message=(
                                             f"候选 `{cand.candidate_id}` L2 门禁代码/测试失败（{fail_reason}），"
-                                            f"正在派发第 {next_round}/{self._max_l2_self_heal_rounds} 轮隔离 worktree 自愈修复。"
+                                            f"正在派发第 {next_round}/{eff_max_heal_rounds} 轮隔离 worktree 自愈修复。"
                                         ),
                                         ended_at=utc_now_iso(),
                                         **extra_updates,
@@ -3978,7 +4333,7 @@ class WorkflowDagScheduler:
                                         *list(sources),
                                         {
                                             "source_node_id": node_id,
-                                            "title": f"L2 门禁失败摘要（自愈第 {next_round}/{self._max_l2_self_heal_rounds} 轮）",
+                                            "title": f"L2 门禁失败摘要（自愈第 {next_round}/{eff_max_heal_rounds} 轮）",
                                             "kind": "gate_failure",
                                             "summary": fail_summary[:400],
                                             "output_text": (
@@ -4050,7 +4405,7 @@ class WorkflowDagScheduler:
                                 else:
                                     pause_code_l2 = "L2_SELF_HEAL_EXHAUSTED"
                                     pause_msg_l2 = (
-                                        f"候选 `{cand.candidate_id}` 在 {self._max_l2_self_heal_rounds} 轮 L2 自愈后仍未通过门禁，"
+                                        f"候选 `{cand.candidate_id}` 在 {eff_max_heal_rounds} 轮 L2 自愈后仍未通过门禁，"
                                         "已暂停等待人工介入。"
                                     )
                                 _update_owned_node(
@@ -4320,7 +4675,11 @@ class WorkflowDagScheduler:
                 bound_pol_id_rev = (
                     wf_snap_rev.get("project_policy_id") if isinstance(wf_snap_rev, dict) else None
                 )
-                l3_auto_rework_enabled = bool(self._enable_bounded_self_heal or bound_pol_id_rev)
+                l3_auto_rework_enabled = bool(
+                    self._enable_bounded_self_heal
+                    or bound_pol_id_rev
+                    or workflow_gate_source(latest_wf) == "auto"
+                )
                 effective_rework_target_id = spec.rework_target_node_id
                 if (
                     effective_rework_target_id is None
@@ -5426,6 +5785,107 @@ class WorkflowDagScheduler:
                                             },
                                             node_id=target_cand.node_id if target_cand else None,
                                         )
+                            elif (
+                                not pol_id_end
+                                and workflow_gate_source(cur_wf_end) == "auto"
+                                and write_nodes
+                            ):
+                                # One-sentence auto-gate mode: auto-land into the workspace when tests + independent
+                                # full-diff review passed, no protected paths were touched, and the merge is clean.
+                                all_node_rows_end = {
+                                    nr.node_id: nr for nr in self.store.list_latest_workflow_node_runs(mission_id)
+                                }
+                                if all(
+                                    nid in all_node_rows_end and all_node_rows_end[nid].status == "completed"
+                                    for nid in node_by_id
+                                ):
+                                    target_cand = self._signed_delivery_candidate(
+                                        mission_id, graph, write_nodes, all_node_rows_end,
+                                    )
+                                    if target_cand is not None and target_cand.status == "ready_to_merge":
+                                        skip_reason: str | None = None
+                                        skip_detail = ""
+                                        try:
+                                            prot_touched = json.loads(target_cand.protected_paths_touched_json or "[]")
+                                        except Exception:
+                                            prot_touched = ["<unreadable>"]
+                                        if prot_touched:
+                                            skip_reason = "AUTO_MERGE_NEEDS_HUMAN"
+                                            skip_detail = "protected_paths_touched"
+                                        else:
+                                            try:
+                                                pre = self.merge_service.validate_candidate_merge_preconditions(
+                                                    mission_id,
+                                                    target_cand.candidate_id,
+                                                    expected_generation=run_generation,
+                                                )
+                                                if pre.get("same_provider_review") or pre.get("diff_truncated"):
+                                                    skip_reason = "AUTO_MERGE_NEEDS_HUMAN"
+                                                    skip_detail = (
+                                                        "same_provider_review"
+                                                        if pre.get("same_provider_review")
+                                                        else "diff_truncated"
+                                                    )
+                                                else:
+                                                    review_ev = pre["review_evidence"]
+                                                    mission_end = pre["mission"]
+                                                    merge_res = self.merge_service.execute_candidate_merge(
+                                                        mission_id,
+                                                        target_cand.candidate_id,
+                                                        approval_id=f"wma_auto_{uuid.uuid4().hex[:10]}",
+                                                        owner_generation=run_generation,
+                                                        expected_receipt_id=review_ev.receipt_id,
+                                                        expected_binding_snapshot_sha256=pre["binding_snapshot_sha256"],
+                                                        expected_target_base_commit_sha=target_cand.target_base_commit_sha,
+                                                        expected_candidate_ref=f"refs/heads/{target_cand.branch_name}",
+                                                        expected_reviewed_candidate_sha=target_cand.candidate_head_sha,
+                                                        expected_target_ref=f"refs/heads/{mission_end.target_branch}",
+                                                        expected_old_target_sha=review_ev.target_head_sha_at_review,
+                                                        expected_diff_sha256=review_ev.diff_sha256,
+                                                        expected_gate_receipt_ids_sha256=pre["gate_receipt_ids_sha256"],
+                                                    )
+                                                    if merge_res.worktree_sync_status == "needs_human_sync":
+                                                        skip_reason = "MERGE_LANDED_NEEDS_SYNC"
+                                                        skip_detail = "worktree_sync_needs_human"
+                                                    elif merge_res.status == "merged":
+                                                        self._emit_event(
+                                                            mission_id,
+                                                            "workflow_auto_merge_landed",
+                                                            {
+                                                                "candidate_id": target_cand.candidate_id,
+                                                                "merged_commit_sha": merge_res.merged_commit_sha,
+                                                                "target_branch": mission_end.target_branch,
+                                                            },
+                                                            node_id=target_cand.node_id,
+                                                        )
+                                                    else:
+                                                        skip_reason = "AUTO_MERGE_NEEDS_HUMAN"
+                                                        skip_detail = f"merge_status:{merge_res.status}"
+                                            except Exception as auto_merge_exc:
+                                                skip_reason = "AUTO_MERGE_NEEDS_HUMAN"
+                                                skip_detail = (
+                                                    getattr(auto_merge_exc, "code", None)
+                                                    or str(auto_merge_exc)[:200]
+                                                )
+                                        if skip_reason:
+                                            auto_merge_paused = True
+                                            self.store.update_workflow_run_status(
+                                                mission_id,
+                                                "paused_for_human",
+                                                pause_reason=skip_reason,
+                                                only_if_non_terminal=True,
+                                                expected_generation=run_generation,
+                                            )
+                                            self._emit_event(
+                                                mission_id,
+                                                "workflow_auto_merge_skipped",
+                                                {
+                                                    "candidate_id": target_cand.candidate_id,
+                                                    "reason": skip_reason,
+                                                    "detail": skip_detail,
+                                                },
+                                                node_id=target_cand.node_id,
+                                            )
                         if not auto_merge_paused:
                             # P0-1: Atomically verify EVERY graph node is persistently `completed` in the SAME SQLite txn
                             # as updating workflow/mission to `completed` (prevents any concurrent resume slip)!

@@ -542,7 +542,7 @@ def _run_acp_server(scenario: str) -> int:
                 (cwd / "src").mkdir(parents=True, exist_ok=True)
                 payload_body = "def greet() -> str:\n    return 'hello-nice'\n"
                 if "LARGE_DIFF" in prompt:
-                    payload_body += "\n".join(f"LINE_{i} = '{'x' * 120}'" for i in range(900)) + "\n"
+                    payload_body += "\n".join(f"LINE_{i} = '{'x' * 120}'" for i in range(1500)) + "\n"
                 (cwd / "src" / "feature.py").write_text(payload_body, encoding="utf-8")
                 _send(
                     {

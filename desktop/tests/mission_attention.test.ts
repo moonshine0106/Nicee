@@ -173,3 +173,17 @@ test("missing L2 evidence routes to the candidate, not to a completion confirmat
     assert.match(item.next, /不代表任务已经完成/);
   }
 });
+
+test("auto gate env-unsupported and no-tests pauses surface honest non-deliverable guidance", () => {
+  for (const [reason, expectedCat] of [
+    ["AUTO_GATE_ENV_UNSUPPORTED", "gate-environment"],
+    ["AUTO_GATE_NO_TESTS_FOUND", "gates"],
+  ] as const) {
+    const m = summary("m_1", "paused_for_human", reason), d = detail(m);
+    d.workflow_run!.nodes = [{...node("node_implement", "awaiting_human"), candidate_id: "c", error_code: reason}];
+    d.workflow_run!.candidates = [candidate("c")];
+    const [item] = collectMissionAttention(state([m], d));
+    assert.equal(item.category, expectedCat);
+    assert.match(item.next, /验证通过前不会合并/);
+  }
+});

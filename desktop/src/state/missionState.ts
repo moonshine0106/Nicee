@@ -71,6 +71,7 @@ export interface MissionStudioState {
   gateMode: GateMode;
   routePreview: WorkflowRoutePreviewDto | null;
   workflowSource: WorkflowSourceKind;
+  hasCustomWorkflowConfig: boolean;
   declaredProtectedPaths: string[];
   missions: MissionSummaryDto[];
   selectedMissionHandle: string | null;
@@ -124,6 +125,7 @@ export function createInitialMissionState(): MissionStudioState {
     gateMode: "local",
     routePreview: null,
     workflowSource: "manual",
+    hasCustomWorkflowConfig: false,
     declaredProtectedPaths: [],
 
     missions: [],
@@ -197,6 +199,7 @@ export function applyWorkspaceBound(
       : { gateMode: "local", missions: [], selectedMissionHandle: null, activeMissionDetail: null, liveEvents: [], pendingDialog: null }),
     routePreview: null,
     workflowSource: "manual",
+    hasCustomWorkflowConfig: state.workflowSource === "manual" ? state.hasCustomWorkflowConfig : false,
     declaredProtectedPaths: [],
     errorBanner: null,
   };
@@ -247,6 +250,7 @@ export function applyRoutePreviewLoaded(
     stageModels: deriveStageModelsFromWorkflow(cloned, state.stageModels),
     routePreview: route,
     workflowSource: src,
+    hasCustomWorkflowConfig: true,
     declaredProtectedPaths: [...(route.matched_protected_paths ?? [])],
     busyAction: null,
     errorBanner: null,
@@ -285,6 +289,7 @@ export function applyPresetSelected(
   return {
     ...state,
     selectedPresetId: found.preset_id,
+    hasCustomWorkflowConfig: found.preset_id !== "default-three-model-loop",
     stageModels: cloneStageModels(found.stage_models),
     activeWorkflow: resolvePresetWorkflow(found),
   };
@@ -305,6 +310,7 @@ export function applyStageModelChange(
     : state.activeWorkflow;
   return {
     ...state,
+    hasCustomWorkflowConfig: true,
     stageModels: nextStageModels,
     activeWorkflow: nextWorkflow,
   };
@@ -317,6 +323,7 @@ export function applyActiveWorkflowChange(
   const cloned = cloneWorkflowGraph(workflow);
   return {
     ...state,
+    hasCustomWorkflowConfig: true,
     activeWorkflow: cloned,
     stageModels: deriveStageModelsFromWorkflow(cloned, state.stageModels),
   };

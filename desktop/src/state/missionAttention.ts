@@ -40,6 +40,8 @@ export function isL2GatePauseNode(node: WorkflowNodeRunDto | null | undefined): 
     code === "QUALITY_GATE_CODE_FAILURE" ||
     code === "QUALITY_GATE_FAILED" ||
     code === "L2_SELF_HEAL_EXHAUSTED" ||
+    code === "AUTO_GATE_ENV_UNSUPPORTED" ||
+    code === "AUTO_GATE_NO_TESTS_FOUND" ||
     Boolean(node.output_json?.l2_failure_category)
   );
 }
@@ -49,11 +51,17 @@ function pauseExplanation(reason: string | null): Explanation {
     return explain("gates", "候选尚未通过质量门禁", "缺少本次候选的有效门禁结果。", "在候选面板配置并运行门禁，全部通过后返回核验节点。", "重新核验会启动正式审阅，不代表任务已经完成。");
   }
   switch (reason) {
+    case "AUTO_GATE_ENV_UNSUPPORTED":
+      return explain("gate-environment", "环境不支持自动验证", "候选已保留，但本机缺少测试所需运行环境或依赖，未标记为可交付。", "检查缺失环境后重试，或在候选面板手动指定验证命令。", "验证通过前不会合并。");
+    case "AUTO_GATE_NO_TESTS_FOUND":
+      return explain("gates", "未检测到自动化测试", "候选已保留，但未发现可自动运行的测试文件，未标记为可交付。", "在候选面板补充验证命令，或补充测试后重新运行。", "验证通过前不会合并。");
     case "QUALITY_GATE_INFRA_FAILURE":
       return explain("gate-environment", "门禁环境未就绪", "候选已保留，门禁环境需要处理。", "检查失败原因，在同一候选上重跑门禁。", "不会重新规划或实现。");
     case "QUALITY_GATE_CODE_FAILURE":
       return explain("gate-tests", "测试未通过", "候选未通过测试。", "查看失败摘要。", "未通过的候选不会合并。");
     case "MERGE_LANDED_NEEDS_SYNC": return sync;
+    case "AUTO_MERGE_NEEDS_HUMAN":
+      return explain("merge", "待人工确认合并", "测试与审阅已通过，但当前候选需由你手动确认合并（如触及受保护路径、同源审阅或工作区存在未提交改动）。", "在「候选与合并」检查变更并点击「批准并原子合并」。", "已生成的候选代码完整保留，不会丢失。");
     case "PROVIDER_QUOTA_EXHAUSTED": return quota;
     case "PROTECTED_PATH_APPROVAL_REQUIRED": return protectedPath;
     case "CANDIDATE_MERGE_CONFLICT": return conflict;

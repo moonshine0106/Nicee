@@ -144,6 +144,8 @@ export interface MissionPreset {
 }
 
 export type GateMode = "local" | "strict_offline";
+export type GateSource = "auto" | "manual";
+export type AutoRouteMode = "off" | "template";
 
 export interface GateEnvironmentDto {
   local_ready: boolean;
@@ -336,6 +338,8 @@ export interface WorkflowCandidateGateDto {
 export interface WorkflowCandidateReviewDto {
   same_provider_review?: boolean;
   diff_truncated?: boolean;
+  blocking_issues?: string[];
+  verdict_summary?: string;
   evidence_id: string;
   receipt_id: string;
   reviewer_provider: ModelProvider | string;
@@ -387,16 +391,30 @@ export interface WorkflowCandidateMergeSnapshotDto {
 }
 
 export interface GateFailureDto {
-  error_code: "QUALITY_GATE_INFRA_FAILURE" | "QUALITY_GATE_CODE_FAILURE";
+  error_code:
+    | "QUALITY_GATE_INFRA_FAILURE"
+    | "QUALITY_GATE_CODE_FAILURE"
+    | "AUTO_GATE_ENV_UNSUPPORTED"
+    | "AUTO_GATE_NO_TESTS_FOUND";
   category: string;
   reason: string;
   summary: string;
+}
+
+export interface AutoGateDetectionDto {
+  status: "ready" | "no_tests_found" | "env_unsupported" | string;
+  commands: Array<{ gate_name: string; argv: string[] }>;
+  reason: string;
+  detail: string;
+  missing_runtime: string;
+  detected_stack: string;
 }
 
 export interface WorkflowCandidateDto {
   same_provider_review?: boolean;
   diff_truncated?: boolean;
   gate_failure?: GateFailureDto | null;
+  auto_gate_detection?: AutoGateDetectionDto | null;
   candidate_id: string;
   mission_id: string;
   node_id: string;
@@ -478,6 +496,7 @@ export interface WorkflowRunDetailDto {
   base_commit_sha: string;
   gate_commands?: Array<{ gate_index: number; gate_name: string; argv: string[] }>;
   gate_commands_sha256?: string;
+  gate_source?: GateSource;
   candidates?: WorkflowCandidateDto[];
   nodes: WorkflowNodeRunDto[];
   created_at: string;
@@ -607,6 +626,8 @@ export type WorkflowSourceKind = "manual" | "auto_route" | "generated";
 
 export interface LaunchMissionRequest {
   gate_mode?: GateMode;
+  gate_source?: GateSource;
+  auto_route_mode?: AutoRouteMode;
   workspace_handle: string;
   goal: string;
   stage_models: Record<StageId, StageModelSelection>;

@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -315,6 +316,22 @@ def normalize_gate_commands(
     return normalized, hashlib.sha256(digest_payload.encode("utf-8")).hexdigest()
 
 
+def _detect_zero_tests_output(argv: Sequence[str], combined_output: str) -> str | None:
+    """Reject vacuous test-runner invocations that executed 0 tests despite exiting 0."""
+    if not argv or not combined_output:
+        return None
+    joined_low = " ".join(str(a).lower() for a in argv[:5])
+    if "unittest" in joined_low and re.search(r"\bRan\s+0\s+tests?\b", combined_output):
+        return "unittest 执行了 0 个测试用例（Ran 0 tests），不能视为测试通过。"
+    if "pytest" in joined_low and re.search(r"\b(?:collected\s+0\s+items|no\s+tests\s+ran)\b", combined_output, re.I):
+        return "pytest 执行了 0 个测试用例，不能视为测试通过。"
+    exe_name = Path(str(argv[0])).name.lower()
+    if exe_name in ("node", "node.exe") and "--test" in argv[1:4]:
+        if re.search(r"(?m)^(?:#|ℹ)\s*tests\s+0\b", combined_output):
+            return "node --test 执行了 0 个测试用例（tests 0），不能视为测试通过。"
+    return None
+
+
 class QualityGateRunner:
     """Deterministic, sandboxed quality gate executor bound to an exact commit SHA."""
 
@@ -505,14 +522,28 @@ class QualityGateRunner:
                 f"Worktree was dirtied during quality gate ({len(snap_after.porcelain_lines)} status entries)"
             )
 
+        zero_tests_msg = (
+            _detect_zero_tests_output(inner_argv, combined_output)
+            if (not timed_out and exit_code in (0, 5))
+            else None
+        )
         network_ok = (not self.require_network_isolation) or (not sandbox_enforced) or network_isolated
-        passed = (not timed_out) and (exit_code == 0) and head_unchanged and tree_unchanged and network_ok
+        passed = (
+            (not timed_out)
+            and (exit_code == 0)
+            and head_unchanged
+            and tree_unchanged
+            and network_ok
+            and zero_tests_msg is None
+        )
         if integrity_errors:
             summary = f"INTEGRITY VIOLATION: {'; '.join(integrity_errors)}"
         elif timed_out:
             summary = f"Timed out after {eff_timeout}s"
         elif not network_ok:
             summary = f"NETWORK ISOLATION UNVERIFIED: policy={network_policy}"
+        elif zero_tests_msg is not None:
+            summary = f"ZERO TESTS EXECUTED: {zero_tests_msg}"
         elif exit_code == 0:
             summary = f"Passed in {duration_s}s ({backend_name}, network={network_policy}, worktree clean & HEAD unchanged)"
         else:

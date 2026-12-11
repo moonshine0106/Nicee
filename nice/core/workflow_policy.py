@@ -157,35 +157,52 @@ def _validate_relative_path(raw: str, *, label: str = "target") -> str:
     return p_str
 
 
+def _strip_outer_quotes(token: str) -> str:
+    if len(token) >= 2 and ((token[0] == '"' and token[-1] == '"') or (token[0] == "'" and token[-1] == "'")):
+        return token[1:-1]
+    return token
+
+
+def _split_shell_tokens(cmd: str) -> list[str] | None:
+    """Split shell command tokens preserving Windows backslashes inside executable paths."""
+    try:
+        raw = shlex.split(cmd, posix=False)
+    except ValueError:
+        return None
+    return [_strip_outer_quotes(tok) for tok in raw]
+
+
 def _parse_exact_git_diff_argv(cmd: str) -> list[str] | None:
     """Strictly parse `cmd` into exact `git diff ...` argv tokens, rejecting chaining/redirection/substrings."""
     stripped = cmd.strip()
     if not stripped or _SHELL_META_RE.search(stripped):
         return None
-    try:
-        tokens = shlex.split(stripped, posix=True)
-    except ValueError:
-        return None
+    tokens = _split_shell_tokens(stripped)
     if not tokens:
         return None
 
-    exe = Path(tokens[0]).name.lower()
+    exe = Path(tokens[0].replace("\\", "/")).name.lower()
     if exe in _ALLOWED_SHELL_WRAPPERS:
-        inner: str | None = None
+        flag_idx: int | None = None
         for idx in range(1, len(tokens) - 1):
-            if tokens[idx].lower() in _SHELL_WRAPPER_CMD_FLAGS and idx == len(tokens) - 2:
-                inner = tokens[idx + 1]
+            if tokens[idx].lower() in _SHELL_WRAPPER_CMD_FLAGS:
+                flag_idx = idx
                 break
-        if not inner or _SHELL_META_RE.search(inner):
+        if flag_idx is None:
             return None
-        try:
-            tokens = shlex.split(inner, posix=True)
-        except ValueError:
-            return None
-        if not tokens:
-            return None
+        if flag_idx == len(tokens) - 2:
+            inner = tokens[flag_idx + 1]
+            if not inner or _SHELL_META_RE.search(inner):
+                return None
+            tokens = _split_shell_tokens(inner)
+            if not tokens:
+                return None
+        else:
+            tokens = tokens[flag_idx + 1 :]
+            if any(_SHELL_META_RE.search(t) for t in tokens):
+                return None
 
-    if Path(tokens[0]).name.lower() not in ("git", "git.exe"):
+    if Path(tokens[0].replace("\\", "/")).name.lower() not in ("git", "git.exe"):
         return None
     return tokens
 

@@ -36,6 +36,7 @@ from nice.core.budget import PAUSE_REASON_QUOTA_EXHAUSTED, BudgetManager, make_b
 from nice.core.workflow_policy import (
     _classify_mission_risk_and_protected,
     _find_undeclared_protected_touches,
+    _is_exact_full_git_diff_command,
     _parse_final_review_json,
     _profile_for_provider_and_model,
     _verify_fixed_sha_full_diff_read,
@@ -108,6 +109,17 @@ def parse_gate_commands_from_run(wf_run: WorkflowRunRecord) -> list[dict[str, An
     return list(raw) if isinstance(raw, list) else []
 
 
+def workflow_gate_source(wf_run: WorkflowRunRecord) -> str:
+    """Return frozen gate command source (`auto` or `manual`; historical runs default to `manual`)."""
+    try:
+        snap = json.loads(wf_run.snapshot_json or "{}")
+    except Exception:
+        return "manual"
+    if isinstance(snap, dict) and str(snap.get("gate_source") or "").strip() == "auto":
+        return "auto"
+    return "manual"
+
+
 def is_workflow_run_high_risk(wf_run: WorkflowRunRecord) -> bool:
     """Return True if the frozen workflow snapshot carries high-risk classification, declared protected paths, or high-risk node instructions."""
     try:
@@ -157,7 +169,9 @@ def is_workflow_run_policy_deliverable(wf_run: WorkflowRunRecord) -> bool:
         snap.get("enforce_generated_policy") or wf_source in ("auto_route", "generated")
     )
     if strict_policy:
-        if snap.get("policy_deliverable") is False or snap.get("policy_has_terminal_l3") is False:
+        if snap.get("policy_has_terminal_l3") is False:
+            return False
+        if snap.get("policy_deliverable") is False and str(snap.get("gate_source") or "manual") != "auto":
             return False
         return True
 
@@ -1094,6 +1108,9 @@ def classify_gate_failure(gate_result: QualityGateResult | dict[str, Any]) -> tu
     if passed:
         return "none", "gate_passed"
 
+    if summary.startswith("ZERO TESTS EXECUTED:"):
+        return "code_test_failure", "zero_tests_executed"
+
     if exit_code == -2:
         if network_policy == "unverified_firewall_disabled":
             return "environment_or_infra_failure", "unverified_firewall_disabled"
@@ -1307,7 +1324,7 @@ async def run_candidate_review(
     if diff_bundle.diff_truncated and reviewer_provider != Provider.CODEX.value and not allow_partial:
         raise MissionError(
             "TRUNCATED_DIFF_UNVERIFIABLE_BY_PROVIDER",
-            "Diff exceeds the inline limit; select a reviewer capable of proving a complete fixed-SHA read.",
+            "当前改动 diff 超出内联审阅上限，请在审阅模型中选择 Codex（例如 gpt-6.2-sol）以执行完整固定 SHA 审阅。",
         )
 
     binding_sha = compute_candidate_binding_snapshot_sha256(
@@ -1555,8 +1572,17 @@ async def run_candidate_review(
                 f"Complete diff SHA-256: {diff_bundle.diff_sha256}\n"
                 f"Diff truncated: {diff_bundle.diff_truncated}\n"
                 + (
-                    "Partial inline diff (human confirmation required unless full fixed-SHA read is proven):\n"
-                    if diff_bundle.diff_truncated else "Diff:\n"
+                    (
+                        "Inline diff was truncated. Before returning REVIEW_PASS, you MUST run the exact read-only command:\n"
+                        f"`git --no-pager diff --no-color --no-ext-diff --no-textconv {cand.target_base_commit_sha} {cand.candidate_head_sha}`\n"
+                        "(do not pipe, filter, or truncate the output) to inspect the complete diff.\n"
+                        "Partial inline diff preview:\n"
+                    )
+                    if (diff_bundle.diff_truncated and reviewer_provider == Provider.CODEX.value)
+                    else (
+                        "Partial inline diff (human confirmation required unless full fixed-SHA read is proven):\n"
+                        if diff_bundle.diff_truncated else "Diff:\n"
+                    )
                 ) + diff_bundle.unified_diff + "\n"
                 + ("For a partial-only pass, set full_diff_reviewed to false.\n" if allow_partial else "")
                 + 'Respond ONLY with JSON: {"verdict":"REVIEW_PASS|REVIEW_FAIL|REVIEW_BLOCK","approved":true,"blocking_issues":[],"reviewed_base_sha":"...","reviewed_head_sha":"...","full_diff_reviewed":true}'
@@ -1568,6 +1594,27 @@ async def run_candidate_review(
             async def _on_apr(req: AdapterApprovalRequest) -> AdapterApprovalDecision:
                 if approval_handler is not None:
                     return await approval_handler(req)
+                raw_cmd = req.command or ""
+                if not raw_cmd and isinstance(req.raw_params, dict):
+                    pc = req.raw_params.get("command")
+                    if isinstance(pc, list):
+                        raw_cmd = " ".join(str(x) for x in pc)
+                    elif isinstance(pc, str):
+                        raw_cmd = pc
+                if (
+                    req.category == "command_execution"
+                    and raw_cmd
+                    and _is_exact_full_git_diff_command(
+                        raw_cmd,
+                        base_sha=cand.target_base_commit_sha,
+                        head_sha=cand.candidate_head_sha,
+                    )
+                ):
+                    return AdapterApprovalDecision(
+                        approved=True,
+                        reason="Auto-approved exact read-only fixed-SHA git diff for truncated candidate review.",
+                        decided_by="candidate_review_readonly_diff",
+                    )
                 return AdapterApprovalDecision(approved=False, reason="Read-only candidate review forbids side-effect approval")
 
             handle = None
@@ -1583,6 +1630,11 @@ async def run_candidate_review(
                 }
                 if prov_enum == Provider.ANTIGRAVITY:
                     open_kwargs["expected_repo_root"] = repo_root
+                if prov_enum == Provider.CODEX and diff_bundle.diff_truncated:
+                    open_kwargs["readonly_git_diff_range"] = (
+                        cand.target_base_commit_sha,
+                        cand.candidate_head_sha,
+                    )
                 handle = await adapter.open_session(**open_kwargs)
                 if capabilities.supports_quota_probe:
                     fresh_snaps: list[ProviderQuotaSnapshotRecord] = []
