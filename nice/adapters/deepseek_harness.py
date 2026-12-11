@@ -17,4 +17,4 @@ def decode_dsh_model(value: str) -> str:
 
 
 class DeepSeekHarnessAdapter(SimpleAcpAdapter):
-    dialect = AcpDialect(Provider.DEEPSEEK_HARNESS, lambda: [*resolve_dsh_executable(), "--profile", "acp"], decode_dsh_model)
+    dialect = AcpDialect(Provider.DEEPSEEK_HARNESS, lambda: [*resolve_dsh_executable(), "--profile", "acp"], decode_dsh_model, full_config_snapshots=True)

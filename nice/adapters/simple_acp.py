@@ -32,6 +32,7 @@ class AcpDialect:
     provider: Provider
     resolve_default_argv: Callable[[], list[str]]
     decode_model_id: Callable[[str], str] = str
+    full_config_snapshots: bool = False
 
 
 @dataclass
@@ -123,6 +124,23 @@ def _tool_details(tool):
     return category, command, paths, scope
 
 
+def _dsh_repo_inspection(session, tool):
+    """Recognize a completed provider observation, never an authorization to execute.
+
+    DSH labels its native PowerShell call as generic "other". Match only these literal
+    foreground workspace-inspection forms; no PowerShell evaluation or path arguments.
+    """
+    if (session.provider != Provider.DEEPSEEK_HARNESS or session.permission_mode != PermissionMode.READ_ONLY
+            or tool.get("kind") != "other" or tool.get("title") != "pwsh" or tool.get("name", "pwsh") != "pwsh"):
+        return False
+    args = tool.get("rawInput")
+    if (not isinstance(args, dict) or set(args) - {"command", "description"} or "args" in tool
+            or not isinstance(args.get("command"), str)):
+        return False
+    allowed = {"git -C . log --oneline -3", "git -C . status --short", "Get-ChildItem"}
+    return all(part.strip(" \t") in allowed for part in args["command"].split(";"))
+
+
 @dataclass
 class _Turn:
     session: SessionHandle
@@ -132,10 +150,11 @@ class _Turn:
     sync_side: SyncSideEffectCallback | None
     text: list[str] = field(default_factory=list)
     tools: dict = field(default_factory=dict)
+    ambiguous_tool_ids: set[str] = field(default_factory=set)
     uncertain: bool = False
     observed: bool = False
     cancelling: bool = False
-    drift: bool = False
+    violation: str = ""
 
     def emit(self, kind, **payload):
         return self.event(AdapterEvent(kind, self.session.provider, self.session.model_profile,
@@ -156,6 +175,8 @@ class SimpleAcpAdapter:
         self._init = {}
         self._sessions = {}
         self._expected = {}
+        self._model_keys = {}
+        self._session_violations = {}
         self._turns = {}
 
     @property
@@ -248,8 +269,13 @@ class SimpleAcpAdapter:
         if not choice:
             raise ModelPolicyViolationError(f"Model not in ACP catalog: {native_model}")
         locked = {}
+        def canonical(key, value):
+            if not isinstance(value, str):
+                return None
+            return self.dialect.decode_model_id(value) if key == model.key else value
+
         async def select(option, value):
-            if value != option.current:
+            if canonical(option.key, value) != canonical(option.key, option.current):
                 if option.legacy:
                     await self._request("session/set_model" if option.key == "model" else "session/set_mode",
                                         {"sessionId":sid, option.key+"Id":value})
@@ -259,11 +285,11 @@ class SimpleAcpAdapter:
                     # Receipts can be omitted by some dialects; if present they must confirm selection.
                     if "configOptions" in reply:
                         snapshot = {v.key:v.current for v in updated.values()}
-                        if any(snapshot.get(key) != val for key,val in {**locked, option.key:value}.items()):
+                        if any(canonical(key, snapshot.get(key)) != val for key,val in {**locked, option.key:canonical(option.key, value)}.items()):
                             raise ModelPolicyViolationError(f"ACP did not apply requested {option.key}")
                         # Setting model can change the advertised reasoning levels and their current value.
                         found.update(updated)
-            locked[option.key] = value
+            locked[option.key] = canonical(option.key, value)
         await select(model, choice[0])
         reasoning = found.get("reasoning")
         if reasoning and reasoning_level:
@@ -277,6 +303,7 @@ class SimpleAcpAdapter:
                                   if m in mode.values), None)
             if selected_mode:
                 await select(mode, selected_mode)
+        self._model_keys[sid] = model.key
         actual_effort = (reasoning_level or reasoning.current) if reasoning else ""
         binding = ActiveExecutionBinding(stage_policy=stage_policy, bound_repo_common_dir=str(ws.repo_common_dir) if ws else "",
             bound_workspace_path=str(cwd), bound_branch=ws.branch if ws else None, native_session_id=sid,
@@ -299,6 +326,8 @@ class SimpleAcpAdapter:
         sid = session.native_session_id
         if self._sessions.get(sid) is not session or sid in self._turns or not self._transport or not self._transport.is_running:
             raise ModelPolicyViolationError("ACP session is stale, busy or not owned by this process")
+        if sid in self._session_violations:
+            raise ModelPolicyViolationError(self._session_violations[sid])
         if session.verified_branch:
             ws = await asyncio.to_thread(verify_isolated_workspace, session.cwd, expected_repo_root=session.expected_repo_root,
                                          managed_worktree_root=session.managed_worktree_root)
@@ -312,8 +341,8 @@ class SimpleAcpAdapter:
             result = await self._transport.request("session/prompt", {"sessionId":sid, "prompt":[{"type":"text", "text":prompt}]},
                                                    timeout_s=timeout_s or DEFAULT_TURN_TIMEOUT_S, before_send=on_before_rpc_send)
             flushed = await self._transport.flush_notifications(timeout_s=3, baseline_drops=drops)
-            if state.drift:
-                raise ModelPolicyViolationError("ACP selection changed during turn")
+            if state.violation:
+                raise ModelPolicyViolationError(state.violation)
             result = result if isinstance(result, dict) else {}
             stop = result.get("stopReason")
             status = "cancelled" if state.cancelling or stop in {"cancelled", "canceled"} else "completed" if stop == "end_turn" else "failed"
@@ -348,6 +377,8 @@ class SimpleAcpAdapter:
             state.cancelling = True
         self._sessions.clear()
         self._expected.clear()
+        self._model_keys.clear()
+        self._session_violations.clear()
         if transport:
             await transport.close(grace_s=grace_s)
 
@@ -356,23 +387,45 @@ class SimpleAcpAdapter:
             return
         sid = params.get("sessionId")
         state = self._turns.get(sid)
-        if not state:
+        session = self._sessions.get(sid)
+        if not session:
             return
         update = params.get("update") or {}
         tag = update.get("sessionUpdate")
+        violation = ""
         if tag == "config_option_update":
             expected = self._expected[sid]
-            for opt in update.get("configOptions") or []:
-                if opt.get("id") in expected and str(opt.get("currentValue")) != expected[opt["id"]]:
-                    state.drift = True
-        if tag == "current_mode_update" and state.session.applied_mode and update.get("currentModeId") != state.session.applied_mode:
-            state.drift = True
+            seen = set()
+            for opt in update.get("configOptions") or ():
+                if not isinstance(opt, dict) or opt.get("id") not in expected:
+                    continue
+                key = opt["id"]
+                value = opt.get("currentValue")
+                if key == self._model_keys[sid]:
+                    value = self.dialect.decode_model_id(value) if isinstance(value, str) else None
+                if value != expected[key] or key in seen:
+                    violation = f"ACP selection changed or unverified: {key}"
+                seen.add(key)
+            if self.dialect.full_config_snapshots and seen != expected.keys():
+                violation = "ACP selection update missing locked option"
+        if tag == "current_mode_update" and session.applied_mode and update.get("currentModeId") != session.applied_mode:
+            violation = "ACP selection changed: mode"
+        if violation:
+            self._session_violations.setdefault(sid, violation)
+        if not state:
+            return
+        if violation and not state.violation:
+            state.violation = violation
         if tag in ("tool_call","tool_call_update"):
             tid = update.get("toolCallId") or ""
             tool = state.tools.setdefault(tid, {})
+            if tid and tag == "tool_call" and tool:
+                state.ambiguous_tool_ids.add(tid)
             tool.update(update)
             category, *_ = _tool_details(tool)
             if category in ("file_change","command_execution"):
+                if tid and tid not in state.ambiguous_tool_ids and _dsh_repo_inspection(session, tool):
+                    return
                 status = tool.get("status")
                 if status in {"failed","error","cancelled","rejected"}:
                     return
@@ -384,7 +437,7 @@ class SimpleAcpAdapter:
                 if state.sync_side:
                     state.sync_side(str(tool.get("title") or category), confirmed)
                 if state.session.permission_mode == PermissionMode.READ_ONLY and confirmed:
-                    state.drift = True
+                    state.violation = "ACP read-only violation: provider completed a potentially mutating tool"
 
     async def _notification(self, method, params):
         if method != "session/update":
@@ -403,6 +456,9 @@ class SimpleAcpAdapter:
             tool = state.tools.get(update.get("toolCallId") or "", update)
             category = _tool_details(tool)[0]
             await state.emit("tool_started" if tag == "tool_call" else "tool_output", tool_call_id=update.get("toolCallId"), category=category)
+            tid = update.get("toolCallId")
+            if tid and tid not in state.ambiguous_tool_ids and _dsh_repo_inspection(state.session, tool):
+                return
             if state.side and category in ("command_execution", "file_change") and update.get("status") not in {"failed","cancelled","rejected","error"}:
                 await state.side(str(tool.get("title") or category), update.get("status") in {"done","completed","succeeded"})
 
@@ -417,13 +473,33 @@ class SimpleAcpAdapter:
     async def _permission(self, req_id, method, params):
         sid = params.get("sessionId")
         state = self._turns.get(sid)
-        if method != "session/request_permission" or not state or state.drift or state.cancelling:
+        if method != "session/request_permission" or not state or state.violation or state.cancelling:
             return _DENIED
         opts = [o for o in params.get("options", []) if isinstance(o, dict)]
         def reply(ident):
             return {"outcome":{"outcome":"selected","optionId":ident}} if ident else _DENIED
         deny = reply(_permission_option(opts, False))
         tool = params.get("toolCall") or {}
+        if not isinstance(tool, dict):
+            return deny
+        tid = tool.get("toolCallId")
+        if tid is not None:
+            if not isinstance(tid, str) or not tid or tid in state.ambiguous_tool_ids:
+                return deny
+            prior = state.tools.get(tid, {})
+            # dsh sends only the call ID after draining the corresponding ACP update.
+            # Never borrow details from a different turn or a similarly named tool.
+            if set(tool) == {"toolCallId"} and (
+                not prior or prior.get("status") in {"completed", "failed", "cancelled", "rejected", "done", "succeeded"}
+                or not (prior.get("name") or prior.get("title") or prior.get("kind"))
+            ):
+                return deny
+            keys = ("kind", "name", "title", "rawInput", "args", "locations")
+            if any(k in prior and k in tool and prior[k] != tool[k] for k in keys):
+                return deny
+            tool = {**{k: prior[k] for k in keys if k in prior}, **tool}
+            if "rawInput" in tool and "args" in tool and tool["rawInput"] != tool["args"]:
+                return deny
         category, command, paths, scope = _tool_details(tool)
         # A request for explicit permission cannot be a transparent passive read.
         # Keep it denied in read-only sessions, even with unknown or misleading tool names.
@@ -448,7 +524,7 @@ class SimpleAcpAdapter:
         if state.side:
             await state.side(title, False)
         def commit():
-            return (self._turns.get(sid) is state and not state.cancelling and not state.drift
+            return (self._turns.get(sid) is state and not state.cancelling and not state.violation
                     and self._sessions.get(sid) is state.session and
                     (decision.on_dispatch_commit is None or decision.on_dispatch_commit()))
         return DeferredApprovalReply(reply(chosen), commit, deny)

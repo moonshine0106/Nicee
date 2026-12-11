@@ -39,6 +39,25 @@ for line in sys.stdin:
         result(i, {"configOptions":options()})
     elif method == "session/prompt":
         prompt=p["prompt"][0]["text"]
+        def update(**event):
+            write(method="session/update",params={"sessionId":sid,"update":event})
+        if prompt.startswith("snapshot"):
+            import copy
+            config=copy.deepcopy(options())
+            if prompt == "snapshot equivalent":
+                config[0]["currentValue"] = json.dumps(json.loads(config[0]["currentValue"]), separators=(", ",": "))
+            elif prompt == "snapshot old":
+                config[0]["currentValue"] = models[0]
+            elif prompt == "snapshot missing":
+                config=config[:1]
+            else:
+                config[1]["currentValue"] = "high"
+            update(sessionUpdate="config_option_update",configOptions=config)
+        if prompt.startswith("tool "):
+            kind, cmd = prompt[5:].split(":",1)
+            update(sessionUpdate="tool_call",toolCallId="fixture-call",title=kind,kind="other",status="in_progress",
+                   rawInput={"command":cmd,"description":"fixture"})
+            update(sessionUpdate="tool_call_update",toolCallId="fixture-call",status="completed")
         if prompt == "hang":
             pending=i
             continue
@@ -49,8 +68,16 @@ for line in sys.stdin:
             opts=[{"kind":"allow_always","optionId":"once","name":"Allow once"},{"kind":"reject_once","optionId":"reject"}]
             if "only-always" not in prompt:
                 opts += [{"kind":"allow_once","optionId":"the-once"}]
-            write(id=731,method="session/request_permission",params={"sessionId":sid,"options":opts,"toolCall":{
-                  "title":"Write file","name":"edit_file","kind":"edit","rawInput":{"file_path":"smoke.txt"}}})
+            tool={"title":"Write file","name":"edit_file","kind":"edit","rawInput":{"file_path":"smoke.txt"}}
+            if "ref" in prompt:
+                update(sessionUpdate="tool_call",toolCallId="one",title="edit_file",kind="other",
+                       status="in_progress",rawInput={"file_path":"correlated.txt"})
+                if "finished" in prompt:
+                    update(sessionUpdate="tool_call_update",toolCallId="one",status="completed")
+                tool={"toolCallId":"unknown" if "unknown" in prompt else "one"}
+                if "conflict" in prompt:
+                    tool["rawInput"]={"file_path":"different.txt"}
+            write(id=731,method="session/request_permission",params={"sessionId":sid,"options":opts,"toolCall":tool})
             reply=json.loads(sys.stdin.readline())["result"]["outcome"]
             text=reply.get("optionId") or reply["outcome"]
         else:

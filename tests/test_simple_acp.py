@@ -130,6 +130,43 @@ class SimpleAcpIntegration(unittest.IsolatedAsyncioTestCase):
         await a.cancel_turn(s)
         self.assertEqual((await asyncio.wait_for(task,3)).status, "cancelled")
 
+    async def test_semantically_identical_model_and_conflicting_late_snapshots(self):
+        a = await self.adapter("dsh")
+        s = await self.open(a,"deepseek-official/pro",reasoning_level="off")
+        self.assertEqual((await self.turn(a,s,"snapshot equivalent")).status, "completed")
+        for prompt in ("snapshot old", "snapshot effort", "snapshot missing"):
+            a = await self.adapter("dsh")
+            s = await self.open(a,"deepseek-official/pro",reasoning_level="off")
+            with self.assertRaisesRegex(ModelPolicyViolationError, "ACP selection"):
+                await self.turn(a,s,prompt)
+
+    async def test_observed_dsh_pwsh_inspection_is_not_a_write_or_an_approval(self):
+        a = await self.adapter("dsh")
+        s = await self.open(a,"deepseek-official/pro",permission_mode=PermissionMode.READ_ONLY)
+        exact = "git -C . log --oneline -3; git -C . status --short; Get-ChildItem"
+        side_effects = []
+        async def side(summary, confirmed):
+            side_effects.append((summary, confirmed))
+        r = await self.turn(a,s,"tool pwsh:"+exact,on_side_effect=side)
+        self.assertEqual(r.status,"completed")
+        self.assertFalse(r.side_effect_observed or r.side_effect_uncertain or side_effects)
+        self.assertEqual((await self.turn(a,s,"permission ref")).text, "reject")
+        self.assertFalse(self.approvals)
+        for command in ("tool pwsh:Get-ChildItem > result.txt", "tool pwsh:Get-ChildItem | Out-File output",
+                        "tool pwsh:Get-ChildItem $(whoami)", "tool pwsh:"+exact+"; git clean -fd", "tool bash:Get-ChildItem"):
+            with self.subTest(command=command), self.assertRaisesRegex(ModelPolicyViolationError,"ACP read-only violation"):
+                await self.turn(a,s,command)
+
+    async def test_id_only_permission_uses_exact_inflight_tool(self):
+        a = await self.adapter("dsh")
+        s = await self.open(a,"deepseek-official/pro")
+        self.assertEqual((await self.turn(a,s,"permission ref")).text, "the-once")
+        self.assertEqual(self.approvals[-1].target_paths, ["correlated.txt"])
+        self.assertEqual(self.approvals[-1].category, "file_change")
+        for p in ("permission ref unknown","permission ref conflict","permission ref finished"):
+            self.assertEqual((await self.turn(a,s,p)).text, "reject")
+        self.assertEqual(len(self.approvals),1)
+
     async def test_unsupported_model_and_level_never_dispatch(self):
         a = await self.adapter("dsh")
         with self.assertRaises(ModelPolicyViolationError):
