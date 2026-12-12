@@ -87,6 +87,8 @@ class MultiProviderWorkflowTests(unittest.TestCase):
             thread.start()
             data = {"opencode": {"ok": True, "installed": True, "authenticated": None, "status": "ready",
                     "models": [{"id": "local/model", "available": True}, {"id": "other/model", "available": False}]},
+                    "claude_code": {"ok": True, "installed": True, "authenticated": True, "status": "ready",
+                    "models": [{"id": "sonnet", "available": True, "supported_reasoning_efforts": ["high"]}]},
                     "deepseek_harness": {"ok": False, "installed": True, "status": "auth_required",
                     "authenticated": False, "models": []}}
             try:
@@ -94,11 +96,14 @@ class MultiProviderWorkflowTests(unittest.TestCase):
                     bound = worker._handle_request(1, "bind_workspace", {"repo_path": str(repo)})
                     scan = worker._handle_request(2, "discover_models", {"repo_path": str(repo)})
                 self.assertEqual(bound["models_catalog"], scan["models_catalog"])
-                self.assertEqual([m["native_model"] for m in scan["models_catalog"] if m["available"]], ["local/model"])
+                self.assertCountEqual([m["native_model"] for m in scan["models_catalog"] if m["available"]],
+                                      ["local/model", "sonnet"])
                 status = {s["provider"]: s for s in bound["providers_status"]}
                 self.assertTrue(status["deepseek_harness"]["installed"])
                 self.assertFalse(status["deepseek_harness"]["models_available"])
-                self.assertFalse(status["claude_code"]["ok"])
+                self.assertTrue(status["claude_code"]["ok"])
+                cc, = [m for m in bound["models_catalog"] if m["provider"] == "claude_code"]
+                self.assertEqual(cc["supported_reasoning_levels"], ["high"])
             finally:
                 if worker._store:
                     worker._store.close()

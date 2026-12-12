@@ -5,6 +5,8 @@ import { DEFAULT_BUILT_IN_PRESET, validateStageModelSelection, validatePresetRec
 import { applyWorkspaceBound, applyPresetsLoaded, applyStageModelChange, applySuggestedModels,
   createInitialMissionState, DEFAULT_STAGE_MODELS, FALLBACK_MODEL_CATALOG, modelOptions } from "../src/state/missionState";
 import { validateWorkflowGraph } from "../src/shared/workflowGraph";
+import { createModelRefresh } from "../src/state/modelRefresh";
+import { modelChoices, providerChoiceLabel } from "../src/shared/providerModels";
 import { buildIsolatedPythonEnv } from "../electron/workflowClient";
 
 const dsh: ModelCatalogEntry = { provider: "deepseek_harness", native_model: "deepseek-official/model",
@@ -28,8 +30,9 @@ test("template, scanning and detected Codex options do not confuse availability"
   assert.equal(option({ ...ws([live]), discovery_pending: true }).label, "gpt-6.2-sol（扫描中）");
   assert.equal(option(ws([live])).available, true);
 });
-test("only usable Phase 1 providers are admitted; four-stage graph round trips and dsh accepts off", () => {
-  assert.equal(ACTIVE_PROVIDERS.length, 4);
+test("only registered providers are admitted; four-stage graph round trips and dsh accepts off", () => {
+  assert.equal(ACTIVE_PROVIDERS.length, 5);
+  assert.ok(ACTIVE_PROVIDERS.includes("claude_code"));
   assert.equal(FALLBACK_MODEL_CATALOG.some(m => m.available), false);
   for (const provider of ACTIVE_PROVIDERS) {
     const sel = { ...DEFAULT_STAGE_MODELS.plan, provider, reasoning_level: provider === "deepseek_harness" ? "off" : "high" };
@@ -38,7 +41,7 @@ test("only usable Phase 1 providers are admitted; four-stage graph round trips a
     assert.ok(validateWorkflowGraph(state.activeWorkflow).runnable);
     assert.ok(validatePresetRecord({ ...DEFAULT_BUILT_IN_PRESET, stage_models: state.stageModels, workflow: state.activeWorkflow }));
   }
-  for (const provider of ["claude_code","shell","unknown"]) {
+  for (const provider of ["claude","shell","unknown"]) {
     assert.equal(validateStageModelSelection({ ...DEFAULT_STAGE_MODELS.plan, provider }), null);
   }
 });
@@ -61,14 +64,71 @@ test("first bind adapts pristine template to two providers or one; explicit pres
   const edit = applyStageModelChange(fresh, "plan", { ...DEFAULT_STAGE_MODELS.plan, native_model: "my-edited-model" });
   assert.equal(applyWorkspaceBound(edit, ws([op])).stageModels.plan.native_model, "my-edited-model");
 });
+test("Claude Code is selectable only after successful discovery", () => {
+  const fresh = createInitialMissionState();
+  const cc: ModelCatalogEntry = { provider: "claude_code", native_model: "sonnet", available: true,
+    supported_reasoning_levels: ["medium", "high"] };
+  assert.deepEqual(applyWorkspaceBound(fresh, ws([{ ...cc, available: false }])).stageModels, fresh.stageModels);
+  const bound = applyWorkspaceBound(fresh, ws([cc]));
+  assert.equal(bound.stageModels.implement.provider, "claude_code");
+  assert.equal(bound.stageModels.code_review.native_model, "sonnet");
+  assert.equal(modelOptions(ws([cc])).find(m => m.provider === "claude_code")?.available, true);
+});
+test("automatic refresh groups all agents, coalesces rapid checks and leaves the draft untouched", async () => {
+  let state = createInitialMissionState();
+  const graph = state.activeWorkflow;
+  const models = ACTIVE_PROVIDERS.map(provider => ({ ...op, provider, native_model: provider + "-live" }));
+  const calls: Array<string | null> = [];
+  const refresh = createModelRefresh({ discoverModels: async (handle, background) => {
+    assert.equal(background, true);
+    calls.push(handle);
+    return { ok: true, discovery: { models_catalog: models, providers_status: [] } };
+  } }, () => state, reduce => { state = reduce(state); });
+  await Promise.all([refresh.check(), refresh.check()]);
+  assert.equal(state.workspace, null);
+  assert.equal(state.modelPreview?.models_catalog.length, 5);
+  state = applyWorkspaceBound(state, ws([op]));
+  assert.equal(state.modelPreview, undefined);
+  const boundGraph = state.activeWorkflow;
+  await refresh.check();
+  await refresh.check();
+  assert.deepEqual(calls, [null, "w_1"]);
+  assert.equal(state.activeWorkflow, boundGraph);
+  assert.deepEqual(state.presets, createInitialMissionState().presets);
+  assert.equal(graph.nodes.length, 4);
+  for (const provider of ACTIVE_PROVIDERS) {
+    const selected = { provider, native_model: provider + "-live", reasoning_level: "medium" };
+    const catalog = [...state.workspace!.models_catalog, { ...op, provider, available: false }];
+    assert.equal(modelChoices(catalog, selected).length, 1);
+    assert.match(providerChoiceLabel(catalog, provider), /\(1\)$/);
+  }
+});
+test("late or failed background scans never replace a rebound project or block launching", async () => {
+  let state = applyWorkspaceBound(createInitialMissionState(), ws([op]));
+  let fail = false;
+  const refresh = createModelRefresh({ discoverModels: async () => {
+    if (fail) throw new Error("disconnected");
+    return { ok: true, discovery: { models_catalog: [dsh], providers_status: [] } };
+  } }, () => state, reduce => { state = reduce(state); });
+  const request = refresh.check();
+  assert.equal(state.busyAction, null);
+  assert.ok(!state.workspace?.discovery_pending);
+  state = applyWorkspaceBound(state, ws([op], "w_2"));
+  const rebound = state;
+  await request;
+  assert.equal(state, rebound);
+  fail = true;
+  await refresh.check();
+  assert.equal(state, rebound);
+});
 test("tested CLI paths and explicit configuration pass into worker, raw credential env never does", () => {
-  const names = ["NICE_DSH_EXE", "OPENCODE_CONFIG_DIR", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN", "OPENCODE_AUTH_CONTENT"];
+  const names = ["NICE_DSH_EXE", "OPENCODE_CONFIG_DIR", "NICE_CLAUDE_EXE", "CLAUDE_CONFIG_DIR", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN", "OPENCODE_AUTH_CONTENT"];
   const saved = names.map(k => process.env[k]);
   try {
     for (const n of names) process.env[n] = "test-sentinel";
     const env = buildIsolatedPythonEnv();
-    for (const n of names.slice(0, 2)) assert.equal(env[n], "test-sentinel");
-    for (const n of names.slice(2)) assert.equal(env[n], undefined);
+    for (const n of names.slice(0, 4)) assert.equal(env[n], "test-sentinel");
+    for (const n of names.slice(4)) assert.equal(env[n], undefined);
   } finally {
     names.forEach((n, i) => { if (saved[i] == null) delete process.env[n]; else process.env[n] = saved[i]; });
   }

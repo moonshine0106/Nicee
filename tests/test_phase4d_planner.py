@@ -819,7 +819,7 @@ class Phase4DSchedulerAndWorkerIntegrationTests(unittest.TestCase):
                     "nice.desktop_workflow_worker.discover_provider_capabilities",
                     side_effect=RuntimeError("probe failed"),
                 ) as discover:
-                    probed_cat = worker._build_models_catalog(repo, mock_mode=False)
+                    probed_cat, _ = worker._build_models_catalog(repo, mock_mode=False)
                 discover.assert_awaited_once_with(repo, timeout_s=25.0)
                 self.assertTrue(len(probed_cat) >= 3)
                 self.assertTrue(all(entry["available"] is False for entry in probed_cat))

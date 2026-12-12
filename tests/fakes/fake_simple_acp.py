@@ -66,7 +66,13 @@ for line in sys.stdin:
         if prompt == "truncated":
             result(i, {"stopReason":"max_tokens"})
             continue
-        if prompt == "profile":
+        if dialect == "review":
+            import re
+            assert current["mode"] == "plan" and "+VALUE = 42" in prompt
+            base, head = re.search(r"Base SHA: (\w+)\nHead SHA: (\w+)", prompt).groups()
+            text = json.dumps(dict(verdict="REVIEW_PASS", approved=True, blocking_issues=[],
+                                   reviewed_base_sha=base, reviewed_head_sha=head, full_diff_reviewed=True))
+        elif prompt == "profile":
             patch = Path(sys.argv[sys.argv.index("--patch") + 1]) if "--patch" in sys.argv else None
             text = json.dumps({"mode":os.getenv("DSH_PERMISSION_MODE"),"patch":str(patch) if patch else None,
                                "overlay":patch.read_text(encoding="utf8") if patch else "",

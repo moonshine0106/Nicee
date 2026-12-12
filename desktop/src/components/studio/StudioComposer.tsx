@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState } from "react";
 import { ArrowRight, ChevronDown, FolderOpen, Nodes, Play, ShieldCheck, Sliders } from "reicon-react";
 import type { ModelProvider, StageId, StageModelSelection } from "../../shared/types";
-import { firstModelForProvider, missingModel, suggestModel } from "../../shared/providerModels";
+import { firstModelForProvider, missingModel, suggestModel, modelChoices, providerChoiceLabel } from "../../shared/providerModels";
 import { MODEL_ID_RE, ACTIVE_PROVIDERS, providerLabel } from "../../shared/types";
 import { analyzeWorkflowAdvisories, isStandardFourStageGraph } from "../../shared/workflowGraph";
 import { draftTestSettings, type MissionStudioState, type ModelOption } from "../../state/missionState";
@@ -31,6 +31,7 @@ interface StudioComposerProps {
   onApplySuggestedModels: () => void;
   onStageModelChange: (stageId: StageId, selection: StageModelSelection) => void;
   onOpenWorkflowEditor: () => void;
+  onCheckModels: () => void;
   onGoalChange: (goal: string) => void;
   onPauseAfterPlanChange: (checked: boolean) => void;
   onStrictGatesChange: (strict: boolean) => void;
@@ -58,6 +59,7 @@ export function StudioComposer({
   onApplySuggestedModels,
   onStageModelChange,
   onOpenWorkflowEditor,
+  onCheckModels,
   onGoalChange,
   onPauseAfterPlanChange,
   onStrictGatesChange,
@@ -278,7 +280,7 @@ export function StudioComposer({
           onClick={onApplySuggestedModels}>替换当前草稿中的缺失模型</button>}
       </div>}
       {/* Progressive-Disclosure Advanced Options: Models, Workflow, and Manual Quality Gates */}
-      <details className="gate-disclosure" ref={options}>
+      <details className="gate-disclosure" ref={options} onToggle={e => { if (e.currentTarget.open) onCheckModels(); }}>
         <summary className="gate-summary">
           <NiceIcon icon={Sliders} />
           <span>高级选项</span>
@@ -331,7 +333,7 @@ export function StudioComposer({
           <div className="stage-selectors-grid">
           {STAGE_META.map(({ id, step, label }) => {
             const sel = studio.stageModels[id];
-            const providerCatalog = catalog.filter((entry) => entry.provider === sel.provider);
+            const providerCatalog = modelChoices(catalog, sel);
             const matchedEntry = providerCatalog.find((entry) => entry.native_model === sel.native_model);
             const reasoningOptions = matchedEntry?.supported_reasoning_levels ?? REASONING_FALLBACK;
             const isCustom = Boolean(sel.is_custom) || (sel.native_model !== "" && !matchedEntry);
@@ -357,9 +359,11 @@ export function StudioComposer({
                       id={`${baseId}-${id}-provider`}
                       className="nice-select"
                       value={sel.provider}
+                      disabled={studio.workspace?.discovery_pending || studio.modelPreview?.discovery_pending}
+                      onFocus={onCheckModels}
                       onChange={(e) => handleProviderChange(id, e.target.value as ModelProvider)}
                     >
-                      {ACTIVE_PROVIDERS.map(p => <option key={p} value={p}>{providerLabel(p)}</option>)}
+                      {ACTIVE_PROVIDERS.map(p => <option key={p} value={p}>{providerChoiceLabel(catalog, p)}</option>)}
                     </select>
 
                     <label htmlFor={`${baseId}-${id}-reasoning`} className="visually-hidden">
@@ -389,7 +393,7 @@ export function StudioComposer({
                     onChange={(e) => handleModelSelectChange(id, sel, e.target.value)}
                   >
                     {providerCatalog.map((entry) => (
-                      <option key={entry.native_model} value={entry.native_model}>
+                      <option key={entry.native_model} value={entry.native_model} disabled={!entry.available}>
                         {entry.label}
                       </option>
                     ))}

@@ -41,13 +41,20 @@ async function check() {
   ipcMain.handle("nice:set-theme", (_, value) => { nativeTheme.themeSource = value; return true; });
   ipcMain.handle("nice:list-presets", () => [DEFAULT_BUILT_IN_PRESET]);
   ipcMain.handle("nice:select-workspace-dialog", () => ({ workspace }));
-  let scans = 0, finishRefresh;
+  let scans = 0, autoScans = 0, finishRefresh;
   const diffOffsets = [];
   const patch = "diff --git a/index.html b/index.html\n--- a/index.html\n+++ b/index.html\n@@ -4 +4 @@\n-first\n+last 🎨\n";
   const split = patch.indexOf("+last") + 2;
   let staleDiff = false;
-  ipcMain.handle("nice:discover-models", async (_, handle) => {
-    assert.equal(handle, workspace.workspace_handle); scans++;
+  ipcMain.handle("nice:discover-models", async (_, handle, background) => {
+    assert.equal(handle, workspace.workspace_handle);
+    if (background) {
+      autoScans++;
+      const extra = { ...dsh, native_model: "deepseek-official/extra" };
+      return { ok: true, discovery: { models_catalog: [dsh, extra],
+        providers_status: [{ ...dsStatus, cli_version: "auto-fixture" }, opStatus] } };
+    }
+    scans++;
     if (scans === 2) await new Promise(resolve => { finishRefresh = resolve; });
     return { ok: true, discovery: { models_catalog: [dsh], providers_status: [{ ...dsStatus, cli_version: "fixture-v2" }, opStatus] } };
   });
@@ -122,6 +129,12 @@ async function check() {
   await openDraft();
   assert.equal(await js(`document.querySelector('select[id$="-plan-provider"]').value`), "deepseek_harness");
   await js("document.querySelector('.provider-status summary').click()");
+  await wait(() => js("document.querySelector('.provider-status-panel').innerText.includes('auto-fixture')"), "automatic refresh");
+  assert.equal(autoScans, 1);
+  assert.match(await js("document.querySelector('.provider-status-panel').innerText"), /可用模型：2/);
+  assert.equal(await js(`document.querySelector('select[id$="-plan-model"] option[value="deepseek-official/extra"]')?.disabled`), false);
+  assert.equal(await js(`document.querySelector('select[id$="-plan-model"]').value`), dsh.native_model);
+  assert.equal(scans, 0);
   assert.match(await js("document.querySelector('.provider-status-panel').innerText"), /OpenCode[\s\S]*登录：否/);
   await js("document.querySelector('.provider-status button').click()");
   await wait(() => js("document.querySelector('.provider-status-panel').innerText.includes('fixture-v2')"), "updated CLI status");
@@ -140,6 +153,7 @@ async function check() {
   await wait(() => js("document.querySelector('.goal-composer .btn-primary-pill').innerText.includes('扫描后启动')"), "launch cancelled");
   await launch();
   await wait(() => js("document.querySelector('.goal-composer .btn-primary-pill').innerText.includes('取消等待')"), "queued again");
+  assert.equal(autoScans, 1);
   assert.deepEqual(launches, []);
   finishRefresh();
   await wait(() => launches.length === 1 && js("!!document.querySelector('.wf-run-inspector')?.checkVisibility()"), "local launch completed");

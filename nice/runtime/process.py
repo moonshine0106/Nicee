@@ -849,4 +849,5 @@ def resolve_opencode_executable() -> list[str]:
 
 def resolve_claude_executable() -> list[str]:
     return resolve_windows_npm_shim("claude", env_override="NICE_CLAUDE_EXE",
-                                    known_native_relpaths=("@anthropic-ai/claude-code/bin/claude.exe",))
+                                    known_native_relpaths=("@anthropic-ai/claude-code/bin/claude.exe",),
+                                    known_js_relpaths=("@anthropic-ai/claude-code/cli.js",))

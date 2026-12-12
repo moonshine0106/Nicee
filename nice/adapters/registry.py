@@ -1,4 +1,4 @@
-"""Phase 1 provider metadata; a catalog default is never evidence of availability."""
+"""Provider metadata; a catalog default is never evidence of availability."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -45,6 +45,8 @@ _specs = (
                   ("deepseek-official/deepseek-v4-flash", "DeepSeek-V4-Flash")), ProviderCapabilities("acp")),
     ProviderSpec(Provider.OPENCODE, "OpenCode", "OpenCode", "NICE_OPENCODE_EXE", "opencode/default", "medium",
                  ("low", "medium", "high"), (), ProviderCapabilities("acp")),
+    ProviderSpec(Provider.CLAUDE_CODE, "Claude Code", "Claude", "NICE_CLAUDE_EXE", "sonnet", "medium",
+                 ("low", "medium", "high"), (), ProviderCapabilities("claude_stream_json")),
 )
 _SPECS = {spec.provider: spec for spec in _specs}
 ACTIVE_PROVIDERS = tuple(_SPECS)
@@ -53,7 +55,7 @@ ACTIVE_PROVIDERS = tuple(_SPECS)
 def get_provider_spec(provider: Provider | str) -> ProviderSpec:
     key = Provider(provider)
     if key not in _SPECS:
-        raise ValueError(f"Provider {key} is not active in Phase 1")
+        raise ValueError(f"Provider {key} is not active")
     return _SPECS[key]
 
 
@@ -77,4 +79,7 @@ def create_adapter(
     if key == Provider.OPENCODE:
         from nice.adapters.opencode import OpenCodeAdapter
         return OpenCodeAdapter(**kwargs)
+    if key == Provider.CLAUDE_CODE:
+        from nice.adapters.claude_code import ClaudeCodeAdapter
+        return ClaudeCodeAdapter(**kwargs)
     raise ValueError(f"No adapter registered for {key}")

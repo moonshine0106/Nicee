@@ -16,10 +16,32 @@ class ProviderRegistryAndDiscoveryTests(unittest.IsolatedAsyncioTestCase):
     def test_active_factories_do_not_fall_back(self):
         self.assertEqual([create_adapter(p, cwd=".").provider for p in ACTIVE_PROVIDERS], list(ACTIVE_PROVIDERS))
         self.assertEqual([p for p in ACTIVE_PROVIDERS if get_provider_spec(p).capabilities.supports_quota_probe], [Provider.CODEX])
-        for inactive in ("claude_code", "bogus"):
+        for inactive in ("claude", "bogus"):
             with self.assertRaises(ValueError):
                 create_adapter(inactive, cwd=".")
         self.assertEqual(get_provider_spec("opencode").fallback_models, ())
+
+    async def test_codex_pagination_discovery_and_preflight_use_the_same_catalog(self):
+        adapter = d.CodexAdapter(cwd=Path.cwd())
+        adapter._transport = AsyncMock()
+        first = {"data": [{"id": "first"}], "nextCursor": "second"}
+        second = {"data": [{"id": "first"}, {"id": "later", "supportedReasoningEfforts": ["high"]}]}
+        adapter._transport.request.side_effect = [first, second, first, first]
+        with patch.object(d, "CodexAdapter", return_value=adapter), patch.object(adapter, "start"), patch.object(adapter, "close"):
+            result = await d.discover_codex_models(".", custom_argv=["unused"])
+        self.assertEqual([m.id for m in result.models], ["first", "later"])
+        self.assertEqual(adapter._transport.request.await_args_list[1].args, ("model/list", {"cursor": "second"}))
+        self.assertEqual(result.models[1].supported_reasoning_efforts, ("high",))
+        with self.assertRaisesRegex(Exception, "分页"):
+            await adapter.list_models()
+
+    async def test_antigravity_nested_model_groups_are_selectable(self):
+        options = [{"id": "model", "options": [{"group": "lab", "options": [
+            {"value": "grouped", "name": "Grouped model"}]}, {"value": "second"}]}]
+        self.assertEqual([m["value"] for m in d._extract_acp_option_values(options, "model")], ["grouped", "second"])
+        proof = d.AntigravityAdapter._verify_session_catalog({"configOptions": options},
+            native_model="grouped", thought_level="high", acp_mode="default")
+        self.assertIn("grouped", proof["catalog"]["model"])
 
     async def test_real_protocol_fixture_grouped_dsh_and_catalog_only_opencode(self):
         script = Path(__file__).parent / "fakes" / "fake_simple_acp.py"
@@ -36,7 +58,7 @@ class ProviderRegistryAndDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(oc["models"])
         self.assertFalse(any(m["available"] for m in oc["models"]))
         self.assertEqual(out["codex"]["status"], "not_installed")
-        self.assertNotIn("claude_code",out)
+        self.assertEqual(out["claude_code"]["status"], "not_installed")
 
     async def test_connection_is_scoped_to_model_route_and_cli_version_is_not_plugin_version(self):
         adapter = AsyncMock()

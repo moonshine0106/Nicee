@@ -34,6 +34,7 @@ export interface AppMeta {
 export type StageId = "plan" | "plan_review" | "implement" | "code_review";
 export const PROVIDER_LABELS = {
   antigravity: "Antigravity", codex: "Codex", deepseek_harness: "DeepSeek Harness", opencode: "OpenCode",
+  claude_code: "Claude Code",
 } as const;
 export type ModelProvider = keyof typeof PROVIDER_LABELS;
 export const ACTIVE_PROVIDERS = Object.keys(PROVIDER_LABELS) as ModelProvider[];
@@ -850,7 +851,7 @@ export interface NiceDesktopApi {
   // Mission Studio APIs
   selectWorkspaceDialog: (mode?: "open" | "create") => Promise<SelectWorkspaceOutcome>;
   openWorkspace: (workspaceHandle: string) => Promise<{ ok: boolean; error?: BridgeErrorPayload }>;
-  discoverModels: (workspaceHandle: string) => Promise<{ ok: boolean; discovery?: ModelDiscoveryDto; error?: BridgeErrorPayload }>;
+  discoverModels: (workspaceHandle: string | null, background?: boolean) => Promise<{ ok: boolean; discovery?: ModelDiscoveryDto; error?: BridgeErrorPayload }>;
   listPresets: () => Promise<MissionPreset[]>;
   savePreset: (req: SavePresetRequest) => Promise<{ ok: boolean; preset?: MissionPreset; error?: BridgeErrorPayload }>;
   deletePreset: (presetId: string) => Promise<{ ok: boolean; error?: BridgeErrorPayload }>;

@@ -44,6 +44,7 @@ from nice.adapters.base import (
     enforce_live_model_spawn_guard,
 )
 from nice.adapters.jsonrpc import JsonRpcStdioTransport
+from nice.adapters.simple_acp import iter_acp_options
 from nice.config import (
     APPROVED_PROFILES,
     DEFAULT_APPROVAL_TIMEOUT_S,
@@ -387,11 +388,7 @@ class AntigravityAdapter:
             )
             config_opts = (sess or {}).get("configOptions") or []
             model_opt = next((o for o in config_opts if isinstance(o, dict) and o.get("id") == "model"), None)
-            available = [
-                str(opt["value"])
-                for opt in (model_opt.get("options") if isinstance(model_opt, dict) else []) or []
-                if isinstance(opt, dict) and opt.get("value")
-            ]
+            available = [value for value, _ in iter_acp_options((model_opt or {}).get("options"))]
             sid = (sess or {}).get("sessionId")
             if sid:
                 try:
@@ -448,11 +445,7 @@ class AntigravityAdapter:
             if not isinstance(opt, dict) or not opt.get("id"):
                 continue
             cid = str(opt["id"])
-            vals: list[str] = []
-            for item in opt.get("options") or []:
-                if isinstance(item, dict) and item.get("value"):
-                    vals.append(str(item["value"]))
-            by_id[cid] = vals
+            by_id[cid] = [value for value, _ in iter_acp_options(opt.get("options"))]
         if "model" not in by_id or (by_id["model"] and native_model not in by_id["model"]):
             raise ProtocolEvidenceMissingError(
                 f"Antigravity model `{native_model}` is not present in session catalog `{by_id.get('model')}`."

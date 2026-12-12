@@ -28,6 +28,7 @@ async function run() {
   ipcMain.handle("nice:get-app-meta", () => ({ theme: "system" }));
   ipcMain.handle("nice:list-presets", () => []);
   ipcMain.handle("nice:select-workspace-dialog", () => ({ workspace }));
+  ipcMain.handle("nice:discover-models", () => ({ ok: true, discovery: { models_catalog: [], providers_status: [] } }));
   ipcMain.handle("nice:list-missions", () => ({ ok: true, missions: [registry.registerMissionSummary(summary)] }));
   ipcMain.handle("nice:get-mission-detail", async () => {
     const mission = registry.registerMissionDetail(detail(null));

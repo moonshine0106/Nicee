@@ -34,6 +34,8 @@ interface WorkflowEditorProps {
   initialGraph: WorkflowGraphDto;
   stageModels: Record<StageId, StageModelSelection>;
   catalog: ModelOption[];
+  scanningModels: boolean;
+  onCheckModels: () => void;
   isBusy: boolean;
   errorBanner: BridgeErrorPayload | null;
   onSaveWorkflowPreset: (payload: {
@@ -52,6 +54,8 @@ export function WorkflowEditor({
   initialGraph,
   stageModels,
   catalog,
+  scanningModels,
+  onCheckModels,
   isBusy,
   errorBanner,
   onSaveWorkflowPreset,
@@ -402,6 +406,8 @@ export function WorkflowEditor({
         <NodeInspector
           graph={graph}
           catalog={catalog}
+          scanningModels={scanningModels}
+          onCheckModels={onCheckModels}
           validation={validation}
           advisories={advisories}
           selectedNodeId={selectedNodeId}

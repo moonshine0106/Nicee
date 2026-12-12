@@ -12,7 +12,7 @@ class Provider(StrEnum):
     CODEX = "codex"
     DEEPSEEK_HARNESS = "deepseek_harness"
     OPENCODE = "opencode"
-    CLAUDE_CODE = "claude_code"  # Reserved for the Phase 2 stream-json adapter.
+    CLAUDE_CODE = "claude_code"
 
 
 class ModelProfileName(StrEnum):

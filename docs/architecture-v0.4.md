@@ -1,6 +1,6 @@
 # Nice Studio v0.4.0 架构与工作流规范
 
-> **阅读范围：** 第 1、2、4、5 节记录 v0.4.0 初始桌面架构；第 3 节说明当前存储实现。开发入口见[源码导航](../AGENTS.md)。当前项目策略的撤销何时生效，见 [Phase 4E 授权截止点](phase4e-authorization-cutoff.md)。
+> 本文以 v0.4.0 桌面架构为基础，交付和运行页说明已同步至代码提交 `f75f362`。开发入口见[源码导航](../AGENTS.md)。当前项目策略的撤销何时生效，见 [Phase 4E 授权截止点](phase4e-authorization-cutoff.md)。
 
 ---
 
@@ -21,7 +21,7 @@
 | 字段 | 适用节点 | 可选值 / 说明 |
 | --- | --- | --- |
 | `kind` | 全部 | `plan`（方案规划）、`execute`（执行/改代码）、`review`（方案或代码评审）、`summarize`（汇聚总结） |
-| `model` | 全部 | `{ provider: "antigravity" \| "codex", native_model, reasoning_level }`；推理档位支持 `low` / `medium` / `high` / `xhigh` / `max` / `ultra` |
+| `model` | 全部 | `{ provider, native_model, reasoning_level }`。提供方包括 `antigravity`、`codex`、`deepseek_harness`、`opencode` 和 [Claude Code 测试版](claude-code.md)（`claude_code`）。模型与推理档位以 CLI 探测结果为准。 |
 | `execution_mode` | `execute` | `answer`（只读分析/回答）或 `modify_code`（在隔离 Git worktree 中修改代码并产出 Candidate） |
 | `review_target` | `review` | `auto` / `plan` / `candidate_diff` / `review_feedback` |
 | `rework_target_node_id` | `review` | 评审打回（`changes_requested`）时自动重做的上游节点 ID（例如默认四阶段模板中 `node_plan_review` 指向 `node_plan`） |
@@ -41,12 +41,12 @@
 核心实现位于 [nice/core/workflow_candidates.py](../nice/core/workflow_candidates.py) 与 [nice/core/workflow_merge.py](../nice/core/workflow_merge.py)：
 
 1. **隔离 Worktree 与 Candidate 注册（L1）**：
-   - `modify_code` 节点在受管目录 `.nice/worktrees/` 中创建独立分支与 worktree，运行期间通过 `verify_isolated_workspace` 防止越界写入。
+   - `modify_code` 节点在受管目录中创建独立分支与 worktree（桌面端默认使用任务数据库同级的 `worktrees/` 目录），运行期间通过 `verify_isolated_workspace` 防止越界写入。
    - 节点提交变更后注册 `workflow_candidates` 记录，锁定 `target_base_commit_sha`、`candidate_head_sha`、`diff_sha256`、`files_changed`、`protected_paths_touched` 与 `contributing_providers`。
 2. **受保护路径二次授权**：
    - 命中 `DEFAULT_PROTECTED_PATH_PATTERNS`（`auth/`、`security/`、`migrations/`、`payment/`、`billing/`、`crypto/` 和 `.github/`）或目标文本含高风险关键词时，强制高风险标记与人工原生确认；目标路径提取严格拒绝绝对路径与 `..` 父目录穿越。
-3. **独立沙箱质量门禁（L2）**：
-   - `gate_source` 只决定测试命令来源。未找到测试时最多补测一次，`tests_requested` 与代码修复计数 `l2_self_heal_round` 分开保存。代码测试失败最多修复两轮，环境故障保留候选。
+3. **本地或严格断网质量门禁（L2）**
+   - `gate_source` 只决定测试命令来源。新建任务时，空白命令行不计入有效命令。没有有效命令时，由 [auto_gates.py](../nice/core/auto_gates.py) 在候选上探测测试。未找到测试时最多补测一次，`tests_requested` 与代码修复计数 `l2_self_heal_round` 分开保存。代码测试失败最多修复两轮，环境故障保留候选。
    - `QualityGateRunner` 对固定 `candidate_head_sha` 执行门禁命令，记录退出码、沙箱后端、网络隔离状态与执行后工作区洁净校验，持久化至 `quality_gates` 与 `workflow_candidate_gates`。
 4. **独立代码审查回执（L3）**：
    - 自动合并要求独立完整审阅。超出内联上限时，Codex 使用固定提交范围的只读 Git 命令并核对完整输出。其他独立审阅者逐段接收同一份完整差异，逐段计费，每次必须确认两个提交和当前段的 SHA-256。只有全部通过才会生成完整审阅回执。单提供方的部分审阅仍需人工确认。
@@ -55,6 +55,14 @@
    - 若目标分支推进导致候选基线落后，支持显式 `rebase_workflow_candidate` 生成新版本候选并使旧门禁/审查回执失效。
    - 新任务的 `auto_delivery` 根据工作流来源冻结。默认路线和按需生成的工作流自动返工并在条件满足时合并，自定义工作流保留人工合并。既有任务缺少此字段时沿用原规则。签署策略的严格门禁要求继续生效。
    - 人工合并经由 Electron 主进程在原生弹窗前后校验 `owner_generation`、`receipt_id`、`binding_snapshot_sha256`、`reviewed_candidate_sha`、`old_target_sha`、`diff_sha256`、`gate_receipt_ids_sha256`，以双 ref / 双 SHA 原子事务落地，并对异常中断提供结果对账恢复。
+
+### 候选审阅超时与恢复
+
+[审阅时限计算](../nice/core/workflow_candidates.py) 适用于候选差异审阅。默认每轮 5 分钟，`high` 或 `xhigh` 增加 3 分钟。差异每满 2 万字符增加 1 分钟，最多增加 4 分钟。首次超时后重试一次，重试额外增加 3 分钟，默认单轮上限为 15 分钟。分段审阅按模型轮次计时。
+
+- **工作流内的审阅**由[调度器](../nice/core/workflow_scheduler.py)负责。首次超时后，同一审阅节点回到 `ready`，保留候选，重新检查测试凭据和调用预算。不会重复执行写代码的节点，也不占用代码返工轮次。
+- **再次超时**时，节点进入 `awaiting_human`，任务以 `REVIEW_TIMEOUT` 暂停。点击「继续审阅」会重新核验并调度审阅。只有有效审阅通过后才可能合并。
+- **手动审阅**由[桌面 Worker](../nice/desktop_workflow_worker.py)单独处理，也最多自动重试一次。手动复审通过只会生成审阅记录。合并成功后，[存储层](../nice/core/store.py)核对候选提交、审阅回执和任务代次。若超时的终审是唯一未完成节点且没有下游，系统会追加一条已完成的审阅记录，同步任务和工作流状态，并保留原超时记录。旧版已失败任务也可按这些条件修正。
 
 ---
 
@@ -91,6 +99,14 @@
 
 Worker 的预览和规划入口共用模型目录、额度读取与测试参数解析。按需生成和直接按需启动共用规划调用及计费逻辑。调度器复用冻结的任务配置，涉及项目策略时仍实时检查撤销、到期和调用额度。桌面运行页由 `useWorkflowActions.ts` 统一处理候选操作、检查点和恢复请求，防止重复点击。
 
+### 桌面显示与项目目录
+
+- [模型目录](../desktop/src/state/missionState.ts)区分未绑定、扫描中、CLI 未安装、需登录、扫描失败和未检测到。预设保留的模型名不能证明本机已经检测到该模型。
+- [发言整理](../desktop/src/shared/modelSpeech.ts)按节点、尝试和模型拼接流式分片，过滤结构化协议内容，再交给 [ModelSpeechFeed](../desktop/src/components/studio/ModelSpeechFeed.tsx) 渲染 Markdown。「协作动态」和「模型发言」共用这条路径，历史记录无需迁移。原始 HTML 以文本显示，链接和图片只展示标签或说明。
+- [任务运行页](../desktop/src/components/studio/WorkflowRunView.tsx)默认选中最近的有效候选，用户也能切换版本。审阅结果优先展示具体问题和修改建议。出现已合并候选后，页面显示「打开工作目录」。主进程通过 `nice:open-workspace` 接收工作区句柄，查找绑定的仓库根目录，再调用 `shell.openPath`，避免打开隔离工作树。
+
+### 进程与窗口
+
 - **Electron 渲染隔离**（[desktop/electron/security.ts](../desktop/electron/security.ts)、[desktop/electron/main.ts](../desktop/electron/main.ts)）：
   - 生产态仅加载 `nice-app://app/`，拒绝路径穿越、非白名单扩展名、外链导航与新窗口；
   - 所有 IPC 均通过 `validateIpcSender` 验证来源窗口、主帧与可信 Origin；渲染层仅持有不透明句柄（`w_` / `m_` / `a_`），不直接暴露本机绝对路径。
@@ -107,5 +123,5 @@ Worker 的预览和规划入口共用模型目录、额度读取与测试参数�
 - `npm run build:electron` 编译前自动清理 `dist-electron/`，杜绝历史编译产物残留；
 - 内嵌经 SHA-256 校验的官方 Python 3.13.17 Embeddable 包（~21.6 MB）；
 - 裁剪 Electron `locales/` 仅保留 `zh-CN.pak` 与 `en-US.pak`（`en-US.pak` 作为 Chromium 内置回退包）；
-- 收集所有前端运行依赖的完整许可证至 `resources/licenses/`（含 `reicon-react` 上游 `Copyright (c) 2025 REICON` MIT 完整正文；缺少完整许可时 fail-closed 中止打包）；
+- 收集前端运行依赖的许可证至 `resources/licenses/`（含 `markdown-to-jsx` 和 `reicon-react` 上游 `Copyright (c) 2025 REICON` MIT 完整正文；缺少完整许可时 fail-closed 中止打包）；
 - 以 `ZIP_DEFLATED compresslevel=9` 输出标准 Windows 原生可解压 ZIP。

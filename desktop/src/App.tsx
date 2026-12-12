@@ -1,5 +1,5 @@
 import { approvalChangedDuringRead } from "./shared/types";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ApprovalPromptDto,
   MissionRecoveryRequest,
@@ -25,6 +25,7 @@ import {
   finishModelScan,
   type MissionStudioState,
 } from "./state/missionState";
+import { createModelRefresh } from "./state/modelRefresh";
 import { runWorkflowRoute } from "./state/routeRequest";
 import { deriveStageModelsFromWorkflow, isWorkflowRunnable } from "./shared/workflowGraph";
 import { ApprovalDialog } from "./components/ApprovalDialog";
@@ -68,10 +69,21 @@ export function App() {
     };
   }, []);
 
+  const refresh = useMemo(() => createModelRefresh(window.niceDesktop, () => studioRef.current, setStudio), []);
+  useEffect(() => {
+    const onFocus = () => {
+      const state = studioRef.current;
+      if (state.workspace || state.modelPreview) void refresh.check();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [refresh]);
+
   const scanModels = useCallback(async (workspace: NonNullable<MissionStudioState["workspace"]>, suggest: boolean) => {
     const res = await window.niceDesktop.discoverModels(workspace.workspace_handle).catch(() => null);
+    if (res?.ok) refresh.markScanned(workspace.workspace_handle);
     setStudio(cur => finishModelScan(cur, workspace, suggest, res));
-  }, []);
+  }, [refresh]);
 
   const handleBindWorkspace = useCallback(async (mode: "open" | "create" = "open") => {
     const busyAction = mode === "create" ? "create_project" : "bind_workspace";
@@ -357,12 +369,13 @@ export function App() {
 
   return (
     <div className="app-shell">
-      <TopBar studio={studio} onRefreshModels={() => void handleRefreshModels()} onBindWorkspace={(mode) => void handleBindWorkspace(mode)} />
+      <TopBar studio={studio} onCheckModels={refresh.check} onRefreshModels={() => void handleRefreshModels()} onBindWorkspace={(mode) => void handleBindWorkspace(mode)} />
 
       <main className="workbench is-studio">
         <MissionStudio
           draftOpen={draftOpen}
           setDraftOpen={setDraftOpen}
+          onCheckModels={refresh.check}
           studio={studio}
           onBindWorkspace={handleBindWorkspace}
           onSelectPreset={(presetId) => {

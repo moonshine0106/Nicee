@@ -21,6 +21,7 @@ interface MissionStudioProps {
   studio: MissionStudioState;
   draftOpen: boolean;
   setDraftOpen: (open: boolean) => void;
+  onCheckModels: () => void;
   onBindWorkspace: (mode?: "open" | "create") => Promise<void>;
   onSelectPreset: (presetId: string) => void;
   onSavePreset: (name: string) => Promise<boolean>;
@@ -51,6 +52,7 @@ export function MissionStudio({
   studio,
   draftOpen,
   setDraftOpen,
+  onCheckModels,
   onBindWorkspace,
   onSelectPreset,
   onSavePreset,
@@ -74,7 +76,12 @@ export function MissionStudio({
   const baseId = useId();
   const [isEditingWorkflow, setIsEditingWorkflow] = useState(false);
 
-  const catalog = useMemo(() => modelOptions(studio.workspace), [studio.workspace]);
+  const catalog = useMemo(() => modelOptions(studio.workspace ?? studio.modelPreview ?? null),
+    [studio.workspace, studio.modelPreview]);
+  const openEditor = () => {
+    onCheckModels();
+    setIsEditingWorkflow(true);
+  };
 
   const activePreset = studio.presets.find((p) => p.preset_id === studio.selectedPresetId) ?? null;
   const activeMission = studio.activeMissionDetail?.summary.mission_handle === studio.selectedMissionHandle
@@ -160,6 +167,8 @@ export function MissionStudio({
         <WorkflowEditor
           activePreset={activePreset}
           initialGraph={studio.activeWorkflow}
+          scanningModels={Boolean(studio.workspace?.discovery_pending || studio.modelPreview?.discovery_pending)}
+          onCheckModels={onCheckModels}
           stageModels={studio.stageModels}
           catalog={catalog}
           isBusy={isBusy}
@@ -187,7 +196,7 @@ export function MissionStudio({
         onSelectPreset={onSelectPreset}
         onSavePreset={onSavePreset}
         onDeletePreset={onDeletePreset}
-        onOpenWorkflowEditor={() => setIsEditingWorkflow(true)}
+        onOpenWorkflowEditor={openEditor}
         onSelectMission={(handle) => {
           clearInboxNavigation();
           setDraftOpen(false);
@@ -200,6 +209,7 @@ export function MissionStudio({
         <div className="studio-stage-inner">
           {composing ? (
             <StudioComposer
+              onCheckModels={onCheckModels}
               onBindWorkspace={onBindWorkspace}
               baseId={baseId}
               studio={studio}
@@ -210,7 +220,7 @@ export function MissionStudio({
               phaseBReason={runnableStatus.reason}
               onApplySuggestedModels={onApplySuggestedModels}
               onStageModelChange={onStageModelChange}
-              onOpenWorkflowEditor={() => setIsEditingWorkflow(true)}
+              onOpenWorkflowEditor={openEditor}
               onGoalChange={onGoalChange}
               onPauseAfterPlanChange={onPauseAfterPlanChange}
               onStrictGatesChange={onStrictGatesChange}

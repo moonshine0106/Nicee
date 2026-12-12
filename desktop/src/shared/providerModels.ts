@@ -1,7 +1,17 @@
-import { ACTIVE_PROVIDERS, type ModelCatalogEntry, type StageModelSelection } from "./types";
+import { ACTIVE_PROVIDERS, providerLabel, type ModelCatalogEntry, type StageModelSelection } from "./types";
 
 export function firstModelForProvider(catalog: ModelCatalogEntry[], provider: StageModelSelection["provider"]) {
   return catalog.find(m => m.provider === provider && m.available) ?? catalog.find(m => m.provider === provider);
+}
+
+export function modelChoices<T extends ModelCatalogEntry>(catalog: T[], selected: StageModelSelection): T[] {
+  // Keep a previously saved selection visible even if the latest scan did not find it.
+  return catalog.filter(m => m.provider === selected.provider && (m.available || m.native_model === selected.native_model));
+}
+
+export function providerChoiceLabel(catalog: ModelCatalogEntry[], provider: StageModelSelection["provider"]) {
+  const count = catalog.filter(m => m.provider === provider && m.available).length;
+  return count ? `${providerLabel(provider)} (${count})` : providerLabel(provider);
 }
 
 // Recommend only catalog-confirmed choices. Use another provider for review if possible.

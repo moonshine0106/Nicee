@@ -52,10 +52,11 @@ function ThemeSwitcher() {
 interface TopBarProps {
   studio: MissionStudioState;
   onRefreshModels: () => void;
+  onCheckModels: () => void;
   onBindWorkspace: (mode?: "open" | "create") => void;
 }
 
-export function TopBar({ studio, onBindWorkspace, onRefreshModels }: TopBarProps) {
+export function TopBar({ studio, onBindWorkspace, onRefreshModels, onCheckModels }: TopBarProps) {
   const statusTone = studio.workerConnected ? "ok" : "err";
   const statusText = studio.workerConnected ? "系统就绪" : "离线";
   const contextLabel = studio.workspace?.repo_label ?? null;
@@ -95,17 +96,19 @@ export function TopBar({ studio, onBindWorkspace, onRefreshModels }: TopBarProps
           <span>{statusText}</span>
         </span>
 
-        {studio.workspace && <details className="provider-status">
+        {studio.workspace && <details className="provider-status" onToggle={e => { if (e.currentTarget.open) onCheckModels(); }}>
           <summary>CLI 状态</summary>
           <div className="provider-status-panel" aria-label="CLI 探测结果">
             {ACTIVE_PROVIDERS.map(id => {
               const s = studio.workspace?.providers_status?.find(item => item.provider === id);
+              const count = studio.workspace?.models_catalog.filter(m => m.provider === id && m.available).length ?? 0;
               const yesNo = (value: boolean | null | undefined) => value == null ? "未知" : value ? "是" : "否";
               const auth = s?.authenticated ?? (s?.status === "auth_required" ? false : null);
               return <div className="provider-status-row" key={id}>
                 <strong>{providerLabel(id)}</strong> {s?.cli_version ?? ""}
-                <small>安装：{yesNo(s?.installed)} · 登录：{yesNo(auth)} · 模型可用：{yesNo(s?.models_available)}</small>
+                <small>安装：{yesNo(s?.installed)} · 登录：{yesNo(auth)} · 可用模型：{studio.workspace?.discovery_pending ? "扫描中" : count}</small>
                 {s?.error && <small>{s.error}</small>}
+                {id === "claude_code" && s?.models_available && <small>测试版 · 已读取 CLI 模型列表，未验证实际调用。</small>}
                 {id === "opencode" && s?.status === "auth_required" && <small>可在 OpenCode 中运行 /connect 配置已有账号。</small>}
               </div>;
             })}

@@ -43,12 +43,12 @@ class _Choice:
     legacy: bool = False
 
 
-def _entries(items):
+def iter_acp_options(items):
     for item in items if isinstance(items, list) else ():
         if not isinstance(item, dict):
             continue
         if isinstance(item.get("options"), list):
-            yield from _entries(item["options"])
+            yield from iter_acp_options(item["options"])
         elif isinstance(item.get("value"), str):
             yield item["value"], str(item.get("name") or item["value"])
 
@@ -62,7 +62,7 @@ def _choices(response):
         category = opt.get("category")
         role = ("reasoning" if category == "thought_level" or key in ("thought_level", "reasoning_effort", "reasoning", "effort")
                 else category if category in ("model", "mode") else key)
-        found[role] = _Choice(key, str(opt.get("currentValue") or ""), dict(_entries(opt.get("options"))))
+        found[role] = _Choice(key, str(opt.get("currentValue") or ""), dict(iter_acp_options(opt.get("options"))))
     for role, legacy, key in (("model", "models", "Model"), ("mode", "modes", "Mode")):
         data = response.get(legacy)
         if role not in found and isinstance(data, dict):

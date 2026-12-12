@@ -13,8 +13,8 @@ import type {
   WorkflowNodeDto,
   WorkflowValidationResult,
 } from "../../shared/types";
-import { firstModelForProvider } from "../../shared/providerModels";
-import { MODEL_ID_RE, ACTIVE_PROVIDERS, providerLabel } from "../../shared/types";
+import { firstModelForProvider, modelChoices, providerChoiceLabel } from "../../shared/providerModels";
+import { MODEL_ID_RE, ACTIVE_PROVIDERS } from "../../shared/types";
 import { NiceIcon } from "../ui/NiceIcon";
 import { NODE_KIND_ICON, NODE_KIND_LABEL } from "./WorkflowCanvas";
 
@@ -23,6 +23,8 @@ const REASONING_FALLBACK = ["low", "medium", "high", "xhigh"];
 interface NodeInspectorProps {
   graph: WorkflowGraphDto;
   catalog: ModelOption[];
+  scanningModels: boolean;
+  onCheckModels: () => void;
   validation: WorkflowValidationResult;
   advisories?: WorkflowAdvisory[];
   selectedNodeId: string | null;
@@ -39,6 +41,8 @@ interface NodeInspectorProps {
 export function NodeInspector({
   graph,
   catalog,
+  scanningModels,
+  onCheckModels,
   validation,
   advisories = [],
   selectedNodeId,
@@ -62,7 +66,7 @@ export function NodeInspector({
   const nodeById = new Map(graph.nodes.map((n) => [n.node_id, n]));
 
   if (selectedNode) {
-    const providerCatalog = catalog.filter((entry) => entry.provider === selectedNode.model.provider);
+    const providerCatalog = modelChoices(catalog, selectedNode.model);
     const matchedEntry = providerCatalog.find((entry) => entry.native_model === selectedNode.model.native_model);
     const reasoningOptions = matchedEntry?.supported_reasoning_levels ?? REASONING_FALLBACK;
     const isCustom =
@@ -143,7 +147,7 @@ export function NodeInspector({
         </div>
 
         <div className="wf-inspector-field">
-          <span className="wf-field-label">模型</span>
+          <span className="wf-field-label">{scanningModels ? "正在获取可用模型…" : "模型"}</span>
           <div className="field-pair">
             <label htmlFor={`${baseId}-provider`} className="visually-hidden">
               Provider
@@ -152,6 +156,8 @@ export function NodeInspector({
               id={`${baseId}-provider`}
               className="nice-select"
               value={selectedNode.model.provider}
+              disabled={scanningModels}
+              onFocus={onCheckModels}
               onChange={(e) => {
                 const provider = e.target.value as ModelProvider;
                 const first = firstModelForProvider(catalog, provider);
@@ -167,7 +173,7 @@ export function NodeInspector({
                 }));
               }}
             >
-              {ACTIVE_PROVIDERS.map(p => <option key={p} value={p}>{providerLabel(p)}</option>)}
+              {ACTIVE_PROVIDERS.map(p => <option key={p} value={p}>{providerChoiceLabel(catalog, p)}</option>)}
             </select>
 
             <label htmlFor={`${baseId}-reasoning`} className="visually-hidden">
@@ -228,7 +234,7 @@ export function NodeInspector({
             }}
           >
             {providerCatalog.map((entry) => (
-              <option key={entry.native_model} value={entry.native_model}>
+              <option key={entry.native_model} value={entry.native_model} disabled={!entry.available}>
                 {entry.label}
               </option>
             ))}

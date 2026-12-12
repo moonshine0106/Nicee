@@ -11,10 +11,12 @@ from typing import Any, Sequence
 
 from nice.adapters.antigravity import AntigravityAdapter
 from nice.adapters.codex import CodexAdapter
+from nice.adapters.simple_acp import iter_acp_options
 from nice.adapters.registry import get_provider_spec, create_adapter
 from nice.config import APPROVED_PROFILES, ModelProfileName, Provider
 from nice.runtime.process import (resolve_agy_executable, resolve_codex_executable,
-                                  resolve_dsh_executable, resolve_opencode_executable, spawn_managed_process)
+                                  resolve_claude_executable, resolve_dsh_executable, resolve_opencode_executable,
+                                  spawn_managed_process)
 
 
 @dataclass(frozen=True)
@@ -62,19 +64,7 @@ def _extract_acp_option_values(config_options: Any, option_id: str) -> list[dict
     )
     if not isinstance(entry, dict):
         return []
-    opts = entry.get("options")
-    if not isinstance(opts, list):
-        return []
-    out: list[dict[str, str]] = []
-    for item in opts:
-        if isinstance(item, dict) and item.get("value"):
-            out.append(
-                {
-                    "value": str(item["value"]),
-                    "name": str(item.get("name") or item["value"]),
-                }
-            )
-    return out
+    return [{"value": value, "name": label} for value, label in iter_acp_options(entry.get("options")) if value]
 
 
 def _command_for(provider: Provider) -> list[str]:
@@ -86,6 +76,8 @@ def _command_for(provider: Provider) -> list[str]:
         return resolve_dsh_executable()
     if provider == Provider.OPENCODE:
         return resolve_opencode_executable()
+    if provider == Provider.CLAUDE_CODE:
+        return resolve_claude_executable()
     raise ValueError(f"Unsupported provider: {provider}")
 
 
@@ -241,8 +233,7 @@ async def discover_codex_models(
 
         await adapter.start()
         assert adapter._transport is not None
-        res = await adapter._transport.request("model/list", {}, timeout_s=timeout_s)
-        entries = (res or {}).get("data") or []
+        entries = await adapter.list_models()
         models: list[DiscoveredModelOption] = []
         all_efforts: list[str] = []
         for entry in entries:
@@ -401,9 +392,40 @@ async def discover_opencode_models(cwd, *, custom_argv=None, timeout_s=22.0):
     return await _discover_simple(Provider.OPENCODE, cwd, custom_argv=custom_argv, timeout_s=timeout_s)
 
 
+async def discover_claude_models(cwd, *, custom_argv=None, timeout_s=22.0):
+    """Read CLI auth status and initialize metadata only. Never send a model prompt."""
+    provider = Provider.CLAUDE_CODE
+    root = Path(cwd).resolve()
+    if custom_argv is None and not is_provider_cli_installed(provider):
+        return _missing(provider)
+    adapter = create_adapter(provider, cwd=root, custom_argv=custom_argv, rpc_timeout_s=timeout_s)
+    version, exe = "unknown", ""
+    try:
+        cmd = adapter.command()
+        exe = " ".join(cmd)
+        async with asyncio.timeout(timeout_s):
+            version = await _cli_text([*cmd, "--version"], root, min(timeout_s, 5), 4096) or "unknown"
+            auth = await _cli_text([*cmd, "auth", "status", "--json"], root, timeout_s, json_document=True)
+            status = json.loads(auth) if auth else {}
+            if status.get("loggedIn") is not True:
+                absent = status.get("loggedIn") is False
+                return ProviderDiscoveryResult(provider.value, False, version, exe,
+                    authenticated=False if absent else None, status="auth_required" if absent else "auth_unknown",
+                    error="请先配置 Claude Code 登录或 API。" if absent else "无法确认 Claude Code 登录状态。")
+            catalog = await adapter.discover_catalog()
+            models = tuple(DiscoveredModelOption(model, model, supported_reasoning_efforts=levels,
+                                                  provider=provider.value) for model, levels in catalog.items())
+            return ProviderDiscoveryResult(provider.value, bool(models), version, exe, models=models,
+                authenticated=True, status="ready" if models else "no_models",
+                error=None if models else "Claude Code 没有返回可用的模型目录。")
+    except Exception as exc:
+        return _failed_probe(provider, version, exe, exc)
+
+
 async def discover_provider_capabilities(
     cwd: Path | str, *, agy_argv: Sequence[str] | None = None, codex_argv: Sequence[str] | None = None,
     dsh_argv: Sequence[str] | None = None, opencode_argv: Sequence[str] | None = None,
+    claude_argv: Sequence[str] | None = None,
     timeout_s: float = 25.0,
 ) -> dict[str, Any]:
     """Independently bounded probes. One slow CLI must not discard successful peers."""
@@ -421,5 +443,6 @@ async def discover_provider_capabilities(
             (Provider.CODEX, discover_codex_models, codex_argv),
             (Provider.DEEPSEEK_HARNESS, discover_dsh_models, dsh_argv),
             (Provider.OPENCODE, discover_opencode_models, opencode_argv),
+            (Provider.CLAUDE_CODE, discover_claude_models, claude_argv),
         )
     )))

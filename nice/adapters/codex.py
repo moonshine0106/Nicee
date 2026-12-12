@@ -751,6 +751,26 @@ class CodexAdapter:
         await self._emit_rate_limits_updated(snapshots)
         return snapshots
 
+    async def list_models(self) -> list[dict[str, Any]]:
+        """Use the same paginated catalog for discovery and pre-turn checks."""
+        assert self._transport is not None
+        entries = {}
+        params = {}
+        seen = set()
+        async with asyncio.timeout(self._rpc_timeout_s):
+            while True:
+                page = await self._transport.request("model/list", params, timeout_s=self._rpc_timeout_s)
+                for item in (page or {}).get("data") or []:
+                    if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]:
+                        entries.setdefault(item["id"], item)
+                cursor = (page or {}).get("nextCursor")
+                if not cursor:
+                    return list(entries.values())
+                if not isinstance(cursor, str) or cursor in seen:
+                    raise ProtocolEvidenceMissingError("Codex 模型列表分页异常，请重新扫描。")
+                seen.add(cursor)
+                params = {"cursor": cursor}
+
     async def health_check(self) -> HealthReport:
         required_model = APPROVED_PROFILES[ModelProfileName.SOL].native_model
         cli_ver = "unknown"
@@ -770,8 +790,7 @@ class CodexAdapter:
 
             await self.start()
             assert self._transport is not None
-            res = await self._transport.request("model/list", {}, timeout_s=self._rpc_timeout_s)
-            models = [m.get("id") for m in (res or {}).get("data", []) if isinstance(m, dict) and m.get("id")]
+            models = [m["id"] for m in await self.list_models()]
             missing = [] if required_model in models else [required_model]
             warnings: list[str] = []
             if any("rmcp::transport::worker" in line for line in self._transport.stderr_tail):
@@ -972,7 +991,7 @@ class CodexAdapter:
 
         evidence_details: dict[str, Any] = {}
         if enforce_evidence:
-            ml_res = await self._transport.request("model/list", {}, timeout_s=self._rpc_timeout_s)
+            ml_res = {"data": await self.list_models()}
             evidence_details = self._verify_model_list_evidence(
                 ml_res,
                 expected_model=native_model,

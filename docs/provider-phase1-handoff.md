@@ -1,6 +1,6 @@
 # Provider expansion: Phase 1 verification and handoff
 
-Base: the public Nicee snapshot `b2cbb8d`. This phase adds DeepSeek Harness and OpenCode without replacing the existing Antigravity or Codex protocol adapters. Claude Code is deferred to Phase 2. No SQLite schema change.
+Base: the public Nicee snapshot `b2cbb8d`. This phase adds DeepSeek Harness and OpenCode without replacing the existing Antigravity or Codex protocol adapters. See [Phase 2 offline verification for Claude Code](claude-code.md). No SQLite schema change.
 
 ## What to verify
 

@@ -62,7 +62,9 @@ export const FALLBACK_MODEL_CATALOG: ModelCatalogEntry[] = [
 
 export type ModelOption = ModelCatalogEntry & { label: string };
 
-export function modelOptions(workspace: BoundWorkspaceInfo | null): ModelOption[] {
+type ModelPreview = ModelDiscoveryDto & { discovery_pending?: boolean };
+
+export function modelOptions(workspace: BoundWorkspaceInfo | ModelPreview | null): ModelOption[] {
   // Presets can be edited before there is a project to scan. Never treat a placeholder as a live model.
   const catalog = workspace?.models_catalog.length ? workspace.models_catalog : FALLBACK_MODEL_CATALOG;
   return catalog.map(entry => {
@@ -82,6 +84,7 @@ export function modelOptions(workspace: BoundWorkspaceInfo | null): ModelOption[
 
 export interface MissionStudioState {
   workspace: BoundWorkspaceInfo | null;
+  modelPreview?: ModelPreview;
   presets: MissionPreset[];
   selectedPresetId: string;
   stageModels: Record<StageId, StageModelSelection>;
@@ -182,7 +185,8 @@ export function finishModelScan(
 ): MissionStudioState {
   if (state.workspace !== workspace) return state;
   const discovery = result?.ok ? result.discovery : undefined;
-  const next = { ...state, workspace: { ...workspace, ...discovery, discovery_pending: false } };
+  const next = { ...state, workspace: { ...workspace, ...discovery, discovery_pending: false },
+    errorBanner: state.errorBanner?.code === "DISCOVERY_FAILED" ? null : state.errorBanner };
   if (!discovery?.models_catalog.some(model => model.available)) {
     return { ...next, busyAction: state.busyAction === "wait_for_models" ? null : state.busyAction,
       errorBanner: result?.error ?? { code: "DISCOVERY_FAILED",
@@ -230,6 +234,7 @@ export function applyWorkspaceBound(
   const next: MissionStudioState = {
     ...state,
     workspace,
+    modelPreview: undefined,
     gateCommands: state.workspace && state.workspace.repo_common_dir_sha256 !== workspace.repo_common_dir_sha256
       ? [] : state.gateCommands,
     busyAction: state.busyAction === "wait_for_models" ? null : state.busyAction,

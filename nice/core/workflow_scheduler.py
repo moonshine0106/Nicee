@@ -1227,7 +1227,7 @@ class WorkflowDagScheduler:
                 req=req,
                 authorized_workspace=cwd,
                 read_only_enforce=(not is_write_node),
-                acp_stage3_guard=(is_write_node and capabilities.protocol == "acp"),
+                acp_stage3_guard=(is_write_node and capabilities.protocol in ("acp", "claude_stream_json")),
                 auto_allow_worktree_commands=(is_write_node and not policy_id),
                 forbidden_roots=self.store.sensitive_paths() if hasattr(self.store, "sensitive_paths") else (),
                 declared_protected_paths=declared_protected,
@@ -1266,7 +1266,7 @@ class WorkflowDagScheduler:
                 "stage_policy": policy,
                 "require_protocol_evidence": provider in {Provider.CODEX, Provider.ANTIGRAVITY},
             }
-            if capabilities.protocol == "acp":
+            if capabilities.protocol in ("acp", "claude_stream_json"):
                 open_kwargs["expected_repo_root"] = repo_root
             if provider not in {Provider.CODEX, Provider.ANTIGRAVITY}:
                 open_kwargs["native_model"] = node.model.native_model

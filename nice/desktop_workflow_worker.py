@@ -23,6 +23,7 @@ from pathlib import Path
 import queue
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Awaitable, Callable, Sequence
@@ -1024,6 +1025,8 @@ class WorkflowWorkerServer:
         self._manifest_lock = threading.Lock()
         self._policy_dialog_lock = threading.Lock()
         self._model_request: threading.Thread | None = None
+        self._auto_scan: threading.Thread | None = None
+        self._last_models_catalog: list[dict[str, Any]] = []
         self._store: NiceStore | None = None
         self._approval_broker: ApprovalBroker | None = None
         self._dag_scheduler: WorkflowDagScheduler | None = None
@@ -1439,7 +1442,7 @@ class WorkflowWorkerServer:
             self._mission_tasks[mission_id] = task_obj
             self._mission_generations[mission_id] = generation
 
-    def _build_models_catalog(self, cwd: Path, *, mock_mode: bool = False) -> list[dict[str, Any]]:
+    def _build_models_catalog(self, cwd: Path, *, mock_mode: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         catalog: list[dict[str, Any]] = []
         capabilities: dict[str, Any] = {}
         simulated = mock_mode or (not self._enable_live_discovery and self._planner_adapter_factory is not None)
@@ -1486,11 +1489,7 @@ class WorkflowWorkerServer:
                 catalog.append({"provider": key, "native_model": model, "available": simulated_entry,
                                 "supported_reasoning_levels": list(spec.default_reasoning_levels),
                                 "note": f"{label} ({'模拟' if simulated_entry else '未探测到'})"})
-        statuses.append({"provider": "claude_code", "display_name": "Claude Code (Beta)", "status": "not_implemented",
-                         "installed": None, "authenticated": None, "models_available": False,
-                         "ok": False, "cli_version": "", "version": "", "error": "Phase 2 尚未接入", "beta": True})
-        self._last_providers_status = statuses
-        return catalog
+        return catalog, statuses
 
     def _validate_bound_repo_path(self, params: dict[str, Any]) -> Path:
         raw_repo = params.get("repo_path") or params.get("repo_root")
@@ -1851,7 +1850,7 @@ class WorkflowWorkerServer:
         self, store: NiceStore, repo_root: Path, mock_mode: bool, supplied: Any = None,
     ) -> tuple[list[dict[str, Any]], list[Any]]:
         cached = supplied if isinstance(supplied, list) and supplied else getattr(self, "_last_models_catalog", None)
-        catalog = list(cached) if cached else self._build_models_catalog(repo_root, mock_mode=mock_mode)
+        catalog = list(cached) if cached else self._build_models_catalog(repo_root, mock_mode=mock_mode)[0]
         quotas = [q for provider in ACTIVE_PROVIDERS for q in store.list_provider_quota_snapshots(provider=provider, limit=4)]
         return catalog, quotas
 
@@ -2281,10 +2280,9 @@ class WorkflowWorkerServer:
                 common_sha = hashlib.sha256(str(common_dir).encode("utf-8")).hexdigest()
                 deferred = params.get("defer_discovery") is True and not self._default_mock_mode
                 if deferred:
-                    self._last_providers_status = []
-                    catalog = []
+                    catalog, statuses = [], []
                 else:
-                    catalog = self._build_models_catalog(repo_root, mock_mode=self._default_mock_mode)
+                    catalog, statuses = self._build_models_catalog(repo_root, mock_mode=self._default_mock_mode)
                 self._last_models_catalog = list(catalog)
                 self._bound_workspace_handle = workspace_handle
                 return {
@@ -2298,7 +2296,7 @@ class WorkflowWorkerServer:
                     "head_sha": head_sha,
                     "working_tree_clean": bool(snap.is_clean),
                     "models_catalog": catalog,
-                    "providers_status": self._last_providers_status,
+                    "providers_status": statuses,
                     "discovery_pending": deferred,
                     "git_isolation_ok": git_iso_ok,
                     "gate_environment": probe_gate_environment(),
@@ -2307,10 +2305,21 @@ class WorkflowWorkerServer:
                 }
 
         if method == "discover_models":
-            cwd = self._validate_bound_repo_path(params)
-            catalog = self._build_models_catalog(cwd, mock_mode=self._default_mock_mode)
-            self._last_models_catalog = list(catalog)
-            return {"models_catalog": catalog, "providers_status": self._last_providers_status}
+            if params.get("preview") is True:
+                # Preset editing without a project uses only the user's global CLI configuration.
+                with tempfile.TemporaryDirectory(prefix="nice-models-", ignore_cleanup_errors=True) as tmp:
+                    catalog, statuses = self._build_models_catalog(Path(tmp), mock_mode=self._default_mock_mode)
+            else:
+                with self._io_lock:
+                    cwd = self._validate_bound_repo_path(params)
+                    previous = self._last_models_catalog
+                catalog, statuses = self._build_models_catalog(cwd, mock_mode=self._default_mock_mode)
+                with self._io_lock:
+                    # Never publish a late refresh after a rebind, even to the same project.
+                    if params.get("background") is True and previous is not self._last_models_catalog:
+                        raise WorkerProtocolError("STALE_DISCOVERY", "已切换项目或重新扫描。")
+                    self._last_models_catalog = list(catalog)
+            return {"models_catalog": catalog, "providers_status": statuses}
 
         if method == "list_missions":
             store, _ = self._require_bound()
@@ -3194,6 +3203,16 @@ class WorkflowWorkerServer:
             except Exception as exc:
                 self._emit_control({"id": req_id, "ok": False, "error": self._error_payload_for_exception(exc)})
 
+        # Background probes have no store dependency. Let project selection and planning proceed.
+        if method == "discover_models" and params.get("background") is True:
+            if self._auto_scan and self._auto_scan.is_alive():
+                self._emit_control({"id": req_id, "ok": False, "error": {
+                    "code": "MODEL_REQUEST_BUSY", "message": "正在刷新模型列表。"}})
+                return
+            self._auto_scan = threading.Thread(target=dispatch, name="nice-auto-scan", daemon=True)
+            self._auto_scan.start()
+            return
+
         # Model discovery/plan generation wait on the asyncio loop. Keep stdin free
         # for approvals, stop and shutdown. Pin the workspace until the reply.
         model_request = method in ("discover_models", "generate_workflow_dag") or (
@@ -3275,8 +3294,9 @@ class WorkflowWorkerServer:
                     pass
             if self._loop_thread is not None:
                 self._loop_thread.join(timeout=2.0)
-            if self._model_request is not None:
-                self._model_request.join(timeout=1.0)
+            for request in (self._model_request, self._auto_scan):
+                if request is not None:
+                    request.join(timeout=1.0)
             if self._watchdog_thread is not None:
                 self._watchdog_thread.join(timeout=1.0)
             if self._store is not None:

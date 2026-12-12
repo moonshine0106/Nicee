@@ -458,13 +458,16 @@ function registerIpcHandlers(themeFile: string): void {
     }
     return { ok: false, error: { code: "OPEN_WORKSPACE_FAILED", message: "无法打开工作目录，请检查项目是否已移动。" } };
   });
-  ipcMain.handle("nice:discover-models", async (event, handle: unknown) => {
+  ipcMain.handle("nice:discover-models", async (event, handle: unknown, background: unknown) => {
     requireAuthorizedSender(event);
-    const repo = workflowRegistry.getWorkspaceRoot(handle);
-    if (!repo) return { ok: false, error: { code: "UNKNOWN_HANDLE", message: "Workspace is not bound." } };
+    const preview = handle === null && background === true;
+    const repo = preview ? null : workflowRegistry.getWorkspaceRoot(handle);
+    if (!preview && !repo) return { ok: false, error: { code: "UNKNOWN_HANDLE", message: "Workspace is not bound." } };
     const client = ensureWorkflowClient();
     if (!client) return { ok: false, error: { code: "WORKER_UNAVAILABLE", message: "Worker unavailable." } };
-    const rpc = await client.request<ModelDiscoveryDto>("discover_models", { repo_path: repo });
+    const rpc = await client.request<ModelDiscoveryDto>("discover_models", {
+      repo_path: repo, preview, background: background === true,
+    });
     return rpc.ok && rpc.result ? { ok: true, discovery: rpc.result } : { ok: false, error: rpc.error };
   });
   ipcMain.handle("nice:list-presets", async (event): Promise<MissionPreset[]> => {
@@ -1560,8 +1563,8 @@ async function runEmbeddedSmokeCheck(win: BrowserWindow): Promise<void> {
             await new Promise((resolve) => setTimeout(resolve, 40));
           }
           const cliPanel = document.querySelector(".provider-status");
-          if (!cliPanel || !["DeepSeek Harness", "OpenCode"].every(p => cliPanel.textContent.includes(p)))
-            throw new Error("Provider status panel does not render the Phase 1 providers.");
+          if (!cliPanel || !["DeepSeek Harness", "OpenCode", "Claude Code"].every(p => cliPanel.textContent.includes(p)))
+            throw new Error("Provider status panel does not render all additional providers.");
           cliPanel.querySelector("summary").click();
           if (!cliPanel.open || !cliPanel.querySelector("button")?.textContent.includes("重新扫描"))
             throw new Error("Provider status controls unavailable.");

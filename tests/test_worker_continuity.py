@@ -95,6 +95,43 @@ class WorkerContinuity(unittest.TestCase):
             record, = self.store.list_mission_approvals(mid)
             self.assertEqual(record.status, ApprovalStatus.CANCELLED if mid == "own" else ApprovalStatus.PENDING)
 
+    def test_model_preview_has_no_workspace_and_never_publishes_to_routing(self):
+        catalog = [{"native_model": "global"}]
+        with patch.object(self.worker, "_build_models_catalog", return_value=(catalog, [])) as scan:
+            out = self.worker._handle_request(1, "discover_models", {"background": True, "preview": True})
+        self.assertEqual(out["models_catalog"], catalog)
+        self.assertFalse(scan.call_args.args[0].exists())
+        self.assertFalse(self.worker._last_models_catalog)
+        self.assertIsNone(self.worker._bound_repo_root)
+
+    def test_background_refresh_does_not_block_rebind_or_replace_new_catalog(self):
+        repo = _init_temp_git_repo(self.db.parent)
+        params = {"repo_path": str(repo), "defer_discovery": True}
+        self.worker._handle_request(1, "bind_workspace", params)
+        self.addCleanup(self.worker._store.close)
+        started, release = threading.Event(), threading.Event()
+        replies = queue.Queue()
+
+        def slow(*args, **kwargs):
+            started.set()
+            release.wait(5)
+            return [{"native_model": "late"}], []
+
+        with patch.object(self.worker, "_build_models_catalog", side_effect=slow), patch.object(
+            self.worker, "_emit_control", side_effect=replies.put,
+        ):
+            self.worker._dispatch_line(json.dumps({"id": 2, "method": "discover_models",
+                "params": {"repo_path": str(repo), "background": True}}).encode())
+            try:
+                self.assertTrue(started.wait(1))
+                self.worker._dispatch_line(json.dumps({"id": 3, "method": "bind_workspace", "params": params}).encode())
+                self.assertTrue(replies.get(timeout=1)["ok"])
+            finally:
+                release.set()
+                self.worker._auto_scan.join(timeout=3)
+            self.assertEqual(replies.get(timeout=1)["error"]["code"], "STALE_DISCOVERY")
+            self.assertFalse(self.worker._last_models_catalog)
+
     def test_discovery_and_planning_leave_control_available(self):
         repo = _init_temp_git_repo(self.db.parent)
         with patch.object(self.worker, "_build_models_catalog", side_effect=AssertionError("early discovery")):
