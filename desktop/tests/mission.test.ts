@@ -26,9 +26,11 @@ import {
   type MissionDetailDto,
   type WorkflowEvent,
   type WorkflowGraphDto,
+  type WorkflowNodeOutputChunkDto,
 } from "../src/shared/types";
 import {
   analyzeWorkflowAdvisories,
+  arrangeWorkflow,
   createWorkflowFromTemplate,
   getTerminalWorkflowNodes,
   isPhaseBRunnable,
@@ -52,6 +54,7 @@ import {
   applyWorkspaceBound,
   createInitialMissionState,
 } from "../src/state/missionState";
+import { nodeOutputKey, readNodeOutput } from "../src/state/nodeOutput";
 
 const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
 
@@ -102,6 +105,22 @@ function makeSampleDetail(overrides?: Partial<MissionDetailDto>): MissionDetailD
     ...overrides,
   };
 }
+
+test("auto layout preserves the parallel review DAG and aligns siblings before their join", () => {
+  const graph = createWorkflowFromTemplate("parallel_review", DEFAULT_BUILT_IN_PRESET.stage_models);
+  const original = structuredClone(graph);
+  const arranged = arrangeWorkflow(graph);
+  assert.deepEqual(graph, original);
+  assert.deepEqual(arrangeWorkflow(arranged), arranged);
+  assert.deepEqual(arranged.edges, graph.edges);
+  const withoutPosition = ({ position, ...node }: WorkflowGraphDto["nodes"][number]) => node;
+  assert.deepEqual(arranged.nodes.map(withoutPosition), graph.nodes.map(withoutPosition));
+  const [start, left, right, join] = arranged.nodes.map(node => node.position);
+  assert.ok(start.x < left.x && left.x < join.x);
+  assert.equal(left.x, right.x);
+  assert.ok(left.y < right.y);
+  assert.equal(join.y, (left.y + right.y) / 2);
+});
 
 test("validation helpers enforce strict model ID, opaque handle, and SHA-256 formats", () => {
   assert.equal(isValidModelId("gemini-4-neon"), true);
@@ -541,6 +560,47 @@ test("gate mode defaults to local, rejects malformed IPC and does not leak acros
   assert.equal(applyWorkspaceBound(state, b).gateMode, "local");
 });
 
+test("loading a just-saved workflow selects the same graph and launch mode as manual selection", () => {
+  const initial = applyPresetsLoaded(createInitialMissionState(), [DEFAULT_BUILT_IN_PRESET]);
+  const workflow = createWorkflowFromTemplate("single_execute", initial.stageModels);
+  const saved = { ...DEFAULT_BUILT_IN_PRESET, preset_id: "saved", workflow_version: 2 as const, workflow };
+  const presets = [DEFAULT_BUILT_IN_PRESET, saved];
+  const loaded = applyPresetsLoaded({ ...initial, selectedPresetId: saved.preset_id }, presets);
+  assert.deepEqual(loaded, applyPresetSelected({ ...initial, presets }, saved.preset_id));
+  assert.equal(loaded.hasCustomWorkflowConfig, true);
+  assert.deepEqual(loaded.activeWorkflow, workflow);
+  const reverted = applyPresetsLoaded(loaded, [DEFAULT_BUILT_IN_PRESET]);
+  assert.equal(reverted.hasCustomWorkflowConfig, false);
+});
+
+test("node output pages stay on one attempt and use Unicode character offsets", async () => {
+  const run = { mission_id: "mission", node_id: "write", attempt_no: 2 };
+  assert.notEqual(nodeOutputKey(run), nodeOutputKey({ ...run, attempt_no: 1 }));
+  const first: WorkflowNodeOutputChunkDto = { ...run, status: "completed", review_verdict: null,
+    offset: 0, limit: 120000, total_chars: 4, output_text: "改🎨", has_more: true, next_offset: 2 };
+  const last = { ...first, offset: 2, output_text: "完成", has_more: false, next_offset: null };
+  const offsets: number[] = [];
+  const text = await readNodeOutput(async req => {
+    assert.equal(req.mission_handle, "handle");
+    assert.equal(req.node_id, run.node_id);
+    assert.equal(req.attempt_no, 2);
+    offsets.push(req.offset!);
+    return { ok: true, chunk: req.offset === 0 ? first : last };
+  }, "handle", run);
+  assert.equal(text, "改🎨完成");
+  assert.deepEqual(offsets, [0, 2]);
+  for (const invalid of [
+    { mission_id: "other" }, { node_id: "other" }, { attempt_no: 1 }, { offset: 0 },
+    { total_chars: 5 }, { next_offset: 2 }, { output_text: "", has_more: true, next_offset: 2 },
+  ]) {
+    await assert.rejects(readNodeOutput(async req => ({
+      ok: true, chunk: req.offset === 0 ? first : { ...last, ...invalid },
+    }), "handle", run), /分页位置不符/);
+  }
+  await assert.rejects(readNodeOutput(async req => req.offset === 0
+    ? { ok: true, chunk: first } : { ok: false }, "handle", run), /加载完整输出失败/);
+});
+
 test("missionState reducer rejects stale owner_generation and handles workflow events", () => {
   let state = createInitialMissionState();
   state = applyPresetsLoaded(state, [DEFAULT_BUILT_IN_PRESET]);
@@ -815,6 +875,7 @@ test("Phase A: DAG validator pinpoints exact cycle edges, self-loops, dangling e
       ],
     };
 
+    assert.equal(arrangeWorkflow(cyclicGraph), cyclicGraph);
     const result = validateWorkflowGraph(cyclicGraph);
     assert.equal(result.validForSave, false);
     assert.equal(result.runnable, false);
@@ -1903,6 +1964,13 @@ test("Phase 4D P2: editing goal, gates, or pause setting invalidates applied aut
   assert.equal(routed.workflowSource, "auto_route");
   assert.equal(routed.activeWorkflow.nodes.length, 2);
   assert.deepEqual(routed.declaredProtectedPaths, [".github/workflows/ci.yml"]);
+
+  const saved = { ...DEFAULT_BUILT_IN_PRESET, preset_id: "saved", workflow: leanGraph, workflow_version: 2 as const };
+  const afterSave = applyPresetsLoaded({ ...routed, selectedPresetId: saved.preset_id }, [saved]);
+  assert.equal(afterSave.workflowSource, "manual");
+  assert.equal(afterSave.routePreview, null);
+  assert.deepEqual(afterSave.declaredProtectedPaths, []);
+  assert.equal(afterSave.hasCustomWorkflowConfig, true);
 
   // 1. Editing goal invalidates the old auto-routed graph, source, declarations, and preview
   const afterGoal = applyGoalChange({ ...routed, busyAction: "generate_dag" }, "新目标");

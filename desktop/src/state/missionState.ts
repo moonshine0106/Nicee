@@ -269,13 +269,7 @@ export function applyPresetsLoaded(
     // The asynchronous initial preset read may complete after bind or a user's first edit.
     return { ...state, presets };
   }
-  return {
-    ...state,
-    presets,
-    selectedPresetId: current.preset_id,
-    stageModels: cloneStageModels(current.stage_models),
-    activeWorkflow: resolvePresetWorkflow(current),
-  };
+  return applyPresetSelected({ ...state, presets }, current.preset_id);
 }
 
 export function applyPresetSelected(
@@ -289,6 +283,10 @@ export function applyPresetSelected(
   return {
     ...state,
     selectedPresetId: found.preset_id,
+    routePreview: null,
+    workflowSource: "manual",
+    declaredProtectedPaths: [],
+    busyAction: state.busyAction === "preview_route" || state.busyAction === "generate_dag" ? null : state.busyAction,
     hasCustomWorkflowConfig: found.preset_id !== "default-three-model-loop",
     stageModels: cloneStageModels(found.stage_models),
     activeWorkflow: resolvePresetWorkflow(found),

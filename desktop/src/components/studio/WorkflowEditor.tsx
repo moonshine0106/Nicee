@@ -12,6 +12,7 @@ import type {
 } from "../../shared/types";
 import {
   analyzeWorkflowAdvisories,
+  arrangeWorkflow,
   cloneWorkflowGraph,
   createWorkflowEdgeId,
   createWorkflowFromTemplate,
@@ -25,7 +26,7 @@ import {
 } from "../../shared/workflowGraph";
 import { NiceIcon } from "../ui/NiceIcon";
 import { PopupMenu, type PopupMenuItem } from "../ui/PopupMenu";
-import { NODE_KIND_ICON, WorkflowCanvas } from "./WorkflowCanvas";
+import { NODE_HEIGHT, NODE_KIND_ICON, NODE_WIDTH, WorkflowCanvas } from "./WorkflowCanvas";
 import { NodeInspector } from "./NodeInspector";
 
 interface WorkflowEditorProps {
@@ -58,8 +59,9 @@ export function WorkflowEditor({
 }: WorkflowEditorProps) {
   const isEditingBuiltIn = !activePreset || activePreset.preset_id === BUILTIN_PRESET_ID;
   const [nameDraft, setNameDraft] = useState(
-    isEditingBuiltIn ? `${activePreset?.name ?? "自定义工作流"} 副本` : activePreset.name,
+    isEditingBuiltIn ? `${activePreset?.name.split(" (")[0] ?? "自定义工作流"} 副本` : activePreset.name,
   );
+  const [canvasRevision, resetCanvas] = useState(0);
   const [graph, setGraph] = useState<WorkflowGraphDto>(() => cloneWorkflowGraph(initialGraph));
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(initialGraph.nodes[0]?.node_id ?? null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
@@ -71,14 +73,23 @@ export function WorkflowEditor({
   const firstStructuralError = validation.issues.find((item) => item.code !== "EMPTY_GRAPH") ?? null;
   const activeAdvisory = advisories.length > 0 ? advisories[advisoryFocusIdx % advisories.length] : null;
 
-  const addNode = (kind: WorkflowNodeKind, position?: { x: number; y: number }) => {
-    const created = createWorkflowNode(kind, graph.nodes, stageModels, position);
-    setGraph((prev) => ({
-      ...prev,
-      nodes: [...prev.nodes, created],
-    }));
-    setSelectedNodeId(created.node_id);
+  const insertNode = (node: WorkflowNodeDto, dropped = false) => {
+    // Keep explicit drops where the pointer landed. Find free space for clicks and copies.
+    const position = { ...node.position };
+    if (!dropped) {
+      while (graph.nodes.some(n => Math.abs(n.position.x - position.x) < NODE_WIDTH + 16 &&
+        Math.abs(n.position.y - position.y) < NODE_HEIGHT + 16)) {
+        position.y += 192;
+      }
+      resetCanvas(revision => revision + 1);
+    }
+    setGraph(prev => ({ ...prev, nodes: [...prev.nodes, { ...node, position }] }));
+    setSelectedNodeId(node.node_id);
     setSelectedEdgeId(null);
+  };
+
+  const addNode = (kind: WorkflowNodeKind, position?: { x: number; y: number }) => {
+    insertNode(createWorkflowNode(kind, graph.nodes, stageModels, position), !!position);
   };
 
   const updateNode = (nodeId: string, updater: (node: WorkflowNodeDto) => WorkflowNodeDto) => {
@@ -103,8 +114,8 @@ export function WorkflowEditor({
     const source = graph.nodes.find((n) => n.node_id === nodeId);
     if (!source) return;
     const base = createWorkflowNode(source.kind, graph.nodes, stageModels, {
-      x: source.position.x + 32,
-      y: source.position.y + 32,
+      x: source.position.x,
+      y: source.position.y + 192,
     });
     const duplicated: WorkflowNodeDto = {
       ...source,
@@ -117,12 +128,7 @@ export function WorkflowEditor({
       max_rework_rounds: undefined,
       position: base.position,
     };
-    setGraph((prev) => ({
-      ...prev,
-      nodes: [...prev.nodes, duplicated],
-    }));
-    setSelectedNodeId(duplicated.node_id);
-    setSelectedEdgeId(null);
+    insertNode(duplicated);
   };
 
   const deleteNode = (nodeId: string) => {
@@ -201,6 +207,7 @@ export function WorkflowEditor({
   const applyTemplate = (templateId: WorkflowTemplateId) => {
     const nextGraph = createWorkflowFromTemplate(templateId, stageModels);
     setGraph(nextGraph);
+    resetCanvas(revision => revision + 1);
     setSelectedNodeId(nextGraph.nodes[0]?.node_id ?? null);
     setSelectedEdgeId(null);
   };
@@ -348,7 +355,7 @@ export function WorkflowEditor({
       {/* 3-Column Editor Workspace: Palette | Canvas | Inspector */}
       <div className="wf-editor-body">
         <aside className="wf-palette" aria-label="模块积木">
-          <h2 className="sidebar-heading">模块</h2>
+          <h2 className="sidebar-heading">节点库</h2>
           <div className="wf-palette-list">
             {WORKFLOW_NODE_META.map((item) => {
               const IconComp = NODE_KIND_ICON[item.kind];
@@ -358,6 +365,7 @@ export function WorkflowEditor({
                   type="button"
                   draggable
                   data-palette-kind={item.kind}
+                  data-kind={item.kind}
                   className="wf-palette-item"
                   onDragStart={(e) => {
                     e.dataTransfer.setData("application/x-nice-node-kind", item.kind);
@@ -371,9 +379,11 @@ export function WorkflowEditor({
               );
             })}
           </div>
+          <p className="palette-hint">点击添加，或拖入画布</p>
         </aside>
 
         <WorkflowCanvas
+          key={canvasRevision}
           graph={graph}
           validation={validation}
           advisories={advisories}
@@ -381,6 +391,7 @@ export function WorkflowEditor({
           selectedEdgeId={selectedEdgeId}
           onSelectNode={setSelectedNodeId}
           onSelectEdge={setSelectedEdgeId}
+          onArrange={() => setGraph(arrangeWorkflow)}
           onDropNewNode={addNode}
           onMoveNode={moveNode}
           onConnectNodes={connectNodes}

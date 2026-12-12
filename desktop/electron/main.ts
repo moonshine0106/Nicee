@@ -1,8 +1,9 @@
-import { app, BrowserWindow, dialog, ipcMain, protocol } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, nativeTheme, protocol } from "electron";
 import fs from "node:fs";
 import path from "node:path";
 import type {
   AppMeta,
+  ThemePreference,
   AuthorizeCandidateProtectedPathsRequest,
   BoundWorkspaceInfo,
   ConfirmCandidateMergeRequest,
@@ -347,11 +348,33 @@ function registerAppProtocol(): void {
   });
 }
 
-function registerIpcHandlers(): void {
+function isThemePreference(value: unknown): value is ThemePreference {
+  return value === "system" || value === "light" || value === "dark";
+}
+
+function windowColors() {
+  return nativeTheme.shouldUseDarkColors
+    ? { color: "#191A22", symbolColor: "#F1F1F8" }
+    : { color: "#FFFFFF", symbolColor: "#20202B" };
+}
+
+function registerIpcHandlers(themeFile: string): void {
+  ipcMain.handle("nice:set-theme", (event, value: unknown) => {
+    requireAuthorizedSender(event);
+    if (!isThemePreference(value)) throw new Error("Invalid theme preference");
+    nativeTheme.themeSource = value;
+    try {
+      fs.writeFileSync(themeFile, value, "utf8");
+      return true;
+    } catch {
+      return false;
+    }
+  });
   ipcMain.handle("nice:get-app-meta", async (event): Promise<AppMeta> => {
     requireAuthorizedSender(event);
     return {
       appName: "Nice Studio",
+      theme: nativeTheme.themeSource,
       version: app.getVersion(),
     };
   });
@@ -673,13 +696,16 @@ function registerIpcHandlers(): void {
       if (!req || typeof req !== "object") {
         return { ok: false, error: { code: "INVALID_ARGS", message: "Invalid node output request." } };
       }
-      const obj = req as { mission_handle?: unknown; node_id?: unknown; offset?: unknown; limit?: unknown };
+      const obj = req as { mission_handle?: unknown; node_id?: unknown; attempt_no?: unknown; offset?: unknown; limit?: unknown };
       const missionId = workflowRegistry.resolveMissionId(obj.mission_handle);
       if (!missionId) {
         return { ok: false, error: { code: "UNKNOWN_HANDLE", message: "Unknown mission handle." } };
       }
       if (typeof obj.node_id !== "string" || !WORKFLOW_NODE_ID_RE.test(obj.node_id)) {
         return { ok: false, error: { code: "INVALID_ARGS", message: "Invalid workflow node_id." } };
+      }
+      if (!isValidSafeInt(obj.attempt_no, 1)) {
+        return { ok: false, error: { code: "INVALID_ARGS", message: "Invalid node output attempt_no." } };
       }
       const offset = obj.offset === undefined ? 0 : obj.offset;
       const limit = obj.limit === undefined ? 120_000 : obj.limit;
@@ -693,6 +719,7 @@ function registerIpcHandlers(): void {
       const rpc = await client.request<WorkflowNodeOutputChunkDto>("get_workflow_node_output", {
         mission_id: missionId,
         node_id: obj.node_id,
+        attempt_no: obj.attempt_no,
         offset,
         limit,
       });
@@ -1317,11 +1344,10 @@ function createMainWindow(): BrowserWindow {
     minHeight: 620,
     show: false,
     icon: appIconPath,
-    backgroundColor: "#FFFFFF",
+    backgroundColor: windowColors().color,
     titleBarStyle: "hidden",
     titleBarOverlay: {
-      color: "#FFFFFF",
-      symbolColor: "#181818",
+      ...windowColors(),
       height: 56,
     },
     webPreferences: {
@@ -1334,6 +1360,14 @@ function createMainWindow(): BrowserWindow {
       webviewTag: false,
     },
   });
+
+  const syncWindowColors = () => {
+    const colors = windowColors();
+    win.setBackgroundColor(colors.color);
+    if (process.platform !== "darwin") win.setTitleBarOverlay(colors);
+  };
+  nativeTheme.on("updated", syncWindowColors);
+  win.once("closed", () => nativeTheme.off("updated", syncWindowColors));
 
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", (event, targetUrl) => {
@@ -1402,7 +1436,14 @@ app.whenReady().then(async () => {
   if (!devUrl) {
     registerAppProtocol();
   }
-  registerIpcHandlers();
+  const themeFile = path.join(smokePresetDir ?? app.getPath("userData"), "studio-theme");
+  try {
+    const saved = fs.readFileSync(themeFile, "utf8").trim();
+    if (isThemePreference(saved)) nativeTheme.themeSource = saved;
+  } catch {
+    // First launch or unavailable preference file. Keep the system theme.
+  }
+  registerIpcHandlers(themeFile);
 
   mainWindow = createMainWindow();
   if (devUrl) {

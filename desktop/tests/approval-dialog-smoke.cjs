@@ -25,6 +25,7 @@ async function run() {
   let finishFirst, finishRead;
   const decisions = [];
   const native = [];
+  ipcMain.handle("nice:get-app-meta", () => ({ theme: "system" }));
   ipcMain.handle("nice:list-presets", () => []);
   ipcMain.handle("nice:select-workspace-dialog", () => ({ workspace }));
   ipcMain.handle("nice:list-missions", () => ({ ok: true, missions: [registry.registerMissionSummary(summary)] }));

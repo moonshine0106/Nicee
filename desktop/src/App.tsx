@@ -37,6 +37,7 @@ declare global {
 
 export function App() {
   const [studio, setStudio] = useState<MissionStudioState>(() => createInitialMissionState());
+  const [draftOpen, setDraftOpen] = useState(false);
   const studioRef = useRef<MissionStudioState>(studio);
   studioRef.current = studio;
   const routeRequestSeqRef = useRef(0);
@@ -83,6 +84,7 @@ export function App() {
         return;
       }
       const ws = outcome.workspace;
+      setDraftOpen(Boolean(studioRef.current.goal.trim()));
       setStudio((cur) => applyWorkspaceBound({ ...cur, busyAction: null }, ws));
       const listRes = await window.niceDesktop.listMissions(ws.workspace_handle);
       if (listRes.ok) {
@@ -144,6 +146,7 @@ export function App() {
       return false;
     }
     const presets = await window.niceDesktop.listPresets().catch(() => null);
+    routeRequestSeqRef.current += 1;
     setStudio((cur) => {
       const otherPresets = (presets ?? cur.presets).filter((preset) => preset.preset_id !== saved.preset_id);
       return applyPresetsLoaded(
@@ -181,6 +184,7 @@ export function App() {
         return false;
       }
       const presets = await window.niceDesktop.listPresets().catch(() => null);
+      routeRequestSeqRef.current += 1;
       setStudio((cur) => {
         const otherPresets = (presets ?? cur.presets).filter((preset) => preset.preset_id !== saved.preset_id);
         return applyPresetsLoaded(
@@ -205,6 +209,7 @@ export function App() {
       return;
     }
     const presets = await window.niceDesktop.listPresets();
+    routeRequestSeqRef.current += 1;
     setStudio((cur) => ({
       ...applyPresetsLoaded({ ...cur, selectedPresetId: "default-three-model-loop" }, presets),
       busyAction: null,
@@ -268,20 +273,15 @@ export function App() {
       }));
       return;
     }
-    if (!res.mission) {
-      setStudio((cur) => (cur.busyAction === "launch_mission" ? { ...cur, busyAction: null } : cur));
-      return;
-    }
-    setStudio((cur) =>
-      applyMissionDetail(
-        {
-          ...cur,
-          busyAction: null,
-          selectedMissionHandle: res.mission!.summary.mission_handle,
-        },
-        res.mission!,
-      ),
-    );
+    setDraftOpen(false);
+    setStudio((cur) => {
+      const next = cur.goal === snap.goal ? applyGoalChange(cur, "") : cur;
+      if (!res.mission) return { ...next, busyAction: null };
+      return applyMissionDetail(
+        { ...next, busyAction: null, selectedMissionHandle: res.mission.summary.mission_handle },
+        res.mission,
+      );
+    });
   }, []);
 
   const handleSelectMission = useCallback(async (missionHandle: string) => {
@@ -349,20 +349,13 @@ export function App() {
 
       <main className="workbench is-studio">
         <MissionStudio
+          draftOpen={draftOpen}
+          setDraftOpen={setDraftOpen}
           studio={studio}
           onBindWorkspace={handleBindWorkspace}
           onSelectPreset={(presetId) => {
             routeRequestSeqRef.current += 1;
-            setStudio((cur) => ({
-              ...applyPresetSelected(cur, presetId),
-              routePreview: null,
-              workflowSource: "manual",
-              declaredProtectedPaths: [],
-              busyAction:
-                cur.busyAction === "preview_route" || cur.busyAction === "generate_dag"
-                  ? null
-                  : cur.busyAction,
-            }));
+            setStudio((cur) => applyPresetSelected(cur, presetId));
           }}
           onSavePreset={handleSavePreset}
           onSaveWorkflowPreset={handleSaveWorkflowPreset}

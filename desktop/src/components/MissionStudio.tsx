@@ -10,6 +10,7 @@ import type {
 import { isWorkflowRunnable, validateWorkflowGraph } from "../shared/workflowGraph";
 import { FALLBACK_MODEL_CATALOG, type MissionStudioState } from "../state/missionState";
 import { collectMissionAttention, matchingAttentionDetail, resolveAttentionTarget, type AttentionItem, type AttentionTarget } from "../state/missionAttention";
+import { StudioNotice } from "./ui/StudioNotice";
 import { AttentionInbox } from "./studio/AttentionInbox";
 import { StudioSidebar } from "./studio/StudioSidebar";
 import { StudioComposer } from "./studio/StudioComposer";
@@ -18,6 +19,8 @@ import { WorkflowRunView } from "./studio/WorkflowRunView";
 
 interface MissionStudioProps {
   studio: MissionStudioState;
+  draftOpen: boolean;
+  setDraftOpen: (open: boolean) => void;
   onBindWorkspace: (mode?: "open" | "create") => Promise<void>;
   onSelectPreset: (presetId: string) => void;
   onSavePreset: (name: string) => Promise<boolean>;
@@ -46,6 +49,8 @@ interface MissionStudioProps {
 
 export function MissionStudio({
   studio,
+  draftOpen,
+  setDraftOpen,
   onBindWorkspace,
   onSelectPreset,
   onSavePreset,
@@ -73,8 +78,15 @@ export function MissionStudio({
     studio.workspace?.models_catalog ?? FALLBACK_MODEL_CATALOG;
 
   const activePreset = studio.presets.find((p) => p.preset_id === studio.selectedPresetId) ?? null;
-  const activeMission = studio.activeMissionDetail;
+  const activeMission = studio.activeMissionDetail?.summary.mission_handle === studio.selectedMissionHandle
+    ? studio.activeMissionDetail : null;
+  const composing = draftOpen || (!activeMission && studio.busyAction !== "load_mission");
   const isBusy = studio.busyAction !== null;
+  const scroll = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    scroll.current?.scrollTo(0, 0);
+  }, [composing, activeMission?.summary.mission_handle]);
 
   const [localRunBusy, setLocalRunBusy] = useState(false);
   const [requested, setRequested] = useState<AttentionItem | null>(null);
@@ -91,6 +103,7 @@ export function MissionStudio({
 
   function openAttention(item: AttentionItem) {
     if (isBusy || localRunBusy || studio.workspace?.workspace_handle !== item.workspace) return;
+    setDraftOpen(false);
     setRequested(item);
     setFocus(null);
     const summary = studio.missions.find(m => m.mission_handle === item.handle);
@@ -163,107 +176,124 @@ export function MissionStudio({
       <StudioSidebar
         baseId={baseId}
         studio={studio}
-        isBusy={isBusy}
+        isBusy={isBusy || localRunBusy}
+        composing={composing}
+        onCompose={() => {
+          clearInboxNavigation();
+          setDraftOpen(true);
+          requestAnimationFrame(() => document.getElementById(`${baseId}-goal`)?.focus());
+        }}
         onBindWorkspace={(mode) => { clearInboxNavigation(); return onBindWorkspace(mode); }}
         onSelectPreset={onSelectPreset}
         onSavePreset={onSavePreset}
         onDeletePreset={onDeletePreset}
         onOpenWorkflowEditor={() => setIsEditingWorkflow(true)}
-        onSelectMission={(handle) => { clearInboxNavigation(); return onSelectMission(handle); }}
+        onSelectMission={(handle) => {
+          clearInboxNavigation();
+          setDraftOpen(false);
+          return onSelectMission(handle);
+        }}
         attentionInbox={studio.workspace && <AttentionInbox items={attention} disabled={isBusy || localRunBusy} onOpen={openAttention} />}
       />
 
-      <div className="studio-stage-scroll">
+      <div ref={scroll} className={`studio-stage-scroll ${composing ? "is-home" : "is-running"}`}>
         <div className="studio-stage-inner">
-          <StudioComposer
-            baseId={baseId}
-            studio={studio}
-            catalog={catalog}
-            isBusy={isBusy}
-            canLaunch={canLaunch}
-            phaseBRunnable={runnableStatus.runnable}
-            phaseBReason={runnableStatus.reason}
-            onApplySuggestedModels={onApplySuggestedModels}
-            onStageModelChange={onStageModelChange}
-            onOpenWorkflowEditor={() => setIsEditingWorkflow(true)}
-            onGoalChange={onGoalChange}
-            onPauseAfterPlanChange={onPauseAfterPlanChange}
-            onStrictGatesChange={onStrictGatesChange}
-            onGateCommandsChange={onGateCommandsChange}
-            onPreviewWorkflowRoute={onPreviewWorkflowRoute}
-            onGenerateWorkflowDag={onGenerateWorkflowDag}
-            onLaunchMission={onLaunchMission}
-          />
-
-          <div ref={stage} tabIndex={-1} role="region" aria-label="所选任务详情">
-            {activeMission?.last_unanswered_approval && (
-              <p role="note">
-                最近未获授权的操作：{activeMission.last_unanswered_approval.summary}。
-                {activeMission.last_unanswered_approval.status === "cancelled"
-                  ? "审批请求已取消。"
-                  : activeMission.last_unanswered_approval.status === "expired"
-                    ? "审批已过期，未记录有效答复。"
-                    : "审批等待超时，并非人工拒绝。"}
-              </p>
-            )}
-            {activeMission?.workflow_run ? (
-              <WorkflowRunView
-                key={`${activeMission.summary.workspace_handle}:${activeMission.summary.mission_handle}:${activeMission.summary.owner_generation}`}
-                baseId={baseId}
-                activeMission={activeMission}
-                workflowRun={activeMission.workflow_run}
-                attentionTarget={currentTarget}
-                onLocalBusyChange={setLocalRunBusy}
-                catalog={catalog}
-                liveEvents={studio.liveEvents}
-                isBusy={isBusy}
-                onRecoverMission={onRecoverMission}
-                onWorkflowDetailUpdated={onWorkflowDetailUpdated}
-                onWorkflowActionError={onWorkflowActionError}
-              />
-            ) : activeMission?.summary.workflow_is_dag === false ? (
-              <section className="studio-empty-stage" aria-label="旧版任务历史">
-                <h2>旧版四阶段任务</h2>
-                <p>{activeMission.summary.goal}</p>
-                <p className="text-muted">旧版任务保留历史。继续工作请新建工作流任务。</p>
-                {activeMission.summary.pause_reason && <p>{activeMission.summary.pause_reason}</p>}
-                {Boolean(activeMission.legacy_steps?.length) && (
-                  <ol aria-label="四阶段执行记录">
-                    {activeMission.legacy_steps?.map((step) => (
-                      <li key={step.step_id}>阶段 {step.stage} · 第 {step.round_no} 轮 · {step.native_model} · {step.status}</li>
-                    ))}
-                  </ol>
-                )}
-                {activeMission.events.length > 0 && (
-                  <ol>
-                    {activeMission.events.map((event) => <li key={event.seq}>{event.summary || event.kind}</li>)}
-                  </ol>
-                )}
-                {!["completed", "failed", "cancelled"].includes(activeMission.summary.status) && (
-                  <button
-                    type="button"
-                    className="btn-secondary is-danger-text"
-                    disabled={isBusy}
-                    onClick={() => void onRecoverMission({
-                      mission_handle: activeMission.summary.mission_handle,
-                      owner_generation: activeMission.summary.owner_generation,
-                      action: "abort",
-                    })}
-                  >
-                    终止旧版任务
-                  </button>
-                )}
-              </section>
-            ) : (
-              <section className="studio-empty-stage" aria-label="暂无运行中任务">
-                <p className="text-muted">
-                  {studio.workspace
-                    ? "输入任务目标并启动协作任务，或从左侧切换已有任务记录。"
-                    : "请先在左侧绑定 Git 仓库或新建项目，即可启动多智能体协作工作流。"}
+          {composing ? (
+            <StudioComposer
+              onBindWorkspace={onBindWorkspace}
+              baseId={baseId}
+              studio={studio}
+              catalog={catalog}
+              isBusy={isBusy}
+              canLaunch={canLaunch}
+              phaseBRunnable={runnableStatus.runnable}
+              phaseBReason={runnableStatus.reason}
+              onApplySuggestedModels={onApplySuggestedModels}
+              onStageModelChange={onStageModelChange}
+              onOpenWorkflowEditor={() => setIsEditingWorkflow(true)}
+              onGoalChange={onGoalChange}
+              onPauseAfterPlanChange={onPauseAfterPlanChange}
+              onStrictGatesChange={onStrictGatesChange}
+              onGateCommandsChange={onGateCommandsChange}
+              onPreviewWorkflowRoute={onPreviewWorkflowRoute}
+              onGenerateWorkflowDag={onGenerateWorkflowDag}
+              onLaunchMission={onLaunchMission}
+            />
+          ) : !activeMission ? (
+            <StudioNotice kind="loading" title="正在加载任务详情…" />
+          ) : (
+            <div ref={stage} tabIndex={-1} role="region" aria-label="所选任务详情">
+              {studio.errorBanner && (
+                <div className="error-banner" role="alert">
+                  <strong className="mono">{studio.errorBanner.code}</strong> {studio.errorBanner.message}
+                </div>
+              )}
+              {activeMission.last_unanswered_approval && (
+                <p role="note">
+                  最近未获授权的操作：{activeMission.last_unanswered_approval.summary}。
+                  {activeMission.last_unanswered_approval.status === "cancelled"
+                    ? "审批请求已取消。"
+                    : activeMission.last_unanswered_approval.status === "expired"
+                      ? "审批已过期，未记录有效答复。"
+                      : "审批等待超时，并非人工拒绝。"}
                 </p>
-              </section>
-            )}
-          </div>
+              )}
+              {activeMission.workflow_run ? (
+                <WorkflowRunView
+                  key={`${activeMission.summary.workspace_handle}:${activeMission.summary.mission_handle}:${activeMission.summary.owner_generation}`}
+                  baseId={baseId}
+                  activeMission={activeMission}
+                  workflowRun={activeMission.workflow_run}
+                  attentionTarget={currentTarget}
+                  onLocalBusyChange={setLocalRunBusy}
+                  catalog={catalog}
+                  liveEvents={studio.liveEvents}
+                  isBusy={isBusy}
+                  onRecoverMission={onRecoverMission}
+                  onWorkflowDetailUpdated={onWorkflowDetailUpdated}
+                  onWorkflowActionError={onWorkflowActionError}
+                />
+              ) : activeMission.summary.workflow_is_dag === false ? (
+                <section className="studio-empty-stage" aria-label="旧版任务历史">
+                  <h2>旧版四阶段任务</h2>
+                  <p>{activeMission.summary.goal}</p>
+                  <p className="text-muted">旧版任务保留历史。继续工作请新建工作流任务。</p>
+                  {activeMission.summary.pause_reason && <p>{activeMission.summary.pause_reason}</p>}
+                  {Boolean(activeMission.legacy_steps?.length) && (
+                    <ol aria-label="四阶段执行记录">
+                      {activeMission.legacy_steps?.map((step) => (
+                        <li key={step.step_id}>阶段 {step.stage} · 第 {step.round_no} 轮 · {step.native_model} · {step.status}</li>
+                      ))}
+                    </ol>
+                  )}
+                  {activeMission.events.length > 0 && (
+                    <ol>
+                      {activeMission.events.map((event) => <li key={event.seq}>{event.summary || event.kind}</li>)}
+                    </ol>
+                  )}
+                  {!["completed", "failed", "cancelled"].includes(activeMission.summary.status) && (
+                    <button
+                      type="button"
+                      className="btn-secondary is-danger-text"
+                      disabled={isBusy}
+                      onClick={() => void onRecoverMission({
+                        mission_handle: activeMission.summary.mission_handle,
+                        owner_generation: activeMission.summary.owner_generation,
+                        action: "abort",
+                      })}
+                    >
+                      终止旧版任务
+                    </button>
+                  )}
+                </section>
+              ) : (
+                <section className="studio-empty-stage" aria-label="任务状态">
+                  <h2>{activeMission.summary.goal}</h2>
+                  <p role="status">{activeMission.summary.pause_reason || "暂无工作流执行记录"}</p>
+                </section>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

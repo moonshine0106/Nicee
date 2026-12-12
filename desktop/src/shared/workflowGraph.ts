@@ -65,6 +65,28 @@ export function snapToWorkflowGrid(value: number): number {
   return Math.max(0, Math.round(value / WORKFLOW_GRID_SNAP) * WORKFLOW_GRID_SNAP);
 }
 
+/** Place each DAG layer after all its dependencies, preserving sibling order. */
+export function arrangeWorkflow(graph: WorkflowGraphDto): WorkflowGraphDto {
+  const placed = new Set<string>();
+  const layers: WorkflowNodeDto[][] = [];
+  while (placed.size < graph.nodes.length) {
+    const layer = graph.nodes.filter(node => !placed.has(node.node_id) &&
+      graph.edges.every(edge => edge.target_node_id !== node.node_id || placed.has(edge.source_node_id)));
+    if (layer.length === 0) return graph;
+    layers.push(layer);
+    for (const node of layer) placed.add(node.node_id);
+  }
+
+  const height = Math.max(0, ...layers.map(layer => layer.length));
+  const positions = new Map<string, WorkflowNodeDto["position"]>();
+  layers.forEach((layer, column) => {
+    layer.forEach((node, row) => {
+      positions.set(node.node_id, { x: 48 + 256 * column, y: 64 + 192 * row + 96 * (height - layer.length) });
+    });
+  });
+  return { ...graph, nodes: graph.nodes.map(node => ({ ...node, position: positions.get(node.node_id)! })) };
+}
+
 export function cloneStageModel(sel: StageModelSelection): StageModelSelection {
   return {
     provider: sel.provider,

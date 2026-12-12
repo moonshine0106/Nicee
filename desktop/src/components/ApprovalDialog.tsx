@@ -1,6 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { ApprovalPromptDto } from "../shared/types";
 import type { PendingAuthDialogState } from "../state/missionState";
+import { ShieldAlert } from "reicon-react";
+import { NiceIcon } from "./ui/NiceIcon";
 import { ModalDialog } from "./ui/ModalDialog";
 
 interface ApprovalDialogProps {
@@ -40,10 +42,14 @@ export function ApprovalDialog({
       {pending && (
         <div className="auth-dialog-body">
           <h1 id={headingId} className="auth-dialog-title">
-            高危操作授权
+            <NiceIcon icon={ShieldAlert} />高危操作授权
           </h1>
 
-          <dl className="auth-kv-list tabular-nums">
+          <div className="approval-operation">
+            <strong>{pending.approval.operation_summary}</strong>
+            <span>{pending.approval.operation_kind} · {pending.approval.risk_level}</span>
+          </div>
+          <dl className="auth-kv-list">
             <div className="auth-kv-row">
               <dt>任务 / 世代</dt>
               <dd className="mono">
@@ -60,23 +66,13 @@ export function ApprovalDialog({
               </dd>
             </div>
             <div className="auth-kv-row">
-              <dt>操作 / 风险</dt>
-              <dd>
-                {pending.approval.operation_kind} · {pending.approval.risk_level}
-              </dd>
-            </div>
-            <div className="auth-kv-row">
-              <dt>操作摘要</dt>
-              <dd>{pending.approval.operation_summary}</dd>
-            </div>
-            <div className="auth-kv-row">
               <dt>SHA-256</dt>
               <dd className="mono">{pending.approval.operation_summary_sha256}</dd>
             </div>
             {pending.approval.command_preview && (
               <div className="auth-kv-row">
                 <dt>命令预览</dt>
-                <dd className="mono">{pending.approval.command_preview}</dd>
+                <dd className="mono approval-command">{pending.approval.command_preview}</dd>
               </div>
             )}
             {pending.approval.target_paths && pending.approval.target_paths.length > 0 && (

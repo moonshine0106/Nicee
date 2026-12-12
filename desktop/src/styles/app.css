@@ -1,9 +1,3 @@
-/* ==========================================================================
-   Nice Desktop — Crisp Gallery Light Stylesheet
-   90% Neutral (#FFFFFF / #F5F5F7 / #FBFBFD) + 10% Single Accent (#0071E3)
-   4px Grid · 3 rem Font Scale · 8–40px Radius · Zero Nested Card Cages
-   ========================================================================== */
-
 .app-shell {
   display: grid;
   grid-template-rows: 56px minmax(0, 1fr);
@@ -32,10 +26,10 @@
 
 .titlebar {
   display: grid;
-  grid-template-columns: minmax(160px, 1fr) auto minmax(160px, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--sp-4);
-  padding: 0 148px 0 var(--sp-6);
+  padding: 0 148px 0 20px;
   background: var(--bg-canvas);
   border-bottom: 1px solid var(--border-hairline);
   -webkit-app-region: drag;
@@ -47,16 +41,6 @@
   align-items: center;
   gap: var(--sp-3);
   min-width: 0;
-}
-
-.brand-logo {
-  width: 26px;
-  height: 26px;
-  border-radius: 999px;
-  object-fit: cover;
-  flex: none;
-  pointer-events: none;
-  user-select: none;
 }
 
 .brand-title {
@@ -149,7 +133,7 @@
   height: 8px;
   border-radius: 50%;
   flex-shrink: 0;
-  background: rgba(24, 24, 24, 0.22);
+  background: var(--status-idle);
 }
 
 .status-dot.is-ok {
@@ -175,8 +159,8 @@
   align-items: center;
   justify-content: center;
   gap: var(--sp-2);
-  min-block-size: 40px;
-  padding: var(--sp-2) var(--sp-5);
+  min-block-size: 36px;
+  padding: 6px 16px;
   border-radius: var(--radius-pill);
   background: var(--accent-primary);
   color: var(--text-on-accent);
@@ -201,8 +185,8 @@
   align-items: center;
   justify-content: center;
   gap: var(--sp-2);
-  min-block-size: 40px;
-  padding: var(--sp-2) var(--sp-5);
+  min-block-size: 36px;
+  padding: 6px 16px;
   border-radius: var(--radius-pill);
   background: var(--accent-primary);
   color: var(--text-on-accent);
@@ -338,7 +322,7 @@
   justify-content: center;
   gap: var(--sp-2);
   width: 100%;
-  min-block-size: 40px;
+  min-block-size: 36px;
   padding: var(--sp-2) var(--sp-4);
   border-radius: var(--radius-sm);
   background: var(--status-warn-soft);
@@ -538,7 +522,7 @@ button:disabled {
 
 .studio-workspace {
   display: grid;
-  grid-template-columns: 280px minmax(0, 1fr);
+  grid-template-columns: 244px minmax(0, 1fr);
   min-height: 0;
   height: 100%;
   overflow: hidden;
@@ -547,8 +531,9 @@ button:disabled {
 .studio-sidebar {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-6);
-  padding: var(--sp-6);
+  gap: 22px;
+  padding: 18px 14px;
+  border-right: 1px solid var(--border-hairline);
   background: var(--bg-rail);
   min-height: 0;
   overflow-y: auto;
@@ -637,8 +622,7 @@ button:disabled {
 }
 
 .sidebar-missions {
-  flex: 1;
-  min-height: 0;
+  flex: 1 0 auto;
 }
 
 .mission-list {
@@ -721,7 +705,7 @@ button:disabled {
 }
 
 .studio-stage-inner {
-  max-width: 1120px;
+  max-width: 1480px;
   margin: 0 auto;
   padding: var(--sp-8);
   display: flex;
@@ -732,16 +716,19 @@ button:disabled {
 .studio-launch-bar {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-6);
+  gap: var(--sp-4);
 }
 
 .goal-composer {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-4);
-  padding: var(--sp-5) var(--sp-6);
-  border-radius: var(--radius-lg);
-  background: var(--bg-rail);
+  gap: 22px;
+  padding: 22px 18px 14px;
+  border: 1px solid var(--field-outline);
+  border-radius: 18px;
+  background: var(--bg-raised);
+  box-shadow: 0 10px 32px #3831630a, 0 2px 5px #38316308;
+  transition: border-color var(--dur-fast), box-shadow var(--dur-fast);
 }
 
 .goal-textarea {
@@ -766,7 +753,8 @@ button:disabled {
 }
 
 .goal-composer:focus-within {
-  box-shadow: inset 0 0 0 2px var(--accent-primary);
+  border-color: var(--accent-primary);
+  box-shadow: 0 0 0 3px var(--accent-primary-soft), 0 12px 32px #3831630d;
 }
 
 .goal-composer-bar {
@@ -819,7 +807,7 @@ button:disabled {
   gap: var(--sp-5);
 }
 
-@container (max-width: 980px) {
+@container (max-width: 900px) {
   .stage-selectors-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -921,7 +909,7 @@ button:disabled {
   gap: var(--sp-4);
   padding-top: var(--sp-4);
   padding-bottom: var(--sp-3);
-  border-bottom: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-hairline);
 }
 
 .gate-body {
@@ -1294,7 +1282,7 @@ dialog.nice-modal-dialog:modal {
 }
 
 dialog.nice-modal-dialog::backdrop {
-  background: rgba(24, 24, 24, 0.26);
+  background: light-dark(#18181842, #060712a8);
   backdrop-filter: blur(4px);
   overflow: hidden;
   overscroll-behavior: contain;
@@ -1307,7 +1295,10 @@ dialog.nice-modal-dialog::backdrop {
 }
 
 .auth-dialog-title {
-  font-size: var(--fs-title);
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  font-size: var(--fs-heading);
   font-weight: 600;
   color: var(--text-primary);
 }
@@ -1319,7 +1310,7 @@ dialog.nice-modal-dialog::backdrop {
 
 .auth-kv-row {
   display: grid;
-  grid-template-columns: 140px minmax(0, 1fr);
+  grid-template-columns: 100px minmax(0, 1fr);
   gap: var(--sp-4);
   padding: var(--sp-3) 0;
   border-bottom: 1px solid var(--border-hairline);
@@ -1583,14 +1574,14 @@ dialog.nice-modal-dialog::backdrop {
 
 .wf-edge-path {
   fill: none;
-  stroke: rgba(24, 24, 24, 0.28);
+  stroke: var(--graph-edge);
   stroke-width: 1.5;
   pointer-events: none;
   transition: stroke var(--dur-fast) var(--ease-out);
 }
 
 .wf-edge-group:hover .wf-edge-path {
-  stroke: rgba(24, 24, 24, 0.54);
+  stroke: var(--text-secondary);
 }
 
 .wf-edge-group.is-selected .wf-edge-path {
@@ -1802,7 +1793,7 @@ dialog.nice-modal-dialog::backdrop {
   height: 16px;
   border-radius: 50%;
   background: var(--bg-canvas);
-  box-shadow: 0 0 0 2px rgba(24, 24, 24, 0.28);
+  box-shadow: 0 0 0 2px var(--graph-edge);
   transform: translateY(-50%);
   transition: transform var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
 }
@@ -1981,11 +1972,11 @@ dialog.nice-modal-dialog::backdrop {
   position: absolute;
   inset: 0 0 auto 0;
   height: 4px;
-  background: rgba(24, 24, 24, 0.16);
+  background: var(--border-control);
 }
 
 .wf-node-run-bar.is-ready {
-  background: rgba(181, 71, 8, 0.55);
+  background: var(--status-warn);
 }
 
 .wf-node-run-bar.is-running {
@@ -2009,7 +2000,7 @@ dialog.nice-modal-dialog::backdrop {
 }
 
 .wf-node-run-bar.is-cancelled {
-  background: rgba(24, 24, 24, 0.28);
+  background: var(--graph-edge);
 }
 
 .wf-node-run-foot {
@@ -2110,101 +2101,6 @@ dialog.nice-modal-dialog::backdrop {
 
 .btn-secondary.is-danger-text {
   color: var(--status-err);
-}
-
-.wf-run-split {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 360px;
-  min-height: 300px;
-  max-height: 520px;
-  border-top: 1px solid var(--border-hairline);
-  border-bottom: 1px solid var(--border-hairline);
-  background: var(--bg-canvas);
-}
-
-.wf-run-split:has(> .wf-run-canvas-wrap:only-child) {
-  grid-template-columns: minmax(0, 1fr);
-  min-height: 256px;
-  max-height: 360px;
-}
-
-.wf-run-canvas-wrap {
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.wf-run-canvas-wrap > .wf-canvas-scroll {
-  flex: 1;
-  min-height: 248px;
-}
-
-.wf-run-inspector {
-  display: flex;
-  flex-direction: column;
-  padding: var(--sp-6);
-  background: var(--bg-surface);
-  border-left: 1px solid var(--border-hairline);
-  min-width: 0;
-  min-height: 0;
-  overflow-y: auto;
-  scrollbar-gutter: stable;
-  overscroll-behavior: contain;
-}
-
-.wf-run-inspector-grid {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-5);
-  min-width: 0;
-}
-
-.wf-run-inspector-meta {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-4);
-  min-width: 0;
-}
-
-.wf-run-inspector-output {
-  min-width: 0;
-}
-
-@container wf-run (max-width: 1240px) {
-  .wf-run-split {
-    grid-template-columns: minmax(0, 1fr);
-    max-height: none;
-  }
-
-  .wf-run-canvas-wrap {
-    max-height: 440px;
-  }
-
-  .wf-run-inspector {
-    padding: var(--sp-5);
-    border-left: 0;
-    border-top: 1px solid var(--border-hairline);
-    overflow-y: visible;
-  }
-
-  .wf-run-inspector-grid {
-    display: grid;
-    grid-template-columns: minmax(260px, 0.92fr) minmax(0, 1.35fr);
-    gap: var(--sp-6);
-    align-items: start;
-  }
-
-  .wf-run-inspector-output {
-    padding-top: 0;
-    border-top: 0;
-  }
-}
-
-@container wf-run (max-width: 720px) {
-  .wf-run-inspector-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
 .wf-run-inspector-head {
@@ -2510,7 +2406,7 @@ dialog.nice-modal-dialog::backdrop {
 .provider-status { position: relative; -webkit-app-region: no-drag; }
 .provider-status summary { cursor: pointer; font-size: 13px; }
 .provider-status-panel { position: absolute; z-index: 40; right: 0; min-width: 290px; padding: 14px;
-  border: 1px solid #ccc; border-radius: 10px; background: var(--bg-surface); box-shadow: 0 8px 20px #0002; }
+  border: 1px solid var(--border-control); border-radius: 10px; background: var(--bg-surface); box-shadow: 0 8px 20px #0002; }
 .provider-status-row { margin-bottom: 10px; font-size: 13px; }
 .provider-status-row small { display: block; overflow-wrap: anywhere; }
 .provider-warning { background: var(--status-warn-soft); color: var(--status-warn); border-left: 3px solid currentColor;

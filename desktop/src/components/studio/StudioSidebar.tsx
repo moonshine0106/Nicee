@@ -1,5 +1,5 @@
 import { type ReactNode, useRef, useState } from "react";
-import { Add, BranchUp, Folder, FolderAdd, Sliders, Trash } from "reicon-react";
+import { Add, BranchUp, Folder, FolderAdd, Nodes, Trash, PenSquare, Clock } from "reicon-react";
 import type { MissionStudioState } from "../../state/missionState";
 import { NiceIcon } from "../ui/NiceIcon";
 
@@ -14,6 +14,21 @@ interface StudioSidebarProps {
   onOpenWorkflowEditor: () => void;
   onSelectMission: (missionHandle: string) => Promise<void>;
   attentionInbox: ReactNode;
+  composing: boolean;
+  onCompose: () => void;
+}
+
+const MISSION_STATUS: Record<string, string> = {
+  completed: "已完成", running: "运行中", paused_for_human: "待处理", failed: "失败",
+  awaiting_approval: "待授权", cancelled: "已停止", blocked: "已阻塞", pending: "等待中",
+  aborted: "已中止", ready_to_merge: "待合并", ready_for_merge: "待合并", paused: "已暂停", merged: "已合并",
+};
+
+function formatUpdated(value: string) {
+  const date = new Date(value);
+  return Number.isNaN(date.valueOf()) ? "" : date.toLocaleString("zh-CN", {
+    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+  });
 }
 
 function missionDotClass(status: string): string {
@@ -21,7 +36,7 @@ function missionDotClass(status: string): string {
   if (s === "completed" || s === "passed" || s === "merged") return "status-dot is-ok";
   if (s === "running") return "status-dot is-accent";
   if (s === "failed" || s === "blocked" || s === "aborted") return "status-dot is-err";
-  if (s === "paused" || s === "awaiting_approval" || s === "ready_for_merge") return "status-dot is-warn";
+  if (s === "paused_for_human" || s === "paused" || s === "awaiting_approval" || s === "ready_for_merge" || s === "ready_to_merge") return "status-dot is-warn";
   return "status-dot is-idle";
 }
 
@@ -36,6 +51,8 @@ export function StudioSidebar({
   onOpenWorkflowEditor,
   onSelectMission,
   attentionInbox,
+  composing,
+  onCompose,
 }: StudioSidebarProps) {
   const [showPresetSave, setShowPresetSave] = useState(false);
   const [presetNameDraft, setPresetNameDraft] = useState("");
@@ -56,6 +73,15 @@ export function StudioSidebar({
 
   return (
     <aside className="studio-sidebar" aria-label="工作区与任务列表">
+      <nav className="studio-nav" aria-label="工坊导航">
+        <button type="button" data-studio-action="compose" aria-current={composing ? "page" : undefined} disabled={isBusy} onClick={onCompose}>
+          <NiceIcon icon={PenSquare} />新建任务
+        </button>
+        <button type="button" data-workflow-action="edit" disabled={isBusy} onClick={onOpenWorkflowEditor}>
+          <NiceIcon icon={Nodes} />编辑工作流
+          <span className="nav-count">{studio.activeWorkflow.nodes.length}</span>
+        </button>
+      </nav>
       {/* Workspace Binding */}
       <section className="sidebar-section">
         <div className="sidebar-section-head">
@@ -83,7 +109,7 @@ export function StudioSidebar({
             </div>
           </div>
         ) : (
-          <p className="text-muted">未绑定仓库</p>
+          <p className="workspace-placeholder"><NiceIcon icon={Folder} />未绑定仓库</p>
         )}
 
         <div className="sidebar-actions">
@@ -104,7 +130,7 @@ export function StudioSidebar({
             onClick={() => void onBindWorkspace("open")}
           >
             <NiceIcon icon={Folder} />
-            <span>绑定仓库</span>
+            <span>{studio.workspace ? "切换仓库" : "绑定仓库"}</span>
           </button>
         </div>
       </section>
@@ -113,7 +139,7 @@ export function StudioSidebar({
       <section className="sidebar-section studio-preset-group">
         <div className="sidebar-section-head">
           <label htmlFor={`${baseId}-preset`} className="sidebar-heading">
-            预设
+            工作流预设
           </label>
           {!showPresetSave && (
             <button
@@ -132,12 +158,13 @@ export function StudioSidebar({
         <select
           id={`${baseId}-preset`}
           className="nice-select"
+          title={studio.presets.find(p => p.preset_id === studio.selectedPresetId)?.name}
           value={studio.selectedPresetId}
           onChange={(e) => onSelectPreset(e.target.value)}
         >
           {studio.presets.map((p) => (
             <option key={p.preset_id} value={p.preset_id}>
-              {p.name}
+              {p.preset_id === "default-three-model-loop" ? "默认四阶段协作" : p.name}
             </option>
           ))}
         </select>
@@ -158,7 +185,7 @@ export function StudioSidebar({
             }}
           >
             <label htmlFor={`${baseId}-preset-name`} className="visually-hidden">
-              预设名称
+              工作流预设名称
             </label>
             <input
               id={`${baseId}-preset-name`}
@@ -186,26 +213,6 @@ export function StudioSidebar({
           </form>
         )}
 
-        {!showPresetSave && (
-          <div className="preset-workflow-row">
-            <button
-              type="button"
-              className="btn-secondary wf-open-btn"
-              data-workflow-action="edit"
-              disabled={isBusy}
-              onClick={onOpenWorkflowEditor}
-            >
-              <NiceIcon icon={Sliders} />
-              <span>编辑工作流</span>
-            </button>
-            <span className="text-muted tabular-nums">
-              {studio.activeWorkflow.nodes.length === 0
-                ? "空白"
-                : `${studio.activeWorkflow.nodes.length} 节点`}
-            </span>
-          </div>
-        )}
-
         {studio.selectedPresetId !== "default-three-model-loop" && !showPresetSave && (
           <button
             type="button"
@@ -224,18 +231,18 @@ export function StudioSidebar({
       {/* Recent Missions */}
       <section className="sidebar-section sidebar-missions">
         <div className="sidebar-section-head">
-          <h2 className="sidebar-heading">任务</h2>
+          <h2 className="sidebar-heading">最近任务</h2>
           {studio.missions.length > 0 && (
             <span className="text-muted tabular-nums">{studio.missions.length}</span>
           )}
         </div>
 
         {studio.missions.length === 0 ? (
-          <p className="text-muted">暂无历史任务</p>
+          <p className="history-empty"><NiceIcon icon={Clock} />暂无历史任务</p>
         ) : (
           <div className="mission-list" role="listbox" aria-label="历史协作任务">
             {studio.missions.map((m) => {
-              const selected = studio.selectedMissionHandle === m.mission_handle;
+              const selected = !composing && studio.selectedMissionHandle === m.mission_handle;
               return (
                 <button
                   key={m.mission_handle}
@@ -249,9 +256,9 @@ export function StudioSidebar({
                   <span className={missionDotClass(m.status)} aria-hidden="true" />
                   <span className="mission-list-content">
                     <span className="mission-list-goal">{m.goal}</span>
-                    <span className="mission-list-meta mono tabular-nums">
-                      <span className="mission-list-id">{m.mission_id}</span>
-                      <span>{m.status}</span>
+                    <span className="mission-list-meta">
+                      <span>{MISSION_STATUS[m.status] ?? m.status}</span>
+                      <time dateTime={m.updated_at} title={m.mission_id}>{formatUpdated(m.updated_at)}</time>
                     </span>
                   </span>
                 </button>

@@ -80,11 +80,11 @@ export function NodeInspector({
     const KindIcon = NODE_KIND_ICON[selectedNode.kind];
 
     return (
-      <aside className="wf-inspector" aria-label="节点属性">
+      <aside className="wf-inspector" aria-label="节点属性" data-kind={selectedNode.kind}>
         <div className="wf-inspector-head">
           <div className="wf-inspector-kind">
             <NiceIcon icon={KindIcon} />
-            <h2>{NODE_KIND_LABEL[selectedNode.kind]}</h2>
+            <h2>{NODE_KIND_LABEL[selectedNode.kind]}节点</h2>
           </div>
           <div className="wf-inspector-head-actions">
             <button

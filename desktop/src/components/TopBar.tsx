@@ -1,7 +1,53 @@
-import { ACTIVE_PROVIDERS, providerLabel } from "../shared/types";
-import { Folder, FolderAdd, MoreH } from "reicon-react";
+import { useEffect, useState } from "react";
+import { NiceIcon } from "./ui/NiceIcon";
+import { ACTIVE_PROVIDERS, providerLabel, type ThemePreference } from "../shared/types";
+import { Folder, FolderAdd, MoreH, Sun, Moon, Monitor } from "reicon-react";
 import type { MissionStudioState } from "../state/missionState";
 import { PopupMenu, type PopupMenuItem } from "./ui/PopupMenu";
+
+const themes = [
+  { id: "light", title: "浅色", icon: Sun },
+  { id: "system", title: "跟随系统", icon: Monitor },
+  { id: "dark", title: "深色", icon: Moon },
+] as const;
+
+function ThemeSwitcher() {
+  const [theme, setTheme] = useState<ThemePreference | null>(null);
+  const [notice, setNotice] = useState("");
+  useEffect(() => {
+    let active = true;
+    window.niceDesktop.getAppMeta().then(meta => {
+      if (active) setTheme(meta.theme);
+    }).catch(() => { if (active) setTheme("system"); });
+    return () => { active = false; };
+  }, []);
+
+  async function choose(next: ThemePreference) {
+    setNotice("");
+    try {
+      const saved = await window.niceDesktop.setTheme(next);
+      setTheme(next);
+      if (!saved) setNotice("无法保存外观偏好，本次运行仍会使用所选主题。");
+    } catch {
+      setNotice("切换外观失败，请重试。");
+    }
+  }
+
+  return (
+    <div className="theme-switch" role="radiogroup" aria-label="外观">
+      {themes.map(({ id, title, icon }) => (
+        <label key={id} title={title}>
+          <input type="radio" name="theme" value={id} aria-label={title}
+            checked={theme === id} disabled={!theme} onChange={() => void choose(id)} />
+          <NiceIcon icon={icon} />
+        </label>
+      ))}
+      {notice && <button type="button" className="theme-notice" onClick={() => setNotice("")}>
+        <span role="status">{notice}</span> ×
+      </button>}
+    </div>
+  );
+}
 
 interface TopBarProps {
   studio: MissionStudioState;
@@ -11,7 +57,7 @@ interface TopBarProps {
 
 export function TopBar({ studio, onBindWorkspace, onRefreshModels }: TopBarProps) {
   const statusTone = studio.workerConnected ? "ok" : "err";
-  const statusText = studio.workerConnected ? "就绪" : "离线";
+  const statusText = studio.workerConnected ? "系统就绪" : "离线";
   const contextLabel = studio.workspace?.repo_label ?? null;
 
   const menuItems: PopupMenuItem[] = [
@@ -34,15 +80,8 @@ export function TopBar({ studio, onBindWorkspace, onRefreshModels }: TopBarProps
   return (
     <header className="titlebar">
       <div className="titlebar-brand">
-        <img
-          className="brand-logo"
-          src="/icon.png"
-          alt=""
-          width={26}
-          height={26}
-          decoding="async"
-        />
-        <span className="brand-title">Nice</span>
+        <span className="nice-mark" aria-hidden="true" />
+        <span className="brand-title">Nice <span>Studio</span></span>
         {contextLabel && (
           <span className="brand-context mono" title={contextLabel}>
             {contextLabel}
@@ -74,6 +113,7 @@ export function TopBar({ studio, onBindWorkspace, onRefreshModels }: TopBarProps
               onClick={onRefreshModels}>{studio.busyAction === "discover_models" ? "扫描中…" : "重新扫描 CLI"}</button>
           </div>
         </details>}
+        <ThemeSwitcher />
         <PopupMenu
           triggerLabel=""
           triggerAriaLabel="更多操作"

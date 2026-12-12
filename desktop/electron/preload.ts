@@ -17,6 +17,7 @@ import type {
 
 const api: NiceDesktopApi = {
   getAppMeta: () => ipcRenderer.invoke("nice:get-app-meta"),
+  setTheme: (theme) => ipcRenderer.invoke("nice:set-theme", theme),
   windowMinimize: () => ipcRenderer.invoke("nice:window-minimize"),
   windowToggleMaximize: () => ipcRenderer.invoke("nice:window-toggle-max"),
   windowClose: () => ipcRenderer.invoke("nice:window-close"),

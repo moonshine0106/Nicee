@@ -21,7 +21,10 @@ export interface BridgeErrorPayload {
   message: string;
 }
 
+export type ThemePreference = "system" | "light" | "dark";
+
 export interface AppMeta {
+  theme: ThemePreference;
   appName: string;
   version: string;
 }
@@ -336,6 +339,9 @@ export interface WorkflowCandidateGateDto {
 }
 
 export interface WorkflowCandidateReviewDto {
+  candidate_id?: string;
+  mission_id?: string;
+  gate_commands_sha256?: string;
   same_provider_review?: boolean;
   diff_truncated?: boolean;
   blocking_issues?: string[];
@@ -835,6 +841,7 @@ export interface MissionActionResult {
 
 export interface NiceDesktopApi {
   getAppMeta: () => Promise<AppMeta>;
+  setTheme: (theme: ThemePreference) => Promise<boolean>;
   windowMinimize: () => Promise<void>;
   windowToggleMaximize: () => Promise<void>;
   windowClose: () => Promise<void>;
@@ -856,6 +863,7 @@ export interface NiceDesktopApi {
   getWorkflowNodeOutput: (req: {
     mission_handle: string;
     node_id: string;
+    attempt_no: number;
     offset?: number;
     limit?: number;
   }) => Promise<WorkflowNodeOutputResult>;

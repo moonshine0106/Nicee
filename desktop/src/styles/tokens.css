@@ -4,14 +4,22 @@
 :root {
   color-scheme: light;
 
-  /* 90% Neutral Gallery Light Surfaces */
+  /* Surfaces */
   --bg-canvas: #ffffff;
-  --bg-rail: #f5f5f7;
-  --bg-surface: #fbfbfd;
-  --bg-subtle: #f5f5f7;
+  --bg-raised: #ffffff;
+  --bg-grid: #f8f9fc;
+  --grid-dot: #dcddea;
+  --graph-edge: #999ab0;
+  --panel-border: #e1e2ea;
+  --text-detail: #515165;
+  --status-idle: #b5b5c2;
+  --field-outline: #dcdbe8;
+  --bg-rail: #f6f6fa;
+  --bg-surface: #fafafd;
+  --bg-subtle: #f6f6fa;
   --bg-hover: rgba(24, 24, 24, 0.045);
   --bg-active: rgba(24, 24, 24, 0.08);
-  --bg-selected: rgba(0, 113, 227, 0.08);
+  --bg-selected: rgba(99, 83, 215, 0.08);
 
   /* Hairline Neutral Borders (No nested heavy boxes) */
   --border-hairline: rgba(24, 24, 24, 0.08);
@@ -19,14 +27,14 @@
   --border-strong: rgba(24, 24, 24, 0.2);
 
   /* High-Contrast Neutral Typography (DESIGN.md) */
-  --text-primary: #181818;
-  --text-secondary: #6a6a6a;
+  --text-primary: #20202b;
+  --text-secondary: #696979;
   --text-on-accent: #ffffff;
 
-  /* 10% Single Accent Color (Apple Blue) */
-  --accent-primary: #0071e3;
-  --accent-primary-hover: #0064cc;
-  --accent-primary-soft: rgba(0, 113, 227, 0.1);
+  /* Brand and action colors */
+  --accent-primary: #6153d6;
+  --accent-primary-hover: #5042be;
+  --accent-primary-soft: rgba(99, 83, 215, 0.1);
 
   /* Semantic Status Dots & Notices (minimal surface area only) */
   --status-ok: #067647;
@@ -40,7 +48,11 @@
   --font-sans: "Geist Variable", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
   --font-mono: "Geist Mono Variable", ui-monospace, "Cascadia Mono", monospace;
 
-  /* Strictly 3 rem Typography Scale Steps (DESIGN.md + WCAG) */
+  /* Type scale */
+  --fs-caption: 0.75rem;
+  --fs-ui: 0.8125rem;
+  --fs-heading: 1.25rem;
+  --fs-display: 1.75rem;
   --fs-title: 1.125rem; /* 18px */
   --fs-body: 1rem; /* 16px */
   --fs-sm: 0.875rem; /* 14px */
@@ -52,16 +64,17 @@
   --sp-4: 16px;
   --sp-5: 20px;
   --sp-6: 24px;
+  --sp-7: 28px;
   --sp-8: 32px;
   --sp-12: 48px;
 
-  /* Tiered Border Radius (8px - 40px) */
-  --radius-xs: 8px;
-  --radius-sm: 12px;
-  --radius-md: 16px;
-  --radius-lg: 24px;
-  --radius-dialog: 28px;
-  --radius-pill: 40px;
+  /* Control and panel radii */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-dialog: 18px;
+  --radius-pill: 9px;
 
   /* Whisper Gallery Elevation */
   --shadow-soft: 0 1px 2px rgba(24, 24, 24, 0.05);
@@ -78,6 +91,47 @@
   --scrollbar-thumb: rgba(24, 24, 24, 0.16);
   accent-color: var(--accent-primary);
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+/* Electron sets prefers-color-scheme before opening the window. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg-canvas: #191a22;
+    --bg-rail: #13141b;
+    --bg-surface: #21232e;
+    --bg-raised: #262834;
+    --bg-subtle: #222430;
+    --bg-grid: #15161e;
+    --grid-dot: #313342;
+    --graph-edge: #8286a2;
+    --bg-hover: #ffffff0d;
+    --bg-active: #ffffff1c;
+    --bg-selected: #a091ff20;
+    --border-hairline: #ffffff17;
+    --border-control: #ffffff29;
+    --border-strong: #ffffff44;
+    --panel-border: #393b4e;
+    --field-outline: #474962;
+    --text-primary: #f1f1f8;
+    --text-secondary: #adafc4;
+    --text-detail: #cccee1;
+    --text-on-accent: #17142e;
+    --accent-primary: #b1a4ff;
+    --accent-primary-hover: #c4bbff;
+    --accent-primary-soft: #a695ff26;
+    --status-idle: #686a80;
+    --status-ok: #65dcb0;
+    --status-ok-soft: #3ad49e1c;
+    --status-warn: #ffb774;
+    --status-warn-soft: #f698421c;
+    --status-err: #ff938f;
+    --status-err-soft: #fb676b20;
+    --shadow-soft: 0 1px 3px #0003;
+    --shadow-popover: 0 0 0 1px var(--panel-border), 0 12px 32px #0004;
+    --shadow-dialog: 0 0 0 1px var(--panel-border), 0 18px 60px #0007;
+    --scrollbar-thumb: #ffffff38;
+  }
 }
 
 @supports not (scrollbar-color: auto) {
@@ -177,7 +231,7 @@ summary:focus-visible {
   *,
   *::before,
   *::after {
-    animation-duration: 0.01ms !important;
+    animation: none !important;
     transition-duration: 0.01ms !important;
   }
 }

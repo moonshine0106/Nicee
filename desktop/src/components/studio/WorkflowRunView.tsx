@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Layers, Layout, Play, ShieldCheck, Sliders, StopCircle, TerminalSquare } from "reicon-react";
+import { BranchUp, Clock, Layers, Layout, Play, ShieldCheck, Sliders, StopCircle, TerminalSquare } from "reicon-react";
 import type {
   BridgeErrorPayload,
   GateFailureDto,
@@ -7,7 +7,6 @@ import type {
   MissionEventDto,
   MissionRecoveryRequest,
   ModelCatalogEntry,
-  WorkflowCandidateDiffPageDto,
   WorkflowCandidateDto,
   WorkflowCheckpointAction,
   WorkflowNodeRunDto,
@@ -16,7 +15,11 @@ import type {
 import { getTerminalWorkflowNodes, validateWorkflowGraph } from "../../shared/workflowGraph";
 import { isClosedRun } from "../../shared/taskBill";
 import { isL2GatePauseNode, isL2ReviewBlock, type AttentionTarget } from "../../state/missionAttention";
+import { nodeOutputKey, readNodeOutput } from "../../state/nodeOutput";
+import { GateCommandEditor } from "./GateCommandEditor";
 import { ModelSpeechFeed } from "./ModelSpeechFeed";
+import { CandidateDiff, matchesCandidate, type DiffState } from "./CandidateDiff";
+import { StudioNotice } from "../ui/StudioNotice";
 import { TaskBill } from "./TaskBill";
 import { NiceIcon } from "../ui/NiceIcon";
 import {
@@ -98,6 +101,20 @@ function candidateStatusLabel(status: string): string {
   }
 }
 
+function reviewMatchesCandidate(candidate: WorkflowCandidateDto, run: WorkflowRunDetailDto): boolean {
+  const review = candidate.reviews.at(-1);
+  return !!review && review.status === "valid" && !review.invalidation_reason &&
+    (candidate.status === "active" || candidate.status === "ready_to_merge") &&
+    candidate.mission_id === run.mission_id &&
+    (review.mission_id === undefined || review.mission_id === candidate.mission_id) &&
+    (review.candidate_id === undefined || review.candidate_id === candidate.candidate_id) &&
+    (review.gate_commands_sha256 === undefined || review.gate_commands_sha256 === run.gate_commands_sha256) &&
+    review.candidate_head_sha === candidate.candidate_head_sha &&
+    review.target_base_commit_sha === candidate.target_base_commit_sha &&
+    review.target_head_sha_at_review === candidate.target_base_commit_sha &&
+    review.diff_sha256 === candidate.diff_sha256;
+}
+
 function gateFailureTitle(code: GateFailureDto["error_code"]): string {
   switch (code) {
     case "QUALITY_GATE_INFRA_FAILURE":
@@ -117,6 +134,21 @@ function GateFailureNotice({ failure, retry }: { failure: GateFailureDto; retry?
     <p className="wf-run-error-text">{failure.reason === "unverified_firewall_disabled" ? "当前网络的防火墙未启用，无法验证严格断网环境。" : failure.summary || failure.reason}</p>
     {retry && <button type="button" className="btn-secondary" onClick={retry}>重跑门禁</button>}
   </div>;
+}
+
+function RunDuration({ start, end }: { start: string; end?: string }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (end !== undefined) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [end]);
+  const seconds = Math.floor(((end === undefined ? now : Date.parse(end)) - Date.parse(start)) / 1000);
+  if (!Number.isFinite(seconds) || seconds < 0) return null;
+  const time = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60];
+  return <span className="run-duration" title="自创建起的耗时，含等待时间">
+    <NiceIcon icon={Clock} />{time.map(n => String(n).padStart(2, "0")).join(":")}
+  </span>;
 }
 
 export function WorkflowRunView({
@@ -144,12 +176,13 @@ export function WorkflowRunView({
   const nodeRunById = useMemo(() => {
     const map = new Map<string, WorkflowNodeRunDto>();
     for (const nr of workflowRun.nodes) {
-      map.set(nr.node_id, nr);
+      const previous = map.get(nr.node_id);
+      if (!previous || nr.attempt_no > previous.attempt_no) map.set(nr.node_id, nr);
     }
     return map;
   }, [workflowRun.nodes]);
 
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(() => graph.nodes[0]?.node_id ?? null);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [inspectorView, setInspectorView] = useState<"node" | "candidates" | "terminals" | "events">("node");
   const [fullOutputsByKey, setFullOutputsByKey] = useState<
     Record<string, { text: string; loading: boolean; error?: string }>
@@ -160,9 +193,9 @@ export function WorkflowRunView({
   const [localBusy, setLocalBusy] = useState<string | null>(null);
   const [selectedCandidateId, setSelectedCandidateId] = useState<string | null>(null);
   const [diffByCandidateId, setDiffByCandidateId] = useState<
-    Record<string, { page: WorkflowCandidateDiffPageDto; text: string; loading: boolean; error?: string }>
+    Record<string, DiffState>
   >({});
-  const [gateInputText, setGateInputText] = useState<string>("");
+  const [gateCommands, setGateCommands] = useState<string[][]>(() => (workflowRun.gate_commands ?? []).map(g => g.argv));
   const [reviewerModelChoice, setReviewerModelChoice] = useState<string>("");
   const [checkpointComment, setCheckpointComment] = useState<string>("");
 
@@ -188,8 +221,7 @@ export function WorkflowRunView({
   }, [candidates, selectedCandidateId]);
 
   useEffect(() => {
-    const existingCmds = (workflowRun.gate_commands ?? []).map((g) => g.argv.join(" ")).join("\n");
-    setGateInputText(existingCmds);
+    setGateCommands((workflowRun.gate_commands ?? []).map(g => g.argv));
   }, [workflowRun.mission_id, workflowRun.gate_commands]);
 
   const effectiveBusy = isBusy || localBusy !== null;
@@ -214,63 +246,42 @@ export function WorkflowRunView({
   );
 
   const loadCandidateDiff = useCallback(
-    async (candidateId: string, append: boolean) => {
-      if (typeof window.niceDesktop?.getWorkflowCandidateDiff !== "function") return;
-      const existing = diffByCandidateId[candidateId];
-      const offset = append && existing?.page.next_offset != null ? existing.page.next_offset : 0;
-      setDiffByCandidateId((cur) => ({
-        ...cur,
-        [candidateId]: {
-          page: cur[candidateId]?.page ?? {
-            candidate_id: candidateId,
-            target_base_commit_sha: "",
-            candidate_head_sha: "",
-            diff_sha256: "",
-            diff_stat: "",
-            files_changed: [],
-            protected_paths_touched: [],
-            offset_chars: 0,
-            limit_chars: 60_000,
-            total_chars: 0,
-            has_more: false,
-            next_offset: null,
-            diff_chunk: "",
-          },
-          text: append ? (cur[candidateId]?.text ?? "") : "",
-          loading: true,
-        },
-      }));
-      const res = await window.niceDesktop.getWorkflowCandidateDiff({
-        mission_handle: activeMission.summary.mission_handle,
-        candidate_id: candidateId,
-        offset_chars: offset,
-        limit_chars: 60_000,
-      });
-      const candidate = candidates.find(c => c.candidate_id === candidateId);
-      const page = res.page;
-      if (!res.ok || !candidate || !page || page.candidate_id !== candidateId || page.offset_chars !== offset ||
-          page.target_base_commit_sha !== candidate.target_base_commit_sha || page.candidate_head_sha !== candidate.candidate_head_sha ||
-          page.diff_sha256 !== candidate.diff_sha256 || (append && page.diff_sha256 !== existing?.page.diff_sha256)) {
-        setDiffByCandidateId((cur) => ({
-          ...cur,
-          [candidateId]: {
-            ...cur[candidateId],
-            loading: false,
-            text: "", error: res.error?.message ?? "Diff 已变化或不可用，请重新加载。",
-          },
-        }));
-        return;
+    async (candidate: WorkflowCandidateDto, append: boolean) => {
+      const id = candidate.candidate_id;
+      const existing = diffByCandidateId[id];
+      if (existing?.loading) return;
+      let offset = 0;
+      if (append) {
+        if (!existing?.page || !matchesCandidate(existing.page, candidate) ||
+            !existing.page.has_more || existing.page.next_offset == null) return;
+        offset = existing.page.next_offset;
       }
-      setDiffByCandidateId((cur) => ({
-        ...cur,
-        [candidateId]: {
-          page: res.page!,
-          text: append ? (cur[candidateId]?.text ?? "") + res.page!.diff_chunk : res.page!.diff_chunk,
-          loading: false,
-        },
-      }));
+      const update = (value: DiffState) => setDiffByCandidateId(cur => ({ ...cur, [id]: value }));
+      const prefix = append ? existing.text : "";
+      update({ page: append ? existing.page : undefined, text: prefix, loading: true });
+      try {
+        const res = await window.niceDesktop.getWorkflowCandidateDiff({
+          mission_handle: activeMission.summary.mission_handle,
+          candidate_id: id,
+          offset_chars: offset,
+          limit_chars: 60_000,
+        });
+        const page = res.page;
+        // The worker counts Unicode code points, while JS string.length counts UTF-16 units.
+        const end = offset + Array.from(page?.diff_chunk ?? "").length;
+        if (!res.ok || !page || !matchesCandidate(page, candidate) || page.offset_chars !== offset ||
+          (page.has_more ? page.next_offset !== end || end <= offset || end >= page.total_chars :
+            page.next_offset != null || end !== page.total_chars) ||
+          (append && page.total_chars !== existing.page?.total_chars)) {
+          update({ text: "", loading: false, error: res.error?.message ?? "Diff 已变化或不可用，请重新加载。" });
+          return;
+        }
+        update({ page, text: prefix + page.diff_chunk, loading: false });
+      } catch {
+        update({ text: "", loading: false, error: "读取失败，请检查工作区连接后重试。" });
+      }
     },
-    [activeMission.summary.mission_handle, candidates, diffByCandidateId],
+    [activeMission.summary.mission_handle, diffByCandidateId],
   );
 
   const handleAuthorizeProtectedPaths = useCallback(
@@ -302,14 +313,9 @@ export function WorkflowRunView({
       setLocalBusy(`gates_${candidateId}`);
       try {
         if (saveFirst && typeof window.niceDesktop?.configureWorkflowGates === "function") {
-          const parsedRows = gateInputText
-            .split(/\r?\n/)
-            .map((line) => line.trim())
-            .filter(Boolean)
-            .map((line) => line.split(/\s+/));
           const cfgRes = await window.niceDesktop.configureWorkflowGates({
             mission_handle: activeMission.summary.mission_handle,
-            gate_commands: parsedRows,
+            gate_commands: gateCommands,
           });
           if (!mounted.current) return;
           if (!cfgRes.ok) {
@@ -332,7 +338,7 @@ export function WorkflowRunView({
         if (mounted.current) setLocalBusy(null);
       }
     },
-    [activeMission.summary.mission_handle, applyActionResult, effectiveBusy, gateInputText, onWorkflowDetailUpdated, onWorkflowActionError],
+    [activeMission.summary.mission_handle, applyActionResult, effectiveBusy, gateCommands, onWorkflowDetailUpdated, onWorkflowActionError],
   );
 
   const pickPreferredReviewer = useCallback(
@@ -516,16 +522,12 @@ export function WorkflowRunView({
     [activeMission.summary.mission_handle, activeMission.summary.owner_generation, applyActionResult],
   );
 
-  // Keep selected node valid when switching missions
-  useEffect(() => {
-    if (!graph.nodes.some((n) => n.node_id === selectedNodeId)) {
-      const priorityNode =
-        workflowRun.nodes.find((n) => n.status === "running" || n.status === "failed")?.node_id ??
-        graph.nodes[0]?.node_id ??
-        null;
-      setSelectedNodeId(priorityNode);
-    }
-  }, [workflowRun.mission_id, graph.nodes, workflowRun.nodes, selectedNodeId]);
+  // Follow the active node until the user selects a specific one.
+  const latestNodeRuns = useMemo(() => Array.from(nodeRunById.values()), [nodeRunById]);
+  const currentNode = latestNodeRuns.find(n => ["awaiting_human", "awaiting_approval", "paused_conflict", "paused_unknown"].includes(n.status))
+    ?? latestNodeRuns.find(n => n.status === "running")
+    ?? latestNodeRuns.find(n => n.status === "failed")
+    ?? latestNodeRuns.findLast(n => n.status === "completed");
 
   useEffect(() => {
     if (!attentionTarget) return;
@@ -544,7 +546,7 @@ export function WorkflowRunView({
   useEffect(() => () => onLocalBusyChange?.(false), [onLocalBusyChange]);
 
   const selectedSpec =
-    graph.nodes.find((n) => n.node_id === selectedNodeId) ?? graph.nodes[0] ?? null;
+    graph.nodes.find((n) => n.node_id === (selectedNodeId ?? currentNode?.node_id)) ?? graph.nodes[0] ?? null;
   const selectedRun = selectedSpec ? nodeRunById.get(selectedSpec.node_id) ?? null : null;
 
   const nodeCandidate = candidates.find(c => c.candidate_id === selectedRun?.candidate_id);
@@ -574,81 +576,40 @@ export function WorkflowRunView({
     [incomingEdges, graph.nodes],
   );
 
+  const pendingOutputs = useRef(new Set<string>());
   const loadFullNodeOutput = useCallback(
-    async (nodeId: string) => {
-      const cacheKey = `${activeMission.summary.mission_handle}:${nodeId}`;
-      setFullOutputsByKey((cur) => {
-        if (cur[cacheKey]?.loading) return cur;
-        return { ...cur, [cacheKey]: { text: cur[cacheKey]?.text ?? "", loading: true } };
-      });
-      if (typeof window.niceDesktop?.getWorkflowNodeOutput !== "function") {
-        setFullOutputsByKey((cur) => ({
-          ...cur,
-          [cacheKey]: { text: "", loading: false, error: "当前环境不支持按节点拉取完整输出。" },
-        }));
-        return;
+    async (run: WorkflowNodeRunDto) => {
+      const key = nodeOutputKey(run);
+      if (pendingOutputs.current.has(key)) return;
+      pendingOutputs.current.add(key);
+      setFullOutputsByKey(cur => ({ ...cur, [key]: { text: "", loading: true } }));
+      try {
+        const getPage = window.niceDesktop?.getWorkflowNodeOutput;
+        if (!getPage) throw new Error("当前环境不支持按节点拉取完整输出。");
+        const text = await readNodeOutput(getPage, activeMission.summary.mission_handle, run);
+        if (mounted.current) setFullOutputsByKey(cur => ({ ...cur, [key]: { text, loading: false } }));
+      } catch (cause) {
+        const error = cause instanceof Error ? cause.message : "加载完整输出失败";
+        if (mounted.current) setFullOutputsByKey(cur => ({ ...cur, [key]: { text: "", loading: false, error } }));
+      } finally {
+        pendingOutputs.current.delete(key);
       }
-      const chunks: string[] = [];
-      let offset = 0;
-      let hasMore = true;
-      let steps = 0;
-      while (hasMore && steps < 256) {
-        steps += 1;
-        const res = await window.niceDesktop.getWorkflowNodeOutput({
-          mission_handle: activeMission.summary.mission_handle,
-          node_id: nodeId,
-          offset,
-          limit: 120_000,
-        });
-        if (!res.ok || !res.chunk) {
-          setFullOutputsByKey((cur) => ({
-            ...cur,
-            [cacheKey]: {
-              text: chunks.join(""),
-              loading: false,
-              error: res.error?.message ?? "加载完整输出失败",
-            },
-          }));
-          return;
-        }
-        chunks.push(res.chunk.output_text);
-        hasMore = Boolean(res.chunk.has_more && res.chunk.next_offset !== null);
-        offset = res.chunk.next_offset ?? offset;
-      }
-      setFullOutputsByKey((cur) => ({
-        ...cur,
-        [cacheKey]: { text: chunks.join(""), loading: false },
-      }));
     },
     [activeMission.summary.mission_handle],
   );
 
+  const selectedLoaded = selectedRun?.output_truncated ? fullOutputsByKey[nodeOutputKey(selectedRun)] : undefined;
   useEffect(() => {
-    if (!selectedSpec || !selectedRun || !selectedRun.output_truncated) return;
-    if (selectedRun.status === "running" || selectedRun.status === "pending" || selectedRun.status === "ready") {
-      return;
-    }
-    const cacheKey = `${activeMission.summary.mission_handle}:${selectedSpec.node_id}`;
-    const existing = fullOutputsByKey[cacheKey];
-    if (!existing) {
-      void loadFullNodeOutput(selectedSpec.node_id);
-    }
-  }, [
-    activeMission.summary.mission_handle,
-    selectedSpec,
-    selectedRun,
-    fullOutputsByKey,
-    loadFullNodeOutput,
-  ]);
+    if (!selectedRun?.output_truncated || selectedLoaded) return;
+    if (["running", "pending", "ready"].includes(selectedRun.status)) return;
+    void loadFullNodeOutput(selectedRun);
+  }, [selectedRun, selectedLoaded, loadFullNodeOutput]);
 
-  const selectedCacheKey = selectedSpec ? `${activeMission.summary.mission_handle}:${selectedSpec.node_id}` : "";
-  const selectedLoaded = selectedCacheKey ? fullOutputsByKey[selectedCacheKey] : undefined;
   const displayedOutputText = selectedLoaded?.text ? selectedLoaded.text : (selectedRun?.output_text ?? "");
 
   const candidateReview = selectedSpec?.kind === "review" && selectedSpec.review_target === "candidate_diff";
   const retryL2Review = candidateReview && isL2ReviewBlock(selectedRun?.error_code);
   const blockedReview = candidateReview && !retryL2Review && selectedRun?.review_verdict !== "approved";
-  const latestNodeRuns = useMemo(() => Array.from(nodeRunById.values()), [nodeRunById]);
   const awaitingL2Decision = latestNodeRuns.some(n => n.status === "awaiting_human" && isL2GatePauseNode(n));
   const awaitingHumanNodes = useMemo(
     () => latestNodeRuns.filter((n) => n.status === "awaiting_human"),
@@ -698,16 +659,31 @@ export function WorkflowRunView({
 
   return (
     <section className="wf-run-section" aria-label="工作流实时运行状态">
-      {/* Top Status & Controls Strip */}
+      <header className="run-heading">
+        <h1 title={activeMission.summary.goal}>{activeMission.summary.goal}</h1>
+        <div className="run-context">
+          <span><NiceIcon icon={BranchUp} />{activeMission.summary.target_branch}</span>
+          <RunDuration start={workflowRun.created_at} end={isClosedRun(workflowRun.status) ? workflowRun.updated_at : undefined} />
+          <details>
+            <summary>任务信息</summary>
+            <div>任务 ID <code>{workflowRun.mission_id}</code> · 并发上限 {workflowRun.max_concurrency}</div>
+          </details>
+        </div>
+      </header>
       <div className="wf-run-header">
         <div className="wf-run-meta tabular-nums">
           <span className={runStatusDotClass(workflowRun.status)} aria-hidden="true" />
           <span className="wf-run-status-label">{overallRunLabel(workflowRun.status)}</span>
-          <span className="mono text-muted">{workflowRun.mission_id}</span>
+          <progress aria-label="完成节点" max={Math.max(1, graph.nodes.length)} value={completedCount} />
           <span className="text-muted">
             {completedCount}/{graph.nodes.length} 节点
           </span>
-          <span className="text-muted">并发上限 {workflowRun.max_concurrency}</span>
+          {selectedNodeId && currentNode && (
+            <button type="button" className="btn-inline-link" onClick={() => {
+              setSelectedNodeId(null);
+              setInspectorView("node");
+            }}>跟随当前节点</button>
+          )}
         </div>
 
         <div className="wf-run-actions">
@@ -726,7 +702,7 @@ export function WorkflowRunView({
               onClick={() => setInspectorView("node")}
               {...(inspectorView === "node" ? ({ focusgroupstart: "" } as Record<string, string>) : {})}
             >
-              节点详情
+              运行概览
             </button>
             <button
               type="button"
@@ -764,7 +740,7 @@ export function WorkflowRunView({
               {...(inspectorView === "events" ? ({ focusgroupstart: "" } as Record<string, string>) : {})}
             >
               <NiceIcon icon={Layers} />
-              <span>过程流</span>
+              <span>模型发言</span>
             </button>
           </div>
 
@@ -812,9 +788,8 @@ export function WorkflowRunView({
 
       {isClosedRun(workflowRun.status) && <TaskBill mission={activeMission} run={workflowRun} />}
 
-      {/* Frozen Snapshot Canvas + Right Frameless Inspector */}
-      <div className="wf-run-split">
-        <div className="wf-run-canvas-wrap">
+      <div className="wf-run-split" data-view={inspectorView}>
+        <div className="wf-run-canvas-wrap" hidden={inspectorView === "candidates"}>
           <WorkflowCanvas
             graph={graph}
             validation={validation}
@@ -830,8 +805,19 @@ export function WorkflowRunView({
           />
         </div>
 
+        {(inspectorView === "node" || inspectorView === "events") && (
+          <div className="run-activity">
+            <h2>协作动态</h2>
+            <ModelSpeechFeed
+              key={`${activeMission.summary.mission_handle}:${activeMission.summary.owner_generation}`}
+              mission={activeMission.summary.mission_handle}
+              revision={`${workflowRun.updated_at}:${liveEvents.findLast(ev => ev.kind === "stream_delta")?.seq ?? ""}`}
+              nodes={workflowRun.nodes}
+            />
+          </div>
+        )}
         {inspectorView === "node" && (
-          <aside className="wf-run-inspector" aria-label="节点运行详情">
+          <aside className="wf-run-inspector" data-kind={selectedSpec?.kind} aria-label="节点运行详情">
             {selectedSpec && selectedRun ? (
               <div className="wf-run-inspector-grid">
                 <div className="wf-run-inspector-meta">
@@ -859,6 +845,17 @@ export function WorkflowRunView({
                     <span className="text-muted">{selectedRun.reasoning_level}</span>
                   </div>
 
+                  {nodeCandidate && (
+                    <div className="run-delivery">
+                      <button type="button" className="btn-inline-link" onClick={() => {
+                        setSelectedCandidateId(nodeCandidate.candidate_id);
+                        setInspectorView("candidates");
+                      }}>查看 {nodeCandidate.files_changed.length} 个变更文件</button>
+                      <span className={nodeCandidate.gates_passed ? "text-ok" : nodeCandidate.gate_failure ? "text-err" : "text-muted"}>
+                        {nodeCandidate.gates_passed ? "门禁已通过" : nodeCandidate.gate_failure ? "门禁未通过" : "门禁待验证"}
+                      </span>
+                    </div>
+                  )}
                   {selectedRun.status === "awaiting_human" && selectedRun.error_code === "PROVIDER_QUOTA_EXHAUSTED" && (
                     <div className="wf-checkpoint-box" role="region" aria-label="配额或预算暂停恢复">
                       <span className="wf-field-label">配额 / 预算暂停（需重新核验后继续）</span>
@@ -1136,11 +1133,11 @@ export function WorkflowRunView({
                     </div>
                   )}
 
-                  <div className="wf-run-block">
-                    <span className="wf-field-label">
+                  <details className="run-sources">
+                    <summary className="wf-field-label">
                       上游输入来源 ({selectedRun.input_sources.length}
                       {declaredUpstreamNodes.length > 0 ? ` / ${declaredUpstreamNodes.length}` : ""})
-                    </span>
+                    </summary>
                     {selectedRun.input_sources.length === 0 ? (
                       declaredUpstreamNodes.length === 0 ? (
                         <p className="text-muted">无上游节点，从任务目标起点运行</p>
@@ -1195,7 +1192,7 @@ export function WorkflowRunView({
                         })}
                       </ul>
                     )}
-                  </div>
+                  </details>
                 </div>
 
                 <div className="wf-run-block wf-run-inspector-output">
@@ -1206,7 +1203,7 @@ export function WorkflowRunView({
                         type="button"
                         className="btn-inline-link"
                         disabled={selectedLoaded?.loading}
-                        onClick={() => void loadFullNodeOutput(selectedSpec.node_id)}
+                        onClick={() => void loadFullNodeOutput(selectedRun)}
                       >
                         {selectedLoaded?.loading
                           ? "加载中…"
@@ -1231,7 +1228,7 @@ export function WorkflowRunView({
                 </div>
               </div>
             ) : (
-              <p className="text-muted">点击左侧画布中的节点查看详情</p>
+              <p className="text-muted">点击画布中的节点查看详情</p>
             )}
           </aside>
         )}
@@ -1272,7 +1269,9 @@ export function WorkflowRunView({
             </div>
           )}
           {candidates.length === 0 ? (
-            <p className="text-muted">当前工作流尚无写入候选提交；当包含「修改代码」的节点提交后将在此展示。</p>
+            <StudioNotice kind="empty" title="暂无候选提交">
+              “修改代码”节点提交后，可以在这里核对文件变更、门禁结果和审阅意见。
+            </StudioNotice>
           ) : (
             <>
               <div className="wf-candidates-table-wrap">
@@ -1280,7 +1279,7 @@ export function WorkflowRunView({
                   <thead>
                     <tr>
                       <th scope="col">来源节点</th>
-                      <th scope="col">版本与分支</th>
+                      <th scope="col">版本与提交</th>
                       <th scope="col">状态</th>
                       <th scope="col">改动文件</th>
                       <th scope="col">门禁</th>
@@ -1304,7 +1303,9 @@ export function WorkflowRunView({
                           onClick={() => setSelectedCandidateId(cand.candidate_id)}
                         >
                           <td>
-                            <span className="wf-source-title">{cand.node_id}</span>
+                            <button type="button" className="wf-source-title" aria-pressed={isSel} title={cand.node_id}>
+                              {nodeById.get(cand.node_id)?.title || cand.node_id}
+                            </button>
                           </td>
                           <td className="mono tabular-nums">
                             v{cand.version_no} · {cand.candidate_head_sha.slice(0, 8)}
@@ -1324,7 +1325,7 @@ export function WorkflowRunView({
                               <span className="text-warn"> · 受保护</span>
                             )}
                           </td>
-                          <td>
+                          <td className={cand.gates_passed ? "text-ok" : cand.gate_failure ? "text-err" : ""}>
                             {!cand.gates_configured
                               ? "未配置门禁"
                               : cand.gates_passed
@@ -1335,7 +1336,7 @@ export function WorkflowRunView({
                                   : "待验证"}
                           </td>
                           <td>
-                            {latestRev ? `${latestRev.verdict} (${latestRev.reviewer_provider})` : "未审阅"}
+                            {latestRev ? `${runNodeVerdictLabel(latestRev.verdict)} (${latestRev.reviewer_provider})` : "未审阅"}
                           </td>
                           <td>
                             <button
@@ -1344,7 +1345,7 @@ export function WorkflowRunView({
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setSelectedCandidateId(cand.candidate_id);
-                                void loadCandidateDiff(cand.candidate_id, false);
+                                void loadCandidateDiff(cand, false);
                               }}
                             >
                               检查
@@ -1363,7 +1364,7 @@ export function WorkflowRunView({
                     <div className="wf-inspector-kind">
                       <NiceIcon icon={TerminalSquare} />
                       <h3>
-                        {selectedCandidate.node_id} · 版本 v{selectedCandidate.version_no}
+                        {nodeById.get(selectedCandidate.node_id)?.title || selectedCandidate.node_id} · v{selectedCandidate.version_no}
                       </h3>
                     </div>
                     <div className="wf-run-node-sub mono tabular-nums">
@@ -1399,6 +1400,13 @@ export function WorkflowRunView({
                     </div>
                   )}
 
+                  <CandidateDiff
+                    key={selectedCandidate.candidate_id}
+                    candidate={selectedCandidate}
+                    state={diffByCandidateId[selectedCandidate.candidate_id]}
+                    onLoad={append => void loadCandidateDiff(selectedCandidate, append)}
+                  />
+
                   {/* Gate Configuration & L2 Execution */}
                   <div className="wf-run-block">
                     <div className="wf-source-head">
@@ -1426,7 +1434,7 @@ export function WorkflowRunView({
                           onClick={() => void handleSaveAndRunGates(selectedCandidate.candidate_id, true)}
                         >
                           <NiceIcon icon={Sliders} />
-                          <span>保存门禁并运行</span>
+                          <span>{localBusy === `gates_${selectedCandidate.candidate_id}` ? "门禁运行中…" : "保存门禁并运行"}</span>
                         </button>
                       </div>
                     </div>
@@ -1446,12 +1454,12 @@ export function WorkflowRunView({
                         候选目录已保留：{selectedCandidate.worktree_path}（分支：{selectedCandidate.branch_name}）
                       </p>
                     )}
-                    <textarea
-                      className="nice-textarea mono"
-                      rows={2}
-                      placeholder="每行一条门禁命令（例如：python -m unittest）"
-                      value={gateInputText}
-                      onChange={(e) => setGateInputText(e.target.value)}
+                    <GateCommandEditor
+                      baseId={`${baseId}-candidate`}
+                      commands={gateCommands}
+                      onChange={setGateCommands}
+                      disabled={effectiveBusy}
+                      toolbar={<span className="wf-field-hint">每格一个参数，保留空格和空参数。</span>}
                     />
                   </div>
 
@@ -1469,7 +1477,7 @@ export function WorkflowRunView({
                       <div className="provider-warning" role="note">
                         {selectedCandidate.same_provider_review && <strong>单 Provider 同源审阅。 </strong>}
                         {selectedCandidate.diff_truncated && <strong>只审阅了部分 diff。 </strong>}
-                        仅可人工确认合并。请先查看下方可分页的完整 Diff。
+                        仅可人工确认合并。请先查看上方可分页的完整 Diff。
                       </div>
                     )}
                     {selectedCandidate.eligible_reviewer_providers.length === 0 && (
@@ -1501,7 +1509,7 @@ export function WorkflowRunView({
                           disabled={effectiveBusy || !selectedCandidate.gates_passed || !catalog.some(m => m.available && selectedCandidate.eligible_reviewer_providers.includes(m.provider))}
                           onClick={() => void handleRunIndependentReview(selectedCandidate)}
                         >
-                          执行审阅
+                          {localBusy === `rev_${selectedCandidate.candidate_id}` ? "审阅中…" : "执行审阅"}
                         </button>
                         <button
                           type="button"
@@ -1512,7 +1520,7 @@ export function WorkflowRunView({
                           }
                           onClick={() => void handleRebaseCandidate(selectedCandidate.candidate_id)}
                         >
-                          显式 Rebase
+                          {localBusy === `rebase_${selectedCandidate.candidate_id}` ? "正在 Rebase…" : "显式 Rebase"}
                         </button>
                         <button
                           type="button"
@@ -1520,7 +1528,7 @@ export function WorkflowRunView({
                           disabled={effectiveBusy || !selectedCandidate.ready_to_merge || hasInflightMerge}
                           onClick={() => void handleConfirmCandidateMerge(selectedCandidate)}
                         >
-                          批准并原子合并
+                          {localBusy === `merge_${selectedCandidate.candidate_id}` ? "正在处理合并…" : "批准并原子合并"}
                         </button>
                       </div>
                     {hasInflightMerge && (
@@ -1539,13 +1547,17 @@ export function WorkflowRunView({
                           </p>
                         );
                       }
-                      const pausedDiffReview = Array.from(nodeRunById.values()).find(
+                      const matches = latestNodeRuns.filter(
                         (nr) =>
                           nr.kind === "review" &&
                           nr.status === "awaiting_human" &&
-                          (nr.candidate_id === selectedCandidate.candidate_id ||
-                            nodeById.get(nr.node_id)?.review_target === "candidate_diff"),
+                          nodeById.get(nr.node_id)?.review_target === "candidate_diff" &&
+                          nr.mission_id === selectedCandidate.mission_id &&
+                          nr.candidate_id === selectedCandidate.candidate_id &&
+                          (!nr.candidate_head_sha || nr.candidate_head_sha === selectedCandidate.candidate_head_sha),
                       );
+                      const pausedDiffReview = matches.length === 1 && reviewMatchesCandidate(selectedCandidate, workflowRun)
+                        ? matches[0] : null;
                       return (
                         <div className="wf-run-error-block" role="status">
                           <strong className="wf-field-label">
@@ -1586,43 +1598,7 @@ export function WorkflowRunView({
                     })()}
                   </div>
 
-                  {/* Paginated Commit Diff */}
-                  <div className="wf-run-block">
-                    <div className="wf-source-head">
-                      <span className="wf-field-label">
-                        完整 Diff（{selectedCandidate.target_base_commit_sha.slice(0, 8)}..
-                        {selectedCandidate.candidate_head_sha.slice(0, 8)}）
-                      </span>
-                      <div className="wf-action-buttons">
-                        <button
-                          type="button"
-                          className="btn-inline-link"
-                          disabled={Boolean(diffByCandidateId[selectedCandidate.candidate_id]?.loading)}
-                          onClick={() => void loadCandidateDiff(selectedCandidate.candidate_id, false)}
-                        >
-                          加载 Diff
-                        </button>
-                        {diffByCandidateId[selectedCandidate.candidate_id]?.page.has_more && (
-                          <button
-                            type="button"
-                            className="btn-inline-link"
-                            disabled={Boolean(diffByCandidateId[selectedCandidate.candidate_id]?.loading)}
-                            onClick={() => void loadCandidateDiff(selectedCandidate.candidate_id, true)}
-                          >
-                            加载更多 Diff
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                    {diffByCandidateId[selectedCandidate.candidate_id]?.error && (
-                      <p className="wf-run-error-text">{diffByCandidateId[selectedCandidate.candidate_id].error}</p>
-                    )}
-                    {diffByCandidateId[selectedCandidate.candidate_id]?.page.diff_sha256 === selectedCandidate.diff_sha256 && diffByCandidateId[selectedCandidate.candidate_id]?.text && (
-                      <pre className="wf-run-output wf-diff-box mono">
-                        {diffByCandidateId[selectedCandidate.candidate_id].text}
-                      </pre>
-                    )}
-                  </div>
+
                 </div>
               )}
             </>
@@ -1636,8 +1612,7 @@ export function WorkflowRunView({
           {terminalNodes.map((node) => {
             const nr = nodeRunById.get(node.node_id);
             const verdict = runNodeVerdictLabel(nr?.review_verdict);
-            const tCacheKey = `${activeMission.summary.mission_handle}:${node.node_id}`;
-            const tLoaded = fullOutputsByKey[tCacheKey];
+            const tLoaded = nr?.output_truncated ? fullOutputsByKey[nodeOutputKey(nr)] : undefined;
             const tOutput = tLoaded?.text ? tLoaded.text : nr?.output_text;
             return (
               <article className="wf-terminal-col" key={node.node_id}>
@@ -1659,7 +1634,7 @@ export function WorkflowRunView({
                       type="button"
                       className="btn-inline-link"
                       disabled={tLoaded?.loading}
-                      onClick={() => void loadFullNodeOutput(node.node_id)}
+                      onClick={() => void loadFullNodeOutput(nr)}
                     >
                       {tLoaded?.loading
                         ? "加载中…"
@@ -1667,6 +1642,7 @@ export function WorkflowRunView({
                     </button>
                   )}
                 </div>
+                {tLoaded?.error && <p className="wf-run-error-text">{tLoaded.error}</p>}
                 {nr?.error_message && (
                   <p className="wf-run-error-text">{nr.error_message}</p>
                 )}
@@ -1679,14 +1655,6 @@ export function WorkflowRunView({
         </div>
       )}
 
-      {inspectorView === "events" && (
-        <ModelSpeechFeed
-          key={`${activeMission.summary.mission_handle}:${activeMission.summary.owner_generation}`}
-          mission={activeMission.summary.mission_handle}
-          revision={`${workflowRun.updated_at}:${liveEvents.findLast(ev => ev.kind === "stream_delta")?.seq ?? ""}`}
-          nodes={workflowRun.nodes}
-        />
-      )}
     </section>
   );
 }

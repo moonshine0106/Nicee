@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const fs = require("node:fs");
 const os = require("node:os");
-const { app, BrowserWindow, ipcMain } = require("electron");
+const { app, BrowserWindow, ipcMain, nativeTheme } = require("electron");
 const { WorkflowStateRegistry, validateLaunchMissionRequest, DEFAULT_BUILT_IN_PRESET } = require("../dist-electron/electron/security");
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "nice-l2-renderer-"));
 app.setPath("userData", scratch);
@@ -34,13 +34,18 @@ async function check() {
     nodes: [{ ...spec, id: "nr", mission_id: summary.mission_id, status: "awaiting_human", attempt_no: 1,
       output_json: {}, output_text: "", input_sources: [], error_code: "QUALITY_GATE_INFRA_FAILURE", error_message: "fixture infra",
       candidate_id: candidate.candidate_id, candidate_head_sha: candidate.candidate_head_sha }],
-    candidates: [candidate], gate_commands: [{ gate_index: 0, gate_name: "test", argv: ["node", "--test", "test with spaces.cjs"] }] } };
+    candidates: [candidate], gate_commands: [{ gate_index: 0, gate_name: "test", argv: ["node", "--test", "test with spaces.cjs", ""] }] } };
 
   let release; const launches = [], retries = [], checkpoints = [];
+  ipcMain.handle("nice:get-app-meta", () => ({ theme: nativeTheme.themeSource }));
+  ipcMain.handle("nice:set-theme", (_, value) => { nativeTheme.themeSource = value; return true; });
   ipcMain.handle("nice:list-presets", () => [DEFAULT_BUILT_IN_PRESET]);
   ipcMain.handle("nice:select-workspace-dialog", () => ({ workspace }));
   let scans = 0;
   const diffOffsets = [];
+  const patch = "diff --git a/index.html b/index.html\n--- a/index.html\n+++ b/index.html\n@@ -4 +4 @@\n-first\n+last 🎨\n";
+  const split = patch.indexOf("+last") + 2;
+  let staleDiff = false;
   ipcMain.handle("nice:discover-models", (_, handle) => {
     assert.equal(handle, workspace.workspace_handle); scans++;
     return { ok: true, discovery: { models_catalog: [dsh], providers_status: [{ ...dsStatus, cli_version: "fixture-v2" }, opStatus] } };
@@ -48,14 +53,15 @@ async function check() {
   ipcMain.handle("nice:get-workflow-candidate-diff", (_, req) => {
     assert.equal(req.candidate_id, candidate.candidate_id);
     diffOffsets.push(req.offset_chars);
-    const txt = req.offset_chars === 0 ? "first\n" : "last\n";
+    const txt = req.offset_chars === 0 ? patch.slice(0, split) : patch.slice(split);
     return { ok: true, page: { candidate_id: candidate.candidate_id, candidate_head_sha: candidate.candidate_head_sha,
-      target_base_commit_sha: candidate.target_base_commit_sha, diff_sha256: candidate.diff_sha256,
-      offset_chars: req.offset_chars, limit_chars: 60000, total_chars: 11, has_more: req.offset_chars === 0,
-      next_offset: req.offset_chars === 0 ? 6 : null, diff_chunk: txt, diff_stat: "", files_changed: [], protected_paths_touched: [] } };
+      target_base_commit_sha: candidate.target_base_commit_sha, diff_sha256: staleDiff ? "0".repeat(64) : candidate.diff_sha256,
+      offset_chars: req.offset_chars, limit_chars: 60000, total_chars: Array.from(patch).length, has_more: req.offset_chars === 0,
+      next_offset: req.offset_chars === 0 ? split : null, diff_chunk: txt, diff_stat: "", files_changed: [], protected_paths_touched: [] } };
   });
   ipcMain.handle("nice:list-missions", () => ({ ok: true, missions: [summary] }));
   ipcMain.handle("nice:get-mission-detail", () => ({ ok: true, mission: detail }));
+  ipcMain.handle("nice:get-model-speech", () => ({ ok: true, page: { chunks: [], cursor: "0", has_more: false } }));
   ipcMain.handle("nice:launch-mission", (_, req) => {
     const valid = validateLaunchMissionRequest(req, reg);
     assert.ok(valid.ok); launches.push(valid.gate_mode);
@@ -81,8 +87,25 @@ async function check() {
     throw Error(label + ": " + await js("document.body.innerText.slice(-1200)"));
   };
   await win.loadFile(path.resolve(__dirname, "../dist/index.html"));
+  for (const theme of ["dark", "light", "system"]) {
+    await wait(() => js(`!document.querySelector('input[name=theme][value=${theme}]').disabled`), "theme ready");
+    await js(`document.querySelector('input[name=theme][value=${theme}]').click()`);
+    await wait(() => nativeTheme.themeSource === theme &&
+      js(`document.querySelector('input[name=theme][value=${theme}]').checked`), "selected theme");
+    if (theme !== "system") await wait(() => js(`getComputedStyle(document.documentElement).colorScheme === '${theme}'`), "theme CSS");
+  }
   await js("document.querySelector('[data-workspace-action=create]').click()");
   await wait(() => js("!!document.querySelector('.wf-run-inspector')"), "bound fixture");
+  const openDraft = async () => {
+    await js("document.querySelector('[data-studio-action=compose]').click()");
+    await wait(() => js("!!document.querySelector('.goal-textarea')?.checkVisibility()"), "new task");
+  };
+  const fillGoal = () => js(`{
+    const t = document.querySelector('.goal-textarea');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(t, 'demo');
+    t.dispatchEvent(new Event('input', { bubbles: true }));
+  }`);
+  await openDraft();
   assert.equal(await js(`document.querySelector('select[id$="-plan-provider"]').value`), "deepseek_harness");
   await js("document.querySelector('.provider-status summary').click()");
   assert.match(await js("document.querySelector('.provider-status-panel').innerText"), /OpenCode[\s\S]*登录：否/);
@@ -93,13 +116,21 @@ async function check() {
   await js("document.querySelector('.gate-disclosure > summary').click()");
   assert.equal(await js("document.querySelector('.gate-toolbar input').checked"), false);
   assert.equal(await js("document.querySelector('.gate-body [role=status]')"), null);
-  await js(`const t=document.querySelector('.goal-textarea'); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(t,'demo'); t.dispatchEvent(new Event('input',{bubbles:true}));`);
+  await fillGoal();
   const launch = () => js("document.querySelector('.goal-composer .btn-primary-pill').click()");
-  await launch(); await wait(() => launches.length === 1 && js("!document.querySelector('.gate-toolbar input').disabled"), "local launch completed");
+  await launch();
+  await wait(() => launches.length === 1 && js("!!document.querySelector('.wf-run-inspector')?.checkVisibility()"), "local launch completed");
+  await openDraft();
+  assert.equal(await js("document.querySelector('.goal-textarea').value"), "");
+  await fillGoal();
+  await js("document.querySelector('.gate-disclosure > summary').click()");
   await js("document.querySelector('.gate-toolbar input').click()");
   await wait(() => js("document.querySelector('.gate-body [role=status]')?.innerText.includes('防火墙')"), "strict hint");
   await launch(); await wait(() => js("document.querySelector('.error-banner')?.innerText.includes('GATE_ENVIRONMENT_NOT_READY')"), "strict rejection");
   assert.deepEqual(launches, ["local", "strict_offline"]);
+  assert.equal(await js("document.querySelector('.goal-textarea').value"), "demo");
+  await js("document.querySelector('.mission-list-item').click()");
+  await wait(() => js("!!document.querySelector('.wf-run-inspector')?.checkVisibility()"), "return to running task");
   assert.ok(await js("document.querySelector('.wf-run-inspector').innerText.includes('门禁环境未就绪')"));
   assert.equal(await js("document.querySelector('.wf-run-inspector').innerText.includes('确认完成')"), false);
   await js(`const b=[...document.querySelectorAll('.wf-run-inspector button')].find(b=>b.innerText==='重跑门禁'); b.click(); b.click();`);
@@ -122,7 +153,20 @@ async function check() {
   await wait(() => js("document.querySelector('.wf-diff-box')?.textContent.includes('first')"), "first page of full diff");
   await diffButton("加载更多 Diff");
   await wait(() => js("document.querySelector('.wf-diff-box')?.textContent.includes('last')"), "second page of full diff");
-  assert.deepEqual(diffOffsets.slice(-2), [0, 6]);
+  assert.deepEqual(diffOffsets.slice(-2), [0, split]);
+  assert.equal(await js("document.querySelector('.wf-diff-box').textContent"), patch);
+  assert.equal(await js("document.querySelector('.patch-line.is-added').dataset.after"), "4");
+  assert.equal(await js("document.querySelector('.patch-line.is-removed').dataset.before"), "4");
+  assert.ok(await js("document.querySelector('.patch-files').innerText.includes('index.html')"));
+  await js("document.querySelector('.patch-files button').click()");
+  assert.equal(await js("document.activeElement.matches('.wf-diff-box')"), true);
+  staleDiff = true;
+  await diffButton("重新加载");
+  await wait(() => js("!!document.querySelector('.candidate-diff [role=alert]')"), "reject mismatched Diff");
+  assert.equal(await js("document.querySelector('.wf-diff-box')"), null);
+  staleDiff = false;
+  await diffButton("重试");
+  await wait(() => js("document.querySelector('.wf-diff-box')?.textContent.includes('first')"), "retry after stale Diff");
   console.log("PROVIDER_UI_SMOKE_PASS");
   await js("document.querySelector('[role=tab][id$=wf-tab-node]').click()");
   await wait(() => js("document.querySelector('.wf-run-inspector').innerText.includes('继续流程')"), "explicit continue after L2");
@@ -132,6 +176,83 @@ async function check() {
   assert.deepEqual(checkpoints[0], { mission_handle: summary.mission_handle, node_id: "write", attempt_no: 1,
     owner_generation: 1, action: "continue" });
   assert.equal(launches.length, 2); assert.equal(retries.length, 1);
+  const run = detail.workflow_run;
+  const pushDetail = () => win.webContents.send("nice:workflow-event", { type: "mission_state_changed", detail });
+  const openTab = tab => js(`document.querySelector('[role=tab][id$=wf-tab-${tab}]').click()`);
+
+  // Cache the first attempt, then deliver a snapshot with an earlier attempt listed last.
+  const reads = [];
+  ipcMain.handle("nice:get-workflow-node-output", (_, req) => {
+    reads.push([req.node_id, req.attempt_no]);
+    const output = req.node_id + "-" + req.attempt_no;
+    return { ok: true, chunk: { mission_id: summary.mission_id, node_id: req.node_id, attempt_no: req.attempt_no,
+      offset: req.offset, total_chars: output.length, has_more: false, next_offset: null, output_text: output } };
+  });
+  const write = run.nodes[0];
+  Object.assign(write, { status: "completed", error_code: null, error_message: null, output_truncated: true, output_text: "preview" });
+  pushDetail();
+  const hasOutput = text => js(`document.querySelector('.wf-run-inspector-output')?.textContent.includes('${text}')`);
+  await wait(() => hasOutput("write-1"), "first attempt output");
+  await js("document.querySelector('[data-workflow-node-id=write]').click()");
+  const second = { ...spec, node_id: "second", title: "并行输出" };
+  run.snapshot.nodes.push(second);
+  run.nodes.unshift({ ...write, id: "nr2", attempt_no: 2 });
+  run.nodes.push({ ...write, ...second, id: "nr3", attempt_no: 3 });
+  pushDetail();
+  await wait(() => hasOutput("write-2"), "reworked output");
+  await openTab("terminals");
+  await wait(() => js("document.querySelector('.wf-terminals-grid')?.innerText.includes('write-2')"), "cached rework in terminals");
+  await js("document.querySelector('.wf-terminal-col:last-child button').click()");
+  await wait(() => js("document.querySelector('.wf-terminals-grid')?.innerText.includes('second-3')"), "terminal output attempt");
+  assert.deepEqual(reads, [["write", 1], ["write", 2], ["second", 3]]);
+
+  const configs = [];
+  ipcMain.handle("nice:configure-workflow-gates", (_, req) => {
+    configs.push(req.gate_commands);
+    return { ok: false, cancelled: true }; // Stop before running any command.
+  });
+  await openTab("candidates");
+  await wait(() => js("document.querySelectorAll('.wf-candidates-panel .gate-arg-input').length === 4"), "individual arguments");
+  await diffButton("保存门禁并运行");
+  await wait(() => configs.length === 1 && js("!document.querySelector('.wf-candidates-panel .gate-arg-input').disabled"), "save unchanged");
+  assert.deepEqual(configs[0], [["node", "--test", "test with spaces.cjs", ""]]);
+  await js(`{
+    const input = document.querySelectorAll('.wf-candidates-panel .gate-arg-input')[2];
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ' 新 文件.cjs ');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }`);
+  await diffButton("保存门禁并运行");
+  await wait(() => configs.length === 2, "save edited");
+  assert.deepEqual(configs[1], [["node", "--test", " 新 文件.cjs ", ""]]);
+
+  const review = { ...spec, node_id: "review", title: "审阅", kind: "review", review_target: "candidate_diff" };
+  const current = { ...candidate, candidate_id: "cand_new", version_no: 2, attempt_no: 2, candidate_head_sha: "d".repeat(40) };
+  const receipt = c => ({ candidate_id: c.candidate_id, mission_id: c.mission_id, status: "valid",
+    candidate_head_sha: c.candidate_head_sha, diff_sha256: c.diff_sha256, target_base_commit_sha: c.target_base_commit_sha,
+    target_head_sha_at_review: c.target_base_commit_sha, verdict: "changes_requested", blocking_issues: ["fix " + c.candidate_id] });
+  candidate.reviews = [receipt(candidate)];
+  current.reviews = [receipt(current)];
+  run.candidates.push(current);
+  run.snapshot.nodes.push(review);
+  run.nodes.push({ ...write, ...review, id: "nr4", status: "awaiting_human", attempt_no: 2, output_truncated: false,
+    candidate_id: current.candidate_id, candidate_head_sha: current.candidate_head_sha });
+  pushDetail();
+  const panelHas = text => js(`document.querySelector('.wf-candidate-detail')?.innerText.includes('${text}')`);
+  const rework = "按审阅意见打回修改";
+  await wait(() => panelHas("fix cand_exact"), "older candidate feedback");
+  assert.equal(await panelHas(rework), false);
+  await js("document.querySelector('.wf-candidates-panel tbody tr:last-child').click()");
+  await wait(() => panelHas(rework), "matching review");
+  current.reviews[0].diff_sha256 = "0".repeat(64);
+  pushDetail();
+  await wait(async () => !(await panelHas(rework)), "stale review hidden");
+  current.reviews = [receipt(current)];
+  pushDetail();
+  await wait(() => panelHas(rework), "valid review restored");
+  await diffButton(rework);
+  await wait(() => checkpoints.length === 2, "rework matching candidate");
+  assert.deepEqual(checkpoints[1], { mission_handle: summary.mission_handle, node_id: "review", attempt_no: 2,
+    owner_generation: 1, action: "rework", comment: "fix cand_new" });
   win.destroy();
 }
 

@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { StudioNotice } from "../ui/StudioNotice";
 import { localSpeechTime, modelSpeechRows } from "../../shared/modelSpeech";
 import type { ModelSpeechChunk, WorkflowNodeRunDto } from "../../shared/types";
 
@@ -39,12 +40,27 @@ export function ModelSpeechFeed({ mission, revision, nodes }: {
   useEffect(() => { refresh.current(); }, [revision]);
 
   const rows = useMemo(() => modelSpeechRows(chunks, nodes), [chunks, nodes]);
-  return <section className="wf-run-events" aria-label="模型发言">
+  const feed = useRef<HTMLElement>(null);
+  const followLatest = useRef(true);
+  useLayoutEffect(() => {
+    const el = feed.current;
+    if (el && followLatest.current) el.scrollTop = el.scrollHeight;
+  }, [rows]);
+
+  return <section className="wf-run-events" aria-label="模型发言" ref={feed} onScroll={({ currentTarget }) => {
+    const { scrollHeight, scrollTop, clientHeight } = currentTarget;
+    followLatest.current = scrollHeight - scrollTop - clientHeight < 24;
+  }}>
     {rows.map(row => <article key={row.key} className="wf-speech-row">
       <header><strong className="mono">{row.model}</strong><time dateTime={row.ts}>{localSpeechTime(row.ts)}</time></header>
       <p>{row.text}</p>
     </article>)}
-    {status === "error" ? <p role="alert">模型发言暂时无法读取。</p> : !rows.length &&
-      <p className="text-muted">{status === "loading" ? "正在读取发言…" : "暂无模型发言"}</p>}
+    {status === "error" ? (
+      <StudioNotice kind="error" title="模型发言暂时无法读取" onRetry={() => {
+        setStatus("loading");
+        refresh.current();
+      }} />
+    ) : status === "loading" ? <StudioNotice kind="loading" title="正在读取发言…" /> :
+      !rows.length && <StudioNotice kind="empty" title="暂无模型发言" />}
   </section>;
 }

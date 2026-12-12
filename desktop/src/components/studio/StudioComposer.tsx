@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { Add, Play, Sliders, Trash } from "reicon-react";
+import { useMemo, useRef, useState } from "react";
+import { ArrowRight, ChevronDown, FolderOpen, Nodes, Play, ShieldCheck, Sliders } from "reicon-react";
 import type { ModelCatalogEntry, ModelProvider, StageId, StageModelSelection } from "../../shared/types";
 import { firstModelForProvider, missingModel, suggestModel } from "../../shared/providerModels";
 import { MODEL_ID_RE, ACTIVE_PROVIDERS, providerLabel } from "../../shared/types";
@@ -7,6 +7,7 @@ import { analyzeWorkflowAdvisories, isStandardFourStageGraph } from "../../share
 import type { MissionStudioState } from "../../state/missionState";
 import { NiceIcon } from "../ui/NiceIcon";
 import { NODE_KIND_ICON } from "./WorkflowCanvas";
+import { GateCommandEditor } from "./GateCommandEditor";
 import { RouteComparison } from "./RouteComparison";
 import { ROUTE_NAMES, routeReason } from "./routeLaneGuide";
 
@@ -37,6 +38,7 @@ interface StudioComposerProps {
   onPreviewWorkflowRoute?: () => Promise<void>;
   onGenerateWorkflowDag?: () => Promise<void>;
   onLaunchMission: () => Promise<void>;
+  onBindWorkspace: (mode: "open" | "create") => Promise<void>;
 }
 
 const RISK_LEVEL_LABEL: Record<string, string> = {
@@ -63,9 +65,20 @@ export function StudioComposer({
   onPreviewWorkflowRoute,
   onGenerateWorkflowDag,
   onLaunchMission,
+  onBindWorkspace,
 }: StudioComposerProps) {
   const [customInvalidStages, setCustomInvalidStages] = useState<Partial<Record<StageId, boolean>>>({});
   const isStandardGraph = isStandardFourStageGraph(studio.activeWorkflow);
+  const options = useRef<HTMLDetailsElement>(null);
+  const autoRoute = studio.workflowSource === "manual" && !studio.hasCustomWorkflowConfig;
+  const gateLabel = studio.gateCommands.length ? `${studio.gateCommands.length} 条测试` : "自动测试";
+  const revealOptions = (selector: string) => {
+    if (!options.current) return;
+    options.current.open = true;
+    const field = options.current.querySelector<HTMLElement>(selector);
+    field?.focus({ preventScroll: true });
+    field?.scrollIntoView({ block: "center" });
+  };
   const fourStageDeferredGates =
     isStandardGraph &&
     studio.activeWorkflow.nodes.some(
@@ -114,34 +127,6 @@ export function StudioComposer({
     });
   };
 
-  const addGateCommandRow = () => {
-    onGateCommandsChange([...studio.gateCommands, ["pytest"]]);
-  };
-
-  const removeGateCommandRow = (rowIndex: number) => {
-    onGateCommandsChange(studio.gateCommands.filter((_, idx) => idx !== rowIndex));
-  };
-
-  const updateGateArg = (rowIndex: number, argIndex: number, value: string) => {
-    onGateCommandsChange(
-      studio.gateCommands.map((row, rIdx) =>
-        rIdx === rowIndex ? row.map((arg, aIdx) => (aIdx === argIndex ? value : arg)) : row,
-      ),
-    );
-  };
-
-  const addGateArg = (rowIndex: number) => {
-    onGateCommandsChange(studio.gateCommands.map((row, rIdx) => (rIdx === rowIndex ? [...row, ""] : row)));
-  };
-
-  const removeGateArg = (rowIndex: number, argIndex: number) => {
-    onGateCommandsChange(
-      studio.gateCommands.map((row, rIdx) =>
-        rIdx === rowIndex && row.length > 1 ? row.filter((_, aIdx) => aIdx !== argIndex) : row,
-      ),
-    );
-  };
-
   return (
     <section className="studio-launch-bar" aria-label="任务配置">
       {studio.workspace && studio.workspace.warnings.length > 0 && (
@@ -160,7 +145,13 @@ export function StudioComposer({
         </div>
       )}
 
-      {/* Minimalist Goal Prompt Surface */}
+      <header className="launch-heading">
+        <div className="studio-emblem" aria-hidden="true">
+          <span className="orbit orbit-a" /><span className="orbit orbit-b" />
+          <span className="nice-mark" />
+        </div>
+        <h1>今天想实现什么？</h1>
+      </header>
       <div className="goal-composer">
         <label htmlFor={`${baseId}-goal`} className="visually-hidden">
           任务目标
@@ -169,7 +160,7 @@ export function StudioComposer({
           id={`${baseId}-goal`}
           className="goal-textarea"
           rows={2}
-          placeholder="输入一句任务目标，例如「做个贪吃蛇小游戏」（Ctrl/Cmd + Enter 启动）"
+          placeholder="描述你的任务，让多个 AI 协作完成…"
           value={studio.goal}
           onChange={(e) => onGoalChange(e.target.value)}
           onKeyDown={(e) => {
@@ -180,24 +171,58 @@ export function StudioComposer({
           }}
         />
         <div className="goal-composer-bar">
-          <span className="text-muted">
-            {studio.gateCommands.length > 0
-              ? `已指定 ${studio.gateCommands.length} 条自定义验证命令`
-              : "无需预配：Nice 将自动选模型、选流程并独立运行验证测试"}
-          </span>
-
           <div className="goal-composer-actions">
-            <button
-              type="button"
-              className="btn-primary-pill"
-              disabled={!canLaunch}
-              onClick={() => void onLaunchMission()}
-            >
-              <NiceIcon icon={Play} />
-              <span>启动协作任务</span>
+            <button type="button" className="composer-tool" onClick={onOpenWorkflowEditor}>
+              <NiceIcon icon={Nodes} />
+              {autoRoute ? "自动编排" : "编辑工作流"}
+            </button>
+            <button type="button" className="composer-tool" onClick={() => revealOptions(".gate-toolbar input")}>
+              <NiceIcon icon={ShieldCheck} />
+              {studio.gateMode === "strict_offline" ? "严格断网" : gateLabel}
+              <NiceIcon icon={ChevronDown} />
             </button>
           </div>
+          {studio.workspace ? (
+            <button type="button" className="btn-primary-pill" disabled={!canLaunch}
+              title="Ctrl / ⌘ + Enter" onClick={() => void onLaunchMission()}>
+              <NiceIcon icon={Play} />
+              {studio.busyAction === "launch_mission" ? "正在启动…" : "启动协作任务"}
+            </button>
+          ) : (
+            <button type="button" className="btn-primary-pill" disabled={isBusy}
+              onClick={() => void onBindWorkspace("open")}>
+              <NiceIcon icon={FolderOpen} />选择仓库
+            </button>
+          )}
         </div>
+      </div>
+      <div className="draft-flow">
+        <div className="draft-flow-head">
+          <h2>{autoRoute ? "默认协作流程" : "协作流程"}</h2>
+          <button type="button" className="btn-inline-link" onClick={onOpenWorkflowEditor}>
+            编辑画布<NiceIcon icon={ArrowRight} />
+          </button>
+        </div>
+        {isStandardGraph ? (
+          <div className="draft-stages">
+            {STAGE_META.map(({ id, label }) => {
+              const node = studio.activeWorkflow.nodes.find(n => n.node_id === `node_${id}`)!;
+              return (
+                <button key={id} className="draft-stage" type="button" data-kind={node.kind}
+                  title={`配置 ${node.title} · ${node.model.native_model}`}
+                  onClick={() => revealOptions(`select[id$="-${id}-model"]`)}>
+                  <NiceIcon icon={NODE_KIND_ICON[node.kind]} />
+                  <span><strong>{node.title || label}</strong><small>{node.model.native_model || "选择模型"}</small></span>
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <button type="button" className="custom-flow" onClick={onOpenWorkflowEditor}>
+            <NiceIcon icon={Nodes} />
+            {studio.activeWorkflow.nodes.length ? `${studio.activeWorkflow.nodes.length} 个节点 · ${studio.activeWorkflow.edges.length} 条连线` : "添加工作流节点"}
+          </button>
+        )}
       </div>
 
       {studio.routePreview && (
@@ -251,13 +276,15 @@ export function StudioComposer({
           onClick={onApplySuggestedModels}>替换当前草稿中的缺失模型</button>}
       </div>}
       {/* Progressive-Disclosure Advanced Options: Models, Workflow, and Manual Quality Gates */}
-      <details className="gate-disclosure" open={studio.gateCommands.length > 0 || studio.hasCustomWorkflowConfig}>
+      <details className="gate-disclosure" ref={options}>
         <summary className="gate-summary">
           <NiceIcon icon={Sliders} />
-          <span>高级选项（模型、流程与质量门禁）</span>
-          {(studio.gateCommands.length > 0 || studio.hasCustomWorkflowConfig) && (
+          <span>高级选项</span>
+          <NiceIcon icon={ChevronDown} />
+          {(studio.gateCommands.length > 0 || studio.hasCustomWorkflowConfig || studio.pauseAfterPlanApproved) && (
             <span className="text-muted tabular-nums">
               ({[
+                studio.pauseAfterPlanApproved ? "方案确认" : "",
                 studio.hasCustomWorkflowConfig ? "已自定义流程" : "",
                 studio.gateCommands.length > 0 ? `${studio.gateCommands.length} 条门禁` : "",
               ].filter(Boolean).join(" · ")})
@@ -467,83 +494,33 @@ export function StudioComposer({
         </div>
 
         <div className="gate-body">
-          <div className="gate-toolbar">
-            <label className="checkbox-inline" title="本地模式使用候选工作树，测试仍以当前用户权限运行，可以联网。">
-              <input type="checkbox" checked={studio.gateMode === "strict_offline"} disabled={isBusy}
-                onChange={(e) => onStrictGatesChange(e.target.checked)} />
-              <span>严格断网门禁</span>
-            </label>
-            <button type="button" className="btn-ghost" disabled={isBusy} onClick={addGateCommandRow}>
-              <NiceIcon icon={Add} />
-              <span>手动添加命令</span>
-            </button>
-          </div>
-          {studio.gateCommands.length === 0 && (
-            <p className="wf-field-hint">
-              默认留空：Nice 会在实现提交后自动探测并独立运行项目测试；如本机缺少运行环境或无测试，将保留候选并如实报告，不会误报交付。
-            </p>
-          )}
+          <GateCommandEditor
+            baseId={baseId}
+            commands={studio.gateCommands}
+            onChange={onGateCommandsChange}
+            disabled={isBusy}
+            toolbar={
+              <label className="checkbox-inline" title="本地模式使用候选工作树，测试仍以当前用户权限运行，可以联网。">
+                <input type="checkbox" checked={studio.gateMode === "strict_offline"} disabled={isBusy}
+                  onChange={(e) => onStrictGatesChange(e.target.checked)} />
+                <span>严格断网门禁</span>
+              </label>
+            }
+          >
+            {studio.gateCommands.length === 0 && (
+              <p className="wf-field-hint">
+                默认留空：Nice 会在实现提交后自动探测并独立运行项目测试；如本机缺少运行环境或无测试，将保留候选并如实报告，不会误报交付。
+              </p>
+            )}
 
-          {studio.gateMode === "strict_offline" && studio.workspace?.gate_environment?.strict_offline_ready === false && (
-            <p role="status" className="text-warn">
-              {studio.workspace.gate_environment.strict_offline_network_policy === "unverified_firewall_disabled"
-                ? "严格门禁未就绪：当前网络的防火墙未启用。"
-                : studio.workspace.gate_environment.strict_offline_reason || "严格断网门禁环境未就绪。"}
-            </p>
-          )}
-          {studio.gateCommands.length > 0 && (
-            <div className="gate-rows">
-              {studio.gateCommands.map((row, rowIndex) => (
-                <div className="gate-argv-row" key={`gate-row-${rowIndex}`}>
-                  <span className="mono tabular-nums text-muted">#{rowIndex}</span>
-                  <div className="gate-argv-cells">
-                    {row.map((arg, argIndex) => {
-                      const argInputId = `${baseId}-gate-${rowIndex}-arg-${argIndex}`;
-                      return (
-                        <div className="gate-arg-cell" key={`arg-${rowIndex}-${argIndex}`}>
-                          <label htmlFor={argInputId} className="visually-hidden">
-                            门禁 #{rowIndex} 参数 {argIndex}
-                          </label>
-                          <input
-                            id={argInputId}
-                            type="text"
-                            spellCheck={false}
-                            autoCorrect="off"
-                            autoCapitalize="off"
-                            className="nice-input mono gate-arg-input"
-                            placeholder={argIndex === 0 ? "命令" : "参数"}
-                            value={arg}
-                            onChange={(e) => updateGateArg(rowIndex, argIndex, e.target.value)}
-                          />
-                          {row.length > 1 && (
-                            <button
-                              type="button"
-                              className="btn-arg-remove"
-                              aria-label="移除参数"
-                              onClick={() => removeGateArg(rowIndex, argIndex)}
-                            >
-                              ×
-                            </button>
-                          )}
-                        </div>
-                      );
-                    })}
-                    <button type="button" className="btn-ghost" onClick={() => addGateArg(rowIndex)}>
-                      + 参数
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-icon-only"
-                      aria-label="删除门禁命令"
-                      onClick={() => removeGateCommandRow(rowIndex)}
-                    >
-                      <NiceIcon icon={Trash} />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
+            {studio.gateMode === "strict_offline" && studio.workspace?.gate_environment?.strict_offline_ready === false && (
+              <p role="status" className="text-warn">
+                {studio.workspace.gate_environment.strict_offline_network_policy === "unverified_firewall_disabled"
+                  ? "严格门禁未就绪：当前网络的防火墙未启用。"
+                  : studio.workspace.gate_environment.strict_offline_reason || "严格断网门禁环境未就绪。"}
+              </p>
+            )}
+          </GateCommandEditor>
         </div>
       </details>
     </section>
