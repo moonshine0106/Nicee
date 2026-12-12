@@ -21,6 +21,8 @@ import {
   applyWorkflowEvent,
   applyWorkspaceBound,
   createInitialMissionState,
+  draftTestSettings,
+  finishModelScan,
   type MissionStudioState,
 } from "./state/missionState";
 import { runWorkflowRoute } from "./state/routeRequest";
@@ -66,6 +68,11 @@ export function App() {
     };
   }, []);
 
+  const scanModels = useCallback(async (workspace: NonNullable<MissionStudioState["workspace"]>, suggest: boolean) => {
+    const res = await window.niceDesktop.discoverModels(workspace.workspace_handle).catch(() => null);
+    setStudio(cur => finishModelScan(cur, workspace, suggest, res));
+  }, []);
+
   const handleBindWorkspace = useCallback(async (mode: "open" | "create" = "open") => {
     const busyAction = mode === "create" ? "create_project" : "bind_workspace";
     setStudio((cur) => ({ ...cur, busyAction, errorBanner: null }));
@@ -86,6 +93,7 @@ export function App() {
       const ws = outcome.workspace;
       setDraftOpen(Boolean(studioRef.current.goal.trim()));
       setStudio((cur) => applyWorkspaceBound({ ...cur, busyAction: null }, ws));
+      if (ws.discovery_pending) void scanModels(ws, !studioRef.current.workspace);
       const listRes = await window.niceDesktop.listMissions(ws.workspace_handle);
       if (listRes.ok) {
         const scopedMissions = listRes.missions.filter((m) => m.workspace_handle === ws.workspace_handle);
@@ -110,21 +118,15 @@ export function App() {
         errorBanner: { code: "WORKER_UNAVAILABLE", message: String(err) },
       }));
     }
-  }, []);
+  }, [scanModels]);
 
   const handleRefreshModels = useCallback(async () => {
-    const handle = studioRef.current.workspace?.workspace_handle;
-    if (!handle || studioRef.current.busyAction) return;
-    setStudio(cur => ({ ...cur, busyAction: "discover_models" }));
-    const res = await window.niceDesktop.discoverModels(handle).catch(() => null);
-    setStudio(cur => {
-      if (cur.workspace?.workspace_handle !== handle || cur.busyAction !== "discover_models") return cur;
-      if (!res?.ok || !res.discovery) return { ...cur, busyAction: null, errorBanner: res?.error ??
-        { code: "DISCOVERY_FAILED", message: "重新扫描 CLI 失败。" } };
-      return { ...cur, busyAction: null, errorBanner: null, workspace: { ...cur.workspace,
-        models_catalog: res.discovery.models_catalog, providers_status: res.discovery.providers_status } };
-    });
-  }, []);
+    const workspace = studioRef.current.workspace;
+    if (!workspace || workspace.discovery_pending || studioRef.current.busyAction) return;
+    const pending = { ...workspace, discovery_pending: true };
+    setStudio(cur => cur.workspace === workspace ? { ...cur, workspace: pending } : cur);
+    await scanModels(pending, false);
+  }, [scanModels]);
 
   const handleSavePreset = useCallback(async (name: string) => {
     setStudio((cur) => ({ ...cur, busyAction: "save_preset", errorBanner: null }));
@@ -227,11 +229,17 @@ export function App() {
 
   const handleLaunchMission = useCallback(async () => {
     const snap = studioRef.current;
-    if (!snap.workspace) return;
+    if (!snap.workspace || !snap.goal.trim()) return;
+    if (snap.workspace.discovery_pending) {
+      setStudio(cur => cur.workspace === snap.workspace ? {
+        ...cur, busyAction: cur.busyAction === "wait_for_models" ? null : "wait_for_models", errorBanner: null,
+      } : cur);
+      return;
+    }
     const phaseBCheck = isWorkflowRunnable(snap.activeWorkflow);
     if (!phaseBCheck.runnable) {
       setStudio((cur) => ({
-        ...cur,
+        ...cur, busyAction: null,
         errorBanner: {
           code: "WORKFLOW_EXECUTION_UNSUPPORTED",
           message: phaseBCheck.reason ?? "当前工作流不可运行。",
@@ -243,15 +251,13 @@ export function App() {
     const launchStageModels = deriveStageModelsFromWorkflow(snap.activeWorkflow, snap.stageModels);
     const isRoutedOrGenerated = snap.workflowSource !== "manual";
     const useAutoTemplateRoute = !isRoutedOrGenerated && !snap.hasCustomWorkflowConfig;
-    const gateSource = snap.gateCommands.length === 0 ? "auto" : "manual";
     const res = await window.niceDesktop.launchMission({
       workspace_handle: snap.workspace.workspace_handle,
       goal: snap.goal,
       stage_models: launchStageModels,
       pause_after_plan_approved: snap.pauseAfterPlanApproved,
-      gate_commands: snap.gateCommands,
+      ...draftTestSettings(snap.gateCommands),
       gate_mode: snap.gateMode,
-      gate_source: gateSource,
       ...(useAutoTemplateRoute
         ? { auto_route_mode: "template" as const }
         : { workflow: snap.activeWorkflow }),
@@ -283,6 +289,12 @@ export function App() {
       );
     });
   }, []);
+
+  useEffect(() => {
+    if (studio.busyAction === "wait_for_models" && studio.workspace?.discovery_pending === false) {
+      void handleLaunchMission();
+    }
+  }, [studio.busyAction, studio.workspace, handleLaunchMission]);
 
   const handleSelectMission = useCallback(async (missionHandle: string) => {
     setStudio((cur) => ({ ...cur, selectedMissionHandle: missionHandle, pendingDialog: null, busyAction: "load_mission", errorBanner: null }));
@@ -366,13 +378,17 @@ export function App() {
           }
           onGoalChange={(goal) => {
             routeRequestSeqRef.current += 1;
+            setDraftOpen(true);
             setStudio((cur) => applyGoalChange(cur, goal));
           }}
           onPauseAfterPlanChange={(checked) => {
             routeRequestSeqRef.current += 1;
             setStudio((cur) => applyPauseAfterPlanChange(cur, checked));
           }}
-          onStrictGatesChange={(strict) => setStudio((cur) => ({ ...cur, gateMode: strict ? "strict_offline" : "local" }))}
+          onStrictGatesChange={(strict) => setStudio((cur) => ({
+            ...cur, busyAction: cur.busyAction === "wait_for_models" ? null : cur.busyAction,
+            gateMode: strict ? "strict_offline" : "local",
+          }))}
           onGateCommandsChange={(commands) => {
             routeRequestSeqRef.current += 1;
             setStudio((cur) => applyGateCommandsChange(cur, commands));
@@ -401,7 +417,7 @@ export function App() {
       {studio.pendingDialog && <ApprovalDialog
         key={studio.pendingDialog.approval.approval_handle}
         pending={studio.pendingDialog}
-        busy={studio.busyAction !== null}
+        busy={studio.busyAction !== null && studio.busyAction !== "generate_dag" && studio.busyAction !== "wait_for_models"}
         error={studio.errorBanner?.message}
         onApproveTool={(apr) => void handleResolveApproval(apr, "approve")}
         onDenyTool={(apr) => void handleResolveApproval(apr, "deny")}

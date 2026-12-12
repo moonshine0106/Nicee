@@ -245,7 +245,14 @@ def detect_candidate_gates(
                     detected_stack="python",
                 )
 
-        # Standard library unittest discover (zero external dependencies)
+        # Embedded Windows Python ignores PYTHONPATH and omits cwd even for -m.
+        # Add only the test child's worktree and avoid dirtying it with bytecode.
+        unittest_cmd = [py_exe, "-m", "unittest"]
+        if py_exe == sys.executable and sys.flags.isolated:
+            unittest_cmd = [
+                py_exe, "-B", "-c",
+                "import os,sys,unittest; sys.path.insert(0,os.getcwd()); unittest.main(module=None)",
+            ]
         commands: list[tuple[str, list[str]]] = []
         tests_dir_files = [f for f in py_test_files if f.startswith("tests/") or f.startswith("test/")]
         root_files = [f for f in py_test_files if "/" not in f]
@@ -268,12 +275,12 @@ def detect_candidate_gates(
             top_dir = "tests" if any(f.startswith("tests/") for f in tests_dir_files) else "test"
             pat = _pattern_for(tests_dir_files)
             commands.append(
-                ("auto-unittest", [py_exe, "-m", "unittest", "discover", "-s", top_dir, "-p", pat, "-v"])
+                ("auto-unittest", [*unittest_cmd, "discover", "-s", top_dir, "-p", pat, "-v"])
             )
         if root_files:
             pat = _pattern_for(root_files)
             commands.append(
-                ("auto-unittest-root", [py_exe, "-m", "unittest", "discover", "-s", ".", "-p", pat, "-v"])
+                ("auto-unittest-root", [*unittest_cmd, "discover", "-s", ".", "-p", pat, "-v"])
             )
         if not commands and other_dirs:
             first_dir = other_dirs[0]
@@ -281,7 +288,7 @@ def detect_candidate_gates(
             commands.append(
                 (
                     "auto-unittest",
-                    [py_exe, "-m", "unittest", "discover", "-s", first_dir, "-p", _pattern_for(dir_files), "-v"],
+                    [*unittest_cmd, "discover", "-s", first_dir, "-p", _pattern_for(dir_files), "-v"],
                 )
             )
         if commands:

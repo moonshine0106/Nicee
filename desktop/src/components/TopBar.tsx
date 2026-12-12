@@ -109,8 +109,8 @@ export function TopBar({ studio, onBindWorkspace, onRefreshModels }: TopBarProps
                 {id === "opencode" && s?.status === "auth_required" && <small>可在 OpenCode 中运行 /connect 配置已有账号。</small>}
               </div>;
             })}
-            <button type="button" className="btn-secondary" disabled={studio.busyAction !== null}
-              onClick={onRefreshModels}>{studio.busyAction === "discover_models" ? "扫描中…" : "重新扫描 CLI"}</button>
+            <button type="button" className="btn-secondary" disabled={studio.busyAction !== null || studio.workspace.discovery_pending}
+              onClick={onRefreshModels}>{studio.workspace.discovery_pending ? "扫描中…" : "重新扫描 CLI"}</button>
           </div>
         </details>}
         <ThemeSwitcher />

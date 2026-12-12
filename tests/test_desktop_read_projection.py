@@ -2,6 +2,7 @@
 
 from dataclasses import asdict, replace
 from io import BytesIO
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -24,6 +25,61 @@ def mission(mid, **changes):
 
 
 class DesktopReadProjectionTests(unittest.TestCase):
+    def test_mission_read_stays_consistent_during_another_workers_cancel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "nice.db"
+            reader = NiceStore(path)
+            writer = NiceStore(path)
+            try:
+                reader.create_workflow_run(mission("a"), WorkflowRunRecord("a", "{}", "snapshot"), [])
+                worker = WorkflowWorkerServer(in_stream=BytesIO(), out_stream=BytesIO(), enable_live_discovery=False)
+                worker._store = reader
+                get = reader.get_mission
+                def race(mid):
+                    before = get(mid)
+                    writer.cancel_workflow_run_if_active(mid, pause_reason="STOP", expected_generation=1)
+                    return before
+                with patch.object(worker, "_require_bound", return_value=(reader, None)), patch.object(
+                    reader, "get_mission", side_effect=race,
+                ):
+                    detail = worker._handle_request(1, "get_mission_detail", {"mission_id": "a"})
+                self.assertEqual(detail["summary"]["status"], "running")
+                self.assertEqual(detail["workflow_run"]["status"], "running")
+                self.assertEqual(reader.get_mission("a").status, "cancelled")
+            finally:
+                reader.close()
+                writer.close()
+
+    def test_large_approval_history_never_hides_the_current_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = NiceStore(Path(tmp) / "nice.db")
+            try:
+                store.create_workflow_run(mission("a"), WorkflowRunRecord("a", "{}", "snapshot"), [])
+                for i in range(128):
+                    store.create_approval(ApprovalRecord(
+                        str(i), "task", None, ApprovalType.COMMAND_EXEC, "low", "old",
+                        {"command": "x" * 8192}, mission_id="a", mission_generation=1, status=ApprovalStatus.APPROVED,
+                    ))
+                store.create_approval(ApprovalRecord(
+                    "current", "task", None, ApprovalType.COMMAND_EXEC, "low", "pending",
+                    {"command": "test"}, mission_id="a", mission_generation=1,
+                ))
+                worker = WorkflowWorkerServer(in_stream=BytesIO(), out_stream=BytesIO(), enable_live_discovery=False)
+                worker._store = store
+                worker._push_mission_snapshot("a")
+                state = json.loads(worker._control_outbox.get_nowait())
+                self.assertEqual(state.get("event"), "mission_state_changed", state.get("error"))
+                self.assertEqual(state["payload"]["detail"]["pending_approval"]["approval_id"], "current")
+                self.assertEqual(json.loads(worker._control_outbox.get_nowait())["event"], "approval_requested")
+                with patch.object(worker, "_require_bound", return_value=(store, None)):
+                    for method in ("get_mission_detail", "get_mission"):
+                        detail = worker._handle_request(1, method, {"mission_id": "a"})
+                        self.assertLess(len(json.dumps(detail, ensure_ascii=False).encode()), 1 << 20)
+                        self.assertEqual(detail["pending_approval"]["command_preview"], "test")
+                self.assertEqual(len(store.list_mission_approvals("a")), 129)
+            finally:
+                store.close()
+
     def test_model_speech_pages_use_only_scrubbed_text_and_fence_workspace_and_generation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

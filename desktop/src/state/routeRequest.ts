@@ -1,5 +1,5 @@
 import type { BridgeErrorPayload, NiceDesktopApi, WorkflowRoutePreviewDto } from "../shared/types";
-import { applyRoutePreviewLoaded, type MissionStudioState } from "./missionState";
+import { applyRoutePreviewLoaded, draftTestSettings, type MissionStudioState } from "./missionState";
 
 type RouteAction = "preview_route" | "generate_dag";
 type RouteApi = Pick<NiceDesktopApi, "previewWorkflowRoute" | "generateWorkflowDag">;
@@ -20,9 +20,9 @@ export async function runWorkflowRoute(
     goal: state.goal,
     allow_write: true,
     pause_after_plan_approved: state.pauseAfterPlanApproved,
-    gate_commands: state.gateCommands,
+    gate_commands: draftTestSettings(state.gateCommands).gate_commands,
   };
-  const gateSnapshot = JSON.stringify(request.gate_commands);
+  const gateSnapshot = JSON.stringify(state.gateCommands);
   const code = preview ? "ROUTE_PREVIEW_FAILED" : "PLANNER_GENERATION_FAILED";
   update((current) => ({ ...current, busyAction: action, errorBanner: null }));
   let route: WorkflowRoutePreviewDto | null | undefined;

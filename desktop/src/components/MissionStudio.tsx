@@ -8,7 +8,7 @@ import type {
   WorkflowGraphDto,
 } from "../shared/types";
 import { isWorkflowRunnable, validateWorkflowGraph } from "../shared/workflowGraph";
-import { FALLBACK_MODEL_CATALOG, type MissionStudioState } from "../state/missionState";
+import { modelOptions, type MissionStudioState } from "../state/missionState";
 import { collectMissionAttention, matchingAttentionDetail, resolveAttentionTarget, type AttentionItem, type AttentionTarget } from "../state/missionAttention";
 import { StudioNotice } from "./ui/StudioNotice";
 import { AttentionInbox } from "./studio/AttentionInbox";
@@ -74,14 +74,14 @@ export function MissionStudio({
   const baseId = useId();
   const [isEditingWorkflow, setIsEditingWorkflow] = useState(false);
 
-  const catalog =
-    studio.workspace?.models_catalog ?? FALLBACK_MODEL_CATALOG;
+  const catalog = useMemo(() => modelOptions(studio.workspace), [studio.workspace]);
 
   const activePreset = studio.presets.find((p) => p.preset_id === studio.selectedPresetId) ?? null;
   const activeMission = studio.activeMissionDetail?.summary.mission_handle === studio.selectedMissionHandle
     ? studio.activeMissionDetail : null;
   const composing = draftOpen || (!activeMission && studio.busyAction !== "load_mission");
   const isBusy = studio.busyAction !== null;
+  const controlsBusy = isBusy && studio.busyAction !== "generate_dag" && studio.busyAction !== "wait_for_models";
   const scroll = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -102,7 +102,7 @@ export function MissionStudio({
   }
 
   function openAttention(item: AttentionItem) {
-    if (isBusy || localRunBusy || studio.workspace?.workspace_handle !== item.workspace) return;
+    if (controlsBusy || localRunBusy || studio.workspace?.workspace_handle !== item.workspace) return;
     setDraftOpen(false);
     setRequested(item);
     setFocus(null);
@@ -111,7 +111,7 @@ export function MissionStudio({
   }
 
   useEffect(() => {
-    if (!requested || isBusy || localRunBusy) return;
+    if (!requested || controlsBusy || localRunBusy) return;
     setRequested(null);
     const target = resolveAttentionTarget(requested, studio, attention);
     if (!target) return;
@@ -120,7 +120,7 @@ export function MissionStudio({
     } else {
       setFocus({ item: requested, target });
     }
-  }, [requested, studio, attention, isBusy, localRunBusy, onOpenPendingDialog]);
+  }, [requested, studio, attention, controlsBusy, localRunBusy, onOpenPendingDialog]);
 
   const currentTarget = focus && activeMission &&
     focus.item.handle === studio.selectedMissionHandle &&
@@ -193,7 +193,7 @@ export function MissionStudio({
           setDraftOpen(false);
           return onSelectMission(handle);
         }}
-        attentionInbox={studio.workspace && <AttentionInbox items={attention} disabled={isBusy || localRunBusy} onOpen={openAttention} />}
+        attentionInbox={studio.workspace && <AttentionInbox items={attention} disabled={controlsBusy || localRunBusy} onOpen={openAttention} />}
       />
 
       <div ref={scroll} className={`studio-stage-scroll ${composing ? "is-home" : "is-running"}`}>
@@ -248,7 +248,7 @@ export function MissionStudio({
                   onLocalBusyChange={setLocalRunBusy}
                   catalog={catalog}
                   liveEvents={studio.liveEvents}
-                  isBusy={isBusy}
+                  isBusy={controlsBusy}
                   onRecoverMission={onRecoverMission}
                   onWorkflowDetailUpdated={onWorkflowDetailUpdated}
                   onWorkflowActionError={onWorkflowActionError}

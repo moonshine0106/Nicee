@@ -40,6 +40,7 @@ from nice.core.workflow_policy import (
     _parse_final_review_json,
     _profile_for_provider_and_model,
     _verify_fixed_sha_full_diff_read,
+    extract_single_json_object,
 )
 from nice.core.models import (
     MissionRecord,
@@ -269,8 +270,8 @@ def candidate_review_warnings(
         "same_provider_review": review.reviewer_provider in candidate_review_contributors(cand),
         "diff_truncated": bool(receipt and receipt.diff_truncated and not (
             receipt.full_diff_reviewed and review.full_diff_reviewed
-            and receipt.review_run_id.startswith("wfrev_full_")
-            and review.reviewer_provider == Provider.CODEX.value
+            and ((receipt.review_run_id.startswith("wfrev_full_") and review.reviewer_provider == Provider.CODEX.value)
+                 or receipt.review_run_id.startswith("wfrev_parts_"))
         )),
     }
 
@@ -1247,6 +1248,30 @@ CandidateReviewExecutor = Callable[
 ]
 
 
+def _split_review_diff(text: str, limit: int = 160_000) -> list[str]:
+    """Keep file boundaries where possible. Concatenation reproduces the exact committed diff."""
+    parts = []
+    start = 0
+    while len(text) - start > limit:
+        end = start + limit
+        cut = text.rfind("\ndiff --git ", start + limit // 2, end)
+        if cut < 0:
+            cut = text.rfind("\n", start + limit // 2, end)
+        stop = cut + 1 if cut >= 0 else end
+        parts.append(text[start:stop])
+        start = stop
+    parts.append(text[start:])
+    return parts
+
+
+def review_timeout_s(reasoning: str, diff_chars: int, *, retry: bool = False,
+                     base: float = DEFAULT_TURN_TIMEOUT_S) -> float:
+    """Allow more time for deeper reasoning and larger diffs, capped at 15 minutes by default."""
+    extra = 180 if reasoning in ("high", "xhigh") else 0
+    extra += min(240, (diff_chars // 20_000) * 60)
+    return base + extra + (180 if retry else 0)
+
+
 async def run_candidate_review(
     store: NiceStore,
     mission: MissionRecord,
@@ -1265,6 +1290,7 @@ async def run_candidate_review(
     approval_handler: Callable[[AdapterApprovalRequest], Awaitable[AdapterApprovalDecision]] | None = None,
     budget_manager: BudgetManager | None = None,
     timeout_s: float = DEFAULT_TURN_TIMEOUT_S,
+    timeout_retry: bool = False,
 ) -> WorkflowCandidateReviewRecord:
     """Review a fixed SHA range read-only; persist independently verifiable coverage and reviewer identity."""
     cand = store.get_workflow_candidate(candidate_id)
@@ -1321,11 +1347,21 @@ async def run_candidate_review(
         compute_commit_diff, repo_root, cand.target_base_commit_sha, cand.candidate_head_sha
     )
     allow_partial = diff_bundle.diff_truncated and reviewer_provider == manual_provider
-    if diff_bundle.diff_truncated and reviewer_provider != Provider.CODEX.value and not allow_partial:
-        raise MissionError(
-            "TRUNCATED_DIFF_UNVERIFIABLE_BY_PROVIDER",
-            "当前改动 diff 超出内联审阅上限，请在审阅模型中选择 Codex（例如 gpt-6.2-sol）以执行完整固定 SHA 审阅。",
+    segmented = diff_bundle.diff_truncated and reviewer_provider != Provider.CODEX.value and not allow_partial
+    parts = [diff_bundle.unified_diff]
+    if segmented:
+        if review_executor is not None or not diff_bundle.diff_complete:
+            raise MissionError("FORMAL_REVIEW_REQUIRED", "需要支持逐段审阅的只读适配器。")
+        complete = await asyncio.to_thread(
+            compute_commit_diff, repo_root, cand.target_base_commit_sha, cand.candidate_head_sha,
+            max_diff_chars=diff_bundle.diff_total_chars,
         )
+        text = complete.unified_diff
+        if (complete.diff_truncated or not complete.diff_complete or len(text) != diff_bundle.diff_total_chars
+                or diff_bundle.diff_sha256 != cand.diff_sha256
+                or hashlib.sha256(text.encode("utf-8")).hexdigest() != diff_bundle.diff_sha256):
+            raise MissionError("FORMAL_REVIEW_REQUIRED", "完整差异与候选摘要不一致。")
+        parts = _split_review_diff(text)
 
     binding_sha = compute_candidate_binding_snapshot_sha256(
         mission_id=mission.mission_id,
@@ -1354,382 +1390,413 @@ async def run_candidate_review(
         base_commit_sha=cand.target_base_commit_sha,
     )
 
-    turn_events: list[AdapterEvent] = []
-    reservation = None
-    reservation_dispatched = False
-    rev_generation = int(mission.owner_generation)
+    first_attempt = len(store.list_workflow_candidate_reviews(cand.candidate_id)) + 1
 
-    def _mark_review_dispatched() -> None:
-        nonlocal reservation_dispatched
-        if reservation_dispatched:
-            return
-        if "project_policy_id" in json.loads(wf_run.snapshot_json):
-            ok, reason = store.consume_project_dispatch(
-                mission.mission_id, rev_generation, reservation.reservation_id if reservation else None,
-            )
-            if not ok:
-                raise MissionError(reason, f"Project policy rejected review dispatch: {reason}")
-            reservation_dispatched = True
-            return
-        if budget_manager is None or reservation is None:
-            return
-        ok_disp, disp_reason = budget_manager.mark_dispatched(
-            reservation.reservation_id, rev_generation
-        )
-        if not ok_disp:
-            raise MissionError(
-                "STALE_MISSION_GENERATION" if disp_reason == "STALE_MISSION_GENERATION" else "BUDGET_DISPATCH_REJECTED",
-                f"Cannot dispatch candidate review reservation `{reservation.reservation_id}`: {disp_reason}",
-            )
-        reservation_dispatched = True
+    async def review_turn(part_no: int, part: str, part_sha: str) -> tuple[str, dict[str, Any], list[AdapterEvent]]:
+        turn_events: list[AdapterEvent] = []
+        reservation = None
+        reservation_dispatched = False
+        rev_generation = int(mission.owner_generation)
 
-    if budget_manager is not None:
-        existing_reviews_count = len(store.list_workflow_candidate_reviews(cand.candidate_id))
-        rev_scope_key = make_budget_scope_key("candidate_review", candidate_id=cand.candidate_id)
-        existing_res_attempts = [
-            r.attempt_no
-            for r in store.list_budget_reservations(mission.mission_id)
-            if r.scope_key == rev_scope_key and r.owner_generation == rev_generation
-        ]
-        res_attempt_no = max(
-            existing_reviews_count + 1,
-            (max(existing_res_attempts) + 1) if existing_res_attempts else 1,
-        )
-        budget_decision = budget_manager.try_reserve(
-            mission_id=mission.mission_id,
-            owner_generation=rev_generation,
-            scope_kind="candidate_review",
-            node_id=cand.node_id,
-            candidate_id=cand.candidate_id,
-            attempt_no=res_attempt_no,
-            provider=reviewer_provider,
-            native_model=reviewer_model,
-            is_final_review=True,
-            eligible_review_providers=eligible,
-            diff_truncated_requires_codex=diff_bundle.diff_truncated and not allow_partial,
-        )
-        # P1-2: Formal candidate review shares the same controlled refresh path when Codex quota/cooldown elapsed
-        if (
-            not budget_decision.allowed
-            and budget_decision.requires_quota_refresh
-            and capabilities.supports_quota_probe
-            and review_executor is None
-        ):
-            refresh_started_at = utc_now_iso()
-            covered_cd_ids, max_covered_cd_until = store.list_active_provider_cooldown_ids(
-                reviewer_provider,
-                account_id=(budget_decision.snapshot.account_id if budget_decision.snapshot is not None else None) or None,
-                limit_id=(budget_decision.snapshot.limit_id if budget_decision.snapshot is not None else None) or None,
-            )
-            ref_adapter = create_adapter(prov_enum, cwd=Path(cand.worktree_path).resolve(), custom_argv=argv)
-            try:
-                ref_snaps = await ref_adapter.read_rate_limits(timeout_s=5.0)
-                for s in ref_snaps:
-                    store.record_provider_quota_snapshot(s)
-            except Exception:
-                ref_snaps = []
-            finally:
-                try:
-                    await ref_adapter.close(grace_s=0.3)
-                except Exception:
-                    pass
-            ok_ref, _, matched_snap = budget_manager.verify_quota_refresh(
-                budget_decision.snapshot,
-                ref_snaps,
-                is_final_review=True,
-            )
-            if ok_ref and matched_snap is not None:
-                if covered_cd_ids:
-                    store.clear_provider_cooldown(
-                        reviewer_provider,
-                        snapshot_ids=covered_cd_ids,
-                        observed_at_or_before=refresh_started_at,
-                        max_cooldown_until=max_covered_cd_until,
-                        account_id=matched_snap.account_id or None,
-                        limit_id=matched_snap.limit_id or None,
-                    )
-                budget_decision = budget_manager.try_reserve(
-                    mission_id=mission.mission_id,
-                    owner_generation=rev_generation,
-                    scope_kind="candidate_review",
-                    node_id=cand.node_id,
-                    candidate_id=cand.candidate_id,
-                    attempt_no=res_attempt_no,
-                    provider=reviewer_provider,
-                    native_model=reviewer_model,
-                    is_final_review=True,
-                    eligible_review_providers=eligible,
-                    diff_truncated_requires_codex=diff_bundle.diff_truncated and not allow_partial,
+        def _mark_review_dispatched() -> None:
+            nonlocal reservation_dispatched
+            if reservation_dispatched:
+                return
+            if "project_policy_id" in json.loads(wf_run.snapshot_json):
+                ok, reason = store.consume_project_dispatch(
+                    mission.mission_id, rev_generation, reservation.reservation_id if reservation else None,
                 )
-        if not budget_decision.allowed:
-            err_code = (
-                "STALE_MISSION_GENERATION"
-                if budget_decision.reason_code == "STALE_MISSION_GENERATION"
-                else (budget_decision.pause_reason or PAUSE_REASON_QUOTA_EXHAUSTED)
+                if not ok:
+                    raise MissionError(reason, f"Project policy rejected review dispatch: {reason}")
+                reservation_dispatched = True
+                return
+            if budget_manager is None or reservation is None:
+                return
+            ok_disp, disp_reason = budget_manager.mark_dispatched(
+                reservation.reservation_id, rev_generation
             )
-            raise MissionError(
-                err_code,
-                budget_decision.message or f"Candidate review blocked by budget policy ({budget_decision.reason_code}).",
-                details=budget_decision.to_dict(),
-            )
-        reservation = budget_decision.reservation
+            if not ok_disp:
+                raise MissionError(
+                    "STALE_MISSION_GENERATION" if disp_reason == "STALE_MISSION_GENERATION" else "BUDGET_DISPATCH_REJECTED",
+                    f"Cannot dispatch candidate review reservation `{reservation.reservation_id}`: {disp_reason}",
+                )
+            reservation_dispatched = True
 
-    try:
-        if review_executor is not None:
-            _mark_review_dispatched()
-            raw_out = await review_executor(
-                mission,
-                cand,
-                diff_bundle,
-                target_sha_at_review,
-                reviewer_provider,
-                reviewer_model,
+        if budget_manager is not None:
+            existing_reviews_count = len(store.list_workflow_candidate_reviews(cand.candidate_id))
+            rev_scope_key = make_budget_scope_key("candidate_review", candidate_id=cand.candidate_id)
+            existing_res_attempts = [
+                r.attempt_no
+                for r in store.list_budget_reservations(mission.mission_id)
+                if r.scope_key == rev_scope_key and r.owner_generation == rev_generation
+            ]
+            res_attempt_no = max(
+                existing_reviews_count + 1,
+                (max(existing_res_attempts) + 1) if existing_res_attempts else 1,
             )
-            raw_text = str(raw_out.get("output_text") or json.dumps(raw_out, ensure_ascii=False))
-            parsed = _parse_final_review_json(
-                raw_text,
-                expected_base_sha=cand.target_base_commit_sha,
-                expected_head_sha=cand.candidate_head_sha,
+            budget_decision = budget_manager.try_reserve(
+                mission_id=mission.mission_id,
+                owner_generation=rev_generation,
+                scope_kind="candidate_review",
+                node_id=cand.node_id,
+                candidate_id=cand.candidate_id,
+                attempt_no=res_attempt_no,
+                provider=reviewer_provider,
+                native_model=reviewer_model,
+                is_final_review=True,
+                eligible_review_providers=eligible,
+                diff_truncated_requires_codex=diff_bundle.diff_truncated and not (allow_partial or segmented),
             )
-        else:
-            def _record_review_quota_snapshots(snapshots: list[ProviderQuotaSnapshotRecord]) -> None:
-                for snap in snapshots:
+            # P1-2: Formal candidate review shares the same controlled refresh path when Codex quota/cooldown elapsed
+            if (
+                not budget_decision.allowed
+                and budget_decision.requires_quota_refresh
+                and capabilities.supports_quota_probe
+                and review_executor is None
+            ):
+                refresh_started_at = utc_now_iso()
+                covered_cd_ids, max_covered_cd_until = store.list_active_provider_cooldown_ids(
+                    reviewer_provider,
+                    account_id=(budget_decision.snapshot.account_id if budget_decision.snapshot is not None else None) or None,
+                    limit_id=(budget_decision.snapshot.limit_id if budget_decision.snapshot is not None else None) or None,
+                )
+                ref_adapter = create_adapter(prov_enum, cwd=Path(cand.worktree_path).resolve(), custom_argv=argv)
+                try:
+                    ref_snaps = await ref_adapter.read_rate_limits(timeout_s=5.0)
+                    for s in ref_snaps:
+                        store.record_provider_quota_snapshot(s)
+                except Exception:
+                    ref_snaps = []
+                finally:
                     try:
-                        store.record_provider_quota_snapshot(snap)
+                        await ref_adapter.close(grace_s=0.3)
                     except Exception:
                         pass
-
-            def _persist_review_telemetry(
-                *,
-                native_session_id: str,
-                turn_res: TurnResult | None = None,
-                rpc_error: RpcError | None = None,
-            ) -> None:
-                try:
-                    norm = (turn_res.normalized_usage if turn_res is not None else None) or {}
-                    if turn_res is not None:
-                        obs = str(norm.get("observation") or ObservationKind.UNKNOWN.value)
-                        rate_limited = bool(turn_res.rate_limited)
-                        err_cat = str(turn_res.error_code or "")
-                        if not err_cat and turn_res.error:
-                            rl_flag, cat, _ = classify_provider_error(message=turn_res.error)
-                            rate_limited = rate_limited or rl_flag
-                            err_cat = cat
-                        dur = float(turn_res.duration_s)
-                        native_turn_id = str(turn_res.native_turn_id or "")
-                    elif rpc_error is not None:
-                        obs = ObservationKind.UNKNOWN.value
-                        rate_limited, err_cat, _ = classify_provider_error(
-                            message=rpc_error.rpc_message,
-                            rpc_code=rpc_error.code,
-                            data=rpc_error.data,
-                        )
-                        dur = 0.0
-                        native_turn_id = ""
-                    else:
-                        return
-                    rev_attempt_no = len(store.list_workflow_candidate_reviews(cand.candidate_id)) + 1
-                    store.upsert_node_telemetry(
-                        NodeTelemetryRecord(
-                            id=f"tel_{uuid.uuid4().hex[:16]}",
-                            mission_id=mission.mission_id,
-                            owner_generation=int(mission.owner_generation),
-                            scope_kind="candidate_review",
-                            node_id=cand.node_id,
-                            candidate_id=cand.candidate_id,
-                            attempt_no=rev_attempt_no,
-                            provider=reviewer_provider,
-                            native_model=reviewer_model,
-                            reasoning_level=reasoning_level,
-                            native_session_id=native_session_id,
-                            native_turn_id=native_turn_id,
-                            duration_s=round(dur, 3),
-                            usage_observation=obs,
-                            input_tokens=norm.get("input_tokens"),
-                            cached_input_tokens=norm.get("cached_input_tokens"),
-                            cache_write_tokens=norm.get("cache_write_tokens"),
-                            output_tokens=norm.get("output_tokens"),
-                            reasoning_tokens=norm.get("reasoning_tokens"),
-                            total_tokens=norm.get("total_tokens"),
-                            context_window=norm.get("context_window"),
-                            estimation_basis=str(norm.get("estimation_basis") or ""),
-                            rate_limited=rate_limited,
-                            error_category=err_cat,
-                        )
-                    )
-                except Exception:
-                    pass
-
-            wt_path = Path(cand.worktree_path).resolve()
-            adapter = create_adapter(
-                prov_enum, cwd=wt_path, custom_argv=argv, on_rate_limits_updated=_record_review_quota_snapshots,
-            )
-            prompt = (
-                f"Perform READ-ONLY code review for workflow candidate {cand.candidate_id}.\n"
-                f"Mission Goal: {mission.goal}\n"
-                f"Base: {cand.target_base_commit_sha}\nHead: {cand.candidate_head_sha}\n"
-                f"Target `{mission.target_branch}` HEAD: {target_sha_at_review}\n"
-                f"Complete diff SHA-256: {diff_bundle.diff_sha256}\n"
-                f"Diff truncated: {diff_bundle.diff_truncated}\n"
-                + (
-                    (
-                        "Inline diff was truncated. Before returning REVIEW_PASS, you MUST run the exact read-only command:\n"
-                        f"`git --no-pager diff --no-color --no-ext-diff --no-textconv {cand.target_base_commit_sha} {cand.candidate_head_sha}`\n"
-                        "(do not pipe, filter, or truncate the output) to inspect the complete diff.\n"
-                        "Partial inline diff preview:\n"
-                    )
-                    if (diff_bundle.diff_truncated and reviewer_provider == Provider.CODEX.value)
-                    else (
-                        "Partial inline diff (human confirmation required unless full fixed-SHA read is proven):\n"
-                        if diff_bundle.diff_truncated else "Diff:\n"
-                    )
-                ) + diff_bundle.unified_diff + "\n"
-                + ("For a partial-only pass, set full_diff_reviewed to false.\n" if allow_partial else "")
-                + 'Respond ONLY with JSON: {"verdict":"REVIEW_PASS|REVIEW_FAIL|REVIEW_BLOCK","approved":true,"blocking_issues":[],"reviewed_base_sha":"...","reviewed_head_sha":"...","full_diff_reviewed":true}'
-            )
-
-            async def _on_ev(ev: AdapterEvent) -> None:
-                turn_events.append(ev)
-
-            async def _on_apr(req: AdapterApprovalRequest) -> AdapterApprovalDecision:
-                if approval_handler is not None:
-                    return await approval_handler(req)
-                raw_cmd = req.command or ""
-                if not raw_cmd and isinstance(req.raw_params, dict):
-                    pc = req.raw_params.get("command")
-                    if isinstance(pc, list):
-                        raw_cmd = " ".join(str(x) for x in pc)
-                    elif isinstance(pc, str):
-                        raw_cmd = pc
-                if (
-                    req.category == "command_execution"
-                    and raw_cmd
-                    and _is_exact_full_git_diff_command(
-                        raw_cmd,
-                        base_sha=cand.target_base_commit_sha,
-                        head_sha=cand.candidate_head_sha,
-                    )
-                ):
-                    return AdapterApprovalDecision(
-                        approved=True,
-                        reason="Auto-approved exact read-only fixed-SHA git diff for truncated candidate review.",
-                        decided_by="candidate_review_readonly_diff",
-                    )
-                return AdapterApprovalDecision(approved=False, reason="Read-only candidate review forbids side-effect approval")
-
-            handle = None
-            try:
-                open_kwargs: dict[str, Any] = {
-                    "cwd": wt_path,
-                    "model_profile": profile,
-                    "session_id": None,
-                    "reasoning_level": reasoning_level,
-                    "permission_mode": PermissionMode.READ_ONLY,
-                    "stage_policy": policy,
-                    "require_protocol_evidence": prov_enum in (Provider.CODEX, Provider.ANTIGRAVITY),
-                }
-                if prov_enum == Provider.ANTIGRAVITY:
-                    open_kwargs["expected_repo_root"] = repo_root
-                if prov_enum == Provider.CODEX and diff_bundle.diff_truncated:
-                    open_kwargs["readonly_git_diff_range"] = (
-                        cand.target_base_commit_sha,
-                        cand.candidate_head_sha,
-                    )
-                handle = await adapter.open_session(**open_kwargs)
-                if capabilities.supports_quota_probe:
-                    fresh_snaps: list[ProviderQuotaSnapshotRecord] = []
-                    try:
-                        fresh_snaps = await adapter.read_rate_limits(timeout_s=5.0)
-                    except Exception:
-                        fresh_snaps = []
-                    if budget_manager is not None and fresh_snaps:
-                        recheck = budget_manager.check_fresh_quota_admission(
-                            reviewer_provider, fresh_snaps, is_final_review=True
-                        )
-                        if not recheck.allowed:
-                            raise MissionError(
-                                recheck.pause_reason or PAUSE_REASON_QUOTA_EXHAUSTED,
-                                recheck.message or f"Codex pre-turn quota check rejected review ({recheck.reason_code}).",
-                                details=recheck.to_dict(),
-                            )
-                try:
-                    turn_res = await adapter.run_turn(
-                        handle,
-                        prompt,
-                        on_event=_on_ev,
-                        on_approval=_on_apr,
-                        on_before_rpc_send=_mark_review_dispatched,
-                        timeout_s=timeout_s,
-                    )
-                except RpcError as rpc_exc:
-                    _persist_review_telemetry(
-                        native_session_id=handle.native_session_id if handle is not None else "",
-                        rpc_error=rpc_exc,
-                    )
-                    if budget_manager is not None:
-                        rl_flag, err_cat, retry_after_s = classify_provider_error(
-                            message=rpc_exc.rpc_message,
-                            rpc_code=rpc_exc.code,
-                            data=rpc_exc.data,
-                        )
-                        if rl_flag:
-                            delay_s = budget_manager.compute_backoff_delay_s(
-                                retry_index=0, retry_after_s=retry_after_s
-                            )
-                            budget_manager.record_rate_limit_cooldown(
-                                reviewer_provider,
-                                cooldown_until_epoch_s=time.time() + delay_s,
-                                error_category=err_cat,
-                                raw_message=rpc_exc.rpc_message,
-                            )
-                    raise
-                _persist_review_telemetry(
-                    native_session_id=handle.native_session_id,
-                    turn_res=turn_res,
+                ok_ref, _, matched_snap = budget_manager.verify_quota_refresh(
+                    budget_decision.snapshot,
+                    ref_snaps,
+                    is_final_review=True,
                 )
-                if turn_res.rate_limited and budget_manager is not None:
-                    _, err_cat, retry_after_s = classify_provider_error(
-                        error_code=turn_res.error_code,
-                        message=turn_res.error,
+                if ok_ref and matched_snap is not None:
+                    if covered_cd_ids:
+                        store.clear_provider_cooldown(
+                            reviewer_provider,
+                            snapshot_ids=covered_cd_ids,
+                            observed_at_or_before=refresh_started_at,
+                            max_cooldown_until=max_covered_cd_until,
+                            account_id=matched_snap.account_id or None,
+                            limit_id=matched_snap.limit_id or None,
+                        )
+                    budget_decision = budget_manager.try_reserve(
+                        mission_id=mission.mission_id,
+                        owner_generation=rev_generation,
+                        scope_kind="candidate_review",
+                        node_id=cand.node_id,
+                        candidate_id=cand.candidate_id,
+                        attempt_no=res_attempt_no,
+                        provider=reviewer_provider,
+                        native_model=reviewer_model,
+                        is_final_review=True,
+                        eligible_review_providers=eligible,
+                        diff_truncated_requires_codex=diff_bundle.diff_truncated and not (allow_partial or segmented),
                     )
-                    delay_s = budget_manager.compute_backoff_delay_s(
-                        retry_index=0, retry_after_s=retry_after_s
-                    )
-                    budget_manager.record_rate_limit_cooldown(
-                        reviewer_provider,
-                        cooldown_until_epoch_s=time.time() + delay_s,
-                        error_category=turn_res.error_code or err_cat,
-                        raw_message=turn_res.error or "",
-                    )
-                if turn_res.status != "completed" or turn_res.output_incomplete or turn_res.error:
-                    raise MissionError(
-                        "INCOMPLETE_REVIEW_TURN",
-                        f"Candidate review turn incomplete: {turn_res.error or turn_res.status}",
-                    )
-                raw_text = turn_res.text
+            if not budget_decision.allowed:
+                err_code = (
+                    "STALE_MISSION_GENERATION"
+                    if budget_decision.reason_code == "STALE_MISSION_GENERATION"
+                    else (budget_decision.pause_reason or PAUSE_REASON_QUOTA_EXHAUSTED)
+                )
+                raise MissionError(
+                    err_code,
+                    budget_decision.message or f"Candidate review blocked by budget policy ({budget_decision.reason_code}).",
+                    details=budget_decision.to_dict(),
+                )
+            reservation = budget_decision.reservation
+
+        try:
+            if review_executor is not None:
+                _mark_review_dispatched()
+                raw_out = await review_executor(
+                    mission,
+                    cand,
+                    diff_bundle,
+                    target_sha_at_review,
+                    reviewer_provider,
+                    reviewer_model,
+                )
+                raw_text = str(raw_out.get("output_text") or json.dumps(raw_out, ensure_ascii=False))
                 parsed = _parse_final_review_json(
                     raw_text,
                     expected_base_sha=cand.target_base_commit_sha,
                     expected_head_sha=cand.candidate_head_sha,
                 )
-            finally:
+            else:
+                def _record_review_quota_snapshots(snapshots: list[ProviderQuotaSnapshotRecord]) -> None:
+                    for snap in snapshots:
+                        try:
+                            store.record_provider_quota_snapshot(snap)
+                        except Exception:
+                            pass
+
+                def _persist_review_telemetry(
+                    *,
+                    native_session_id: str,
+                    turn_res: TurnResult | None = None,
+                    rpc_error: RpcError | None = None,
+                ) -> None:
+                    try:
+                        norm = (turn_res.normalized_usage if turn_res is not None else None) or {}
+                        if turn_res is not None:
+                            obs = str(norm.get("observation") or ObservationKind.UNKNOWN.value)
+                            rate_limited = bool(turn_res.rate_limited)
+                            err_cat = str(turn_res.error_code or "")
+                            if not err_cat and turn_res.error:
+                                rl_flag, cat, _ = classify_provider_error(message=turn_res.error)
+                                rate_limited = rate_limited or rl_flag
+                                err_cat = cat
+                            dur = float(turn_res.duration_s)
+                            native_turn_id = str(turn_res.native_turn_id or "")
+                        elif rpc_error is not None:
+                            obs = ObservationKind.UNKNOWN.value
+                            rate_limited, err_cat, _ = classify_provider_error(
+                                message=rpc_error.rpc_message,
+                                rpc_code=rpc_error.code,
+                                data=rpc_error.data,
+                            )
+                            dur = 0.0
+                            native_turn_id = ""
+                        else:
+                            return
+                        rev_attempt_no = reservation.attempt_no if reservation else first_attempt + part_no - 1
+                        store.upsert_node_telemetry(
+                            NodeTelemetryRecord(
+                                id=f"tel_{uuid.uuid4().hex[:16]}",
+                                mission_id=mission.mission_id,
+                                owner_generation=int(mission.owner_generation),
+                                scope_kind="candidate_review",
+                                node_id=cand.node_id,
+                                candidate_id=cand.candidate_id,
+                                attempt_no=rev_attempt_no,
+                                provider=reviewer_provider,
+                                native_model=reviewer_model,
+                                reasoning_level=reasoning_level,
+                                native_session_id=native_session_id,
+                                native_turn_id=native_turn_id,
+                                duration_s=round(dur, 3),
+                                usage_observation=obs,
+                                input_tokens=norm.get("input_tokens"),
+                                cached_input_tokens=norm.get("cached_input_tokens"),
+                                cache_write_tokens=norm.get("cache_write_tokens"),
+                                output_tokens=norm.get("output_tokens"),
+                                reasoning_tokens=norm.get("reasoning_tokens"),
+                                total_tokens=norm.get("total_tokens"),
+                                context_window=norm.get("context_window"),
+                                estimation_basis=str(norm.get("estimation_basis") or ""),
+                                rate_limited=rate_limited,
+                                error_category=err_cat,
+                            )
+                        )
+                    except Exception:
+                        pass
+
+                wt_path = Path(cand.worktree_path).resolve()
+                adapter = create_adapter(
+                    prov_enum, cwd=wt_path, custom_argv=argv, on_rate_limits_updated=_record_review_quota_snapshots,
+                )
+                if segmented:
+                    prompt = (
+                        f"Read-only code review of candidate {cand.candidate_id}. Goal: {mission.goal}\n"
+                        f"Base: {cand.target_base_commit_sha}\nHead: {cand.candidate_head_sha}\n"
+                        f"Part {part_no}/{len(parts)}. Part SHA-256: {part_sha}\n"
+                        "Review this entire part. For this reply full_diff_reviewed refers only to this part. "
+                        "Check related code in the worktree where needed. Respond with JSON only, echo both commits "
+                        "and the part digest.\n"
+                        '{"verdict":"REVIEW_PASS|REVIEW_FAIL|REVIEW_BLOCK","approved":true,"blocking_issues":[],'
+                        '"reviewed_base_sha":"...","reviewed_head_sha":"...","part_sha256":"...","full_diff_reviewed":true}\n'
+                        f"Diff part:\n{part}"
+                    )
+                else:
+                    prompt = (
+                        f"Perform READ-ONLY code review for workflow candidate {cand.candidate_id}.\n"
+                        f"Mission Goal: {mission.goal}\n"
+                        f"Base: {cand.target_base_commit_sha}\nHead: {cand.candidate_head_sha}\n"
+                        f"Target `{mission.target_branch}` HEAD: {target_sha_at_review}\n"
+                        f"Complete diff SHA-256: {diff_bundle.diff_sha256}\n"
+                        f"Diff truncated: {diff_bundle.diff_truncated}\n"
+                        + (
+                            (
+                                "Inline diff was truncated. Before returning REVIEW_PASS, you MUST run the exact read-only command:\n"
+                                f"`git --no-pager diff --no-color --no-ext-diff --no-textconv {cand.target_base_commit_sha} {cand.candidate_head_sha}`\n"
+                                "(do not pipe, filter, or truncate the output) to inspect the complete diff.\n"
+                                "Partial inline diff preview:\n"
+                            )
+                            if (diff_bundle.diff_truncated and reviewer_provider == Provider.CODEX.value)
+                            else (
+                                "Partial inline diff (human confirmation required unless full fixed-SHA read is proven):\n"
+                                if diff_bundle.diff_truncated else "Diff:\n"
+                            )
+                        ) + diff_bundle.unified_diff + "\n"
+                        + ("For a partial-only pass, set full_diff_reviewed to false.\n" if allow_partial else "")
+                        + 'Respond ONLY with JSON: {"verdict":"REVIEW_PASS|REVIEW_FAIL|REVIEW_BLOCK","approved":true,"blocking_issues":[],"reviewed_base_sha":"...","reviewed_head_sha":"...","full_diff_reviewed":true}'
+                    )
+
+                async def _on_ev(ev: AdapterEvent) -> None:
+                    turn_events.append(ev)
+
+                async def _on_apr(req: AdapterApprovalRequest) -> AdapterApprovalDecision:
+                    if approval_handler is not None:
+                        return await approval_handler(req)
+                    raw_cmd = req.command or ""
+                    if not raw_cmd and isinstance(req.raw_params, dict):
+                        pc = req.raw_params.get("command")
+                        if isinstance(pc, list):
+                            raw_cmd = " ".join(str(x) for x in pc)
+                        elif isinstance(pc, str):
+                            raw_cmd = pc
+                    if (
+                        req.category == "command_execution"
+                        and raw_cmd
+                        and _is_exact_full_git_diff_command(
+                            raw_cmd,
+                            base_sha=cand.target_base_commit_sha,
+                            head_sha=cand.candidate_head_sha,
+                        )
+                    ):
+                        return AdapterApprovalDecision(
+                            approved=True,
+                            reason="Auto-approved exact read-only fixed-SHA git diff for truncated candidate review.",
+                            decided_by="candidate_review_readonly_diff",
+                        )
+                    return AdapterApprovalDecision(approved=False, reason="Read-only candidate review forbids side-effect approval")
+
+                handle = None
                 try:
-                    await adapter.close(grace_s=0.3)
+                    open_kwargs: dict[str, Any] = {
+                        "cwd": wt_path,
+                        "model_profile": profile,
+                        "session_id": None,
+                        "reasoning_level": reasoning_level,
+                        "permission_mode": PermissionMode.READ_ONLY,
+                        "stage_policy": policy,
+                        "require_protocol_evidence": prov_enum in (Provider.CODEX, Provider.ANTIGRAVITY),
+                    }
+                    if prov_enum == Provider.ANTIGRAVITY:
+                        open_kwargs["expected_repo_root"] = repo_root
+                    if prov_enum == Provider.CODEX and diff_bundle.diff_truncated:
+                        open_kwargs["readonly_git_diff_range"] = (
+                            cand.target_base_commit_sha,
+                            cand.candidate_head_sha,
+                        )
+                    handle = await adapter.open_session(**open_kwargs)
+                    if capabilities.supports_quota_probe:
+                        fresh_snaps: list[ProviderQuotaSnapshotRecord] = []
+                        try:
+                            fresh_snaps = await adapter.read_rate_limits(timeout_s=5.0)
+                        except Exception:
+                            fresh_snaps = []
+                        if budget_manager is not None and fresh_snaps:
+                            recheck = budget_manager.check_fresh_quota_admission(
+                                reviewer_provider, fresh_snaps, is_final_review=True
+                            )
+                            if not recheck.allowed:
+                                raise MissionError(
+                                    recheck.pause_reason or PAUSE_REASON_QUOTA_EXHAUSTED,
+                                    recheck.message or f"Codex pre-turn quota check rejected review ({recheck.reason_code}).",
+                                    details=recheck.to_dict(),
+                                )
+                    try:
+                        turn_res = await adapter.run_turn(
+                            handle,
+                            prompt,
+                            on_event=_on_ev,
+                            on_approval=_on_apr,
+                            on_before_rpc_send=_mark_review_dispatched,
+                            timeout_s=review_timeout_s(
+                                reasoning_level, diff_bundle.diff_total_chars, retry=timeout_retry, base=timeout_s,
+                            ),
+                        )
+                    except RpcError as rpc_exc:
+                        _persist_review_telemetry(
+                            native_session_id=handle.native_session_id if handle is not None else "",
+                            rpc_error=rpc_exc,
+                        )
+                        if budget_manager is not None:
+                            rl_flag, err_cat, retry_after_s = classify_provider_error(
+                                message=rpc_exc.rpc_message,
+                                rpc_code=rpc_exc.code,
+                                data=rpc_exc.data,
+                            )
+                            if rl_flag:
+                                delay_s = budget_manager.compute_backoff_delay_s(
+                                    retry_index=0, retry_after_s=retry_after_s
+                                )
+                                budget_manager.record_rate_limit_cooldown(
+                                    reviewer_provider,
+                                    cooldown_until_epoch_s=time.time() + delay_s,
+                                    error_category=err_cat,
+                                    raw_message=rpc_exc.rpc_message,
+                                )
+                        raise
+                    _persist_review_telemetry(
+                        native_session_id=handle.native_session_id,
+                        turn_res=turn_res,
+                    )
+                    if turn_res.rate_limited and budget_manager is not None:
+                        _, err_cat, retry_after_s = classify_provider_error(
+                            error_code=turn_res.error_code,
+                            message=turn_res.error,
+                        )
+                        delay_s = budget_manager.compute_backoff_delay_s(
+                            retry_index=0, retry_after_s=retry_after_s
+                        )
+                        budget_manager.record_rate_limit_cooldown(
+                            reviewer_provider,
+                            cooldown_until_epoch_s=time.time() + delay_s,
+                            error_category=turn_res.error_code or err_cat,
+                            raw_message=turn_res.error or "",
+                        )
+                    if turn_res.status != "completed" or turn_res.output_incomplete or turn_res.error:
+                        raise MissionError(
+                            "INCOMPLETE_REVIEW_TURN",
+                            f"Candidate review turn incomplete: {turn_res.error or turn_res.status}",
+                        )
+                    raw_text = turn_res.text
+                    parsed = _parse_final_review_json(
+                        raw_text,
+                        expected_base_sha=cand.target_base_commit_sha,
+                        expected_head_sha=cand.candidate_head_sha,
+                    )
+                finally:
+                    try:
+                        await adapter.close(grace_s=0.3)
+                    except Exception:
+                        pass
+        finally:
+            if budget_manager is not None and reservation is not None:
+                try:
+                    if reservation_dispatched:
+                        budget_manager.settle(reservation.reservation_id, rev_generation)
+                    else:
+                        budget_manager.refund_if_undispatched(reservation.reservation_id, rev_generation)
                 except Exception:
                     pass
-    finally:
-        if budget_manager is not None and reservation is not None:
-            try:
-                if reservation_dispatched:
-                    budget_manager.settle(reservation.reservation_id, rev_generation)
-                else:
-                    budget_manager.refund_if_undispatched(reservation.reservation_id, rev_generation)
-            except Exception:
-                pass
+
+        return raw_text, parsed, turn_events
+
+    part_digests = []
+    for index, part in enumerate(parts, 1):
+        digest = hashlib.sha256(part.encode("utf-8")).hexdigest()
+        raw_text, parsed, turn_events = await review_turn(index, part, digest)
+        if not parsed["approved"]:
+            break
+        if segmented:
+            if not parsed["full_diff_reviewed"] or extract_single_json_object(raw_text).get("part_sha256") != digest:
+                raise MissionError("FORMAL_REVIEW_REQUIRED", f"第 {index} 段审阅未确认完整内容或摘要不匹配。")
+            part_digests.append(digest)
 
     full_reviewed = bool(parsed["approved"] and parsed["full_diff_reviewed"])
     if parsed["approved"] and diff_bundle.diff_truncated:
-        proven = False
+        proven = segmented and len(part_digests) == len(parts)
         if reviewer_provider == Provider.CODEX.value and review_executor is None:
             proven, proof_reason = _verify_fixed_sha_full_diff_read(turn_events, diff_bundle=diff_bundle)
             if not proven and not allow_partial:
@@ -1742,6 +1809,8 @@ async def run_candidate_review(
         "needs_human" if parsed["verdict"] == "REVIEW_BLOCK" else "changes_requested"
     )
     review_prefix = ("wfrev_full_" if full_reviewed else "wfrev_partial_") if diff_bundle.diff_truncated else "wfrev_"
+    if segmented and full_reviewed:
+        review_prefix = "wfrev_parts_"
     receipt_id = f"rcpt_{uuid.uuid4().hex[:12]}"
     task_id = f"wfc_{cand.candidate_id}"
 
@@ -1784,6 +1853,7 @@ async def run_candidate_review(
         reviewer_spec_json=json.dumps({
             **policy.to_dict(), "same_provider_review": reviewer_provider in contributing,
             "diff_truncated": diff_bundle.diff_truncated and not full_reviewed,
+            **({"part_sha256": part_digests, "part_count": len(parts)} if segmented else {}),
         }, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
         verdict=verdict_norm,
         full_diff_reviewed=full_reviewed,

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, nativeTheme, protocol } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, nativeTheme, protocol, shell } from "electron";
 import fs from "node:fs";
 import path from "node:path";
 import type {
@@ -434,6 +434,7 @@ function registerIpcHandlers(themeFile: string): void {
     const rpc = await client.request<Omit<BoundWorkspaceInfo, "workspace_handle">>("bind_workspace", {
       repo_path: chosenPath,
       create_project: createProject,
+      defer_discovery: true,
       workspace_handle: workflowRegistry.reserveWorkspaceHandle(chosenPath),
     });
     if (!rpc.ok || !rpc.result) {
@@ -446,6 +447,17 @@ function registerIpcHandlers(themeFile: string): void {
     return { cancelled: false, workspace };
   });
 
+  ipcMain.handle("nice:open-workspace", async (event, handle: unknown) => {
+    requireAuthorizedSender(event);
+    const root = workflowRegistry.getWorkspaceRoot(handle);
+    if (!root) return { ok: false, error: { code: "UNKNOWN_HANDLE", message: "请重新选择项目目录。" } };
+    try {
+      if ((await fs.promises.stat(root)).isDirectory() && !(await shell.openPath(root))) return { ok: true };
+    } catch {
+      // The project may have moved since the task was saved.
+    }
+    return { ok: false, error: { code: "OPEN_WORKSPACE_FAILED", message: "无法打开工作目录，请检查项目是否已移动。" } };
+  });
   ipcMain.handle("nice:discover-models", async (event, handle: unknown) => {
     requireAuthorizedSender(event);
     const repo = workflowRegistry.getWorkspaceRoot(handle);
@@ -548,6 +560,7 @@ function registerIpcHandlers(themeFile: string): void {
           allow_write: validated.allow_write,
           pause_after_plan_approved: validated.pause_after_plan_approved,
           gate_commands: validated.gate_commands,
+          gate_source: validated.gate_commands.length === 0 ? "auto" : "manual",
         },
       );
       if (!rpc.ok || !rpc.result?.route) {
@@ -1096,26 +1109,13 @@ function registerIpcHandlers(themeFile: string): void {
     }
     const snap = verified.snapshot;
     const confirmed = await confirmNativeDialogMessageBox({
-      title: "Nice Mission Studio — 候选分支双 SHA 合并授权",
-      message: `确认将候选 ${snap.candidate_id} 原子合并到 ${snap.target_ref}？`,
+      title: "确认合并",
+      message: `将「${verified.mission.summary.goal.slice(0, 72)}」合并到 ${snap.target_ref.replace(/^refs\/heads\//, "")}？`,
       detail: [
-        `任务: ${snap.mission_id} (gen=${snap.owner_generation})`,
-        `候选 ID: ${snap.candidate_id}`,
-        ...(snap.same_provider_review ? ["⚠ 单 Provider 同源审阅，并非独立终审。"] : []),
-        ...(snap.diff_truncated ? ["⚠ 只审阅了部分 diff。"] : []),
-        ...(snap.same_provider_review || snap.diff_truncated
-          ? ["仅限人工合并。若尚未查看完整 Diff，可取消并回到候选面板分段查看。"] : []),
-        `收据 ID: ${snap.receipt_id}`,
-        `绑定快照 SHA: ${snap.binding_snapshot_sha256}`,
-        ...(snap.workflow_snapshot_sha256 ? [`冻结工作流 SHA: ${snap.workflow_snapshot_sha256}`] : []),
-        ...(snap.plan_output_sha256 ? [`规划产物 SHA: ${snap.plan_output_sha256}`] : []),
-        `目标基线 Commit: ${snap.target_base_commit_sha}`,
-        `候选分支: ${snap.candidate_ref}`,
-        `候选提交 SHA: ${snap.reviewed_candidate_sha}`,
-        `目标分支: ${snap.target_ref}`,
-        `目标旧 HEAD SHA: ${snap.old_target_sha}`,
-        `Diff SHA-256: ${snap.diff_sha256}`,
-        `门禁收据哈希: ${snap.gate_receipt_ids_sha256}`,
+        `候选分支 ${snap.candidate_ref.replace(/^refs\/heads\//, "")}`,
+        `提交 ${snap.old_target_sha.slice(0, 10)} → ${snap.reviewed_candidate_sha.slice(0, 10)}`,
+        ...(snap.same_provider_review ? ["写入与审阅来自同一提供商。"] : []),
+        ...(snap.diff_truncated ? ["仅审阅了部分改动，请先核对完整差异。"] : []),
       ].join("\n"),
       confirmLabel: "批准并原子合并",
       cancelLabel: "取消",

@@ -173,6 +173,7 @@ export interface ModelDiscoveryDto {
 }
 
 export interface BoundWorkspaceInfo {
+  discovery_pending?: boolean;
   providers_status?: ProviderStatusDto[];
   gate_environment?: GateEnvironmentDto;
   workspace_handle: string;
@@ -848,6 +849,7 @@ export interface NiceDesktopApi {
 
   // Mission Studio APIs
   selectWorkspaceDialog: (mode?: "open" | "create") => Promise<SelectWorkspaceOutcome>;
+  openWorkspace: (workspaceHandle: string) => Promise<{ ok: boolean; error?: BridgeErrorPayload }>;
   discoverModels: (workspaceHandle: string) => Promise<{ ok: boolean; discovery?: ModelDiscoveryDto; error?: BridgeErrorPayload }>;
   listPresets: () => Promise<MissionPreset[]>;
   savePreset: (req: SavePresetRequest) => Promise<{ ok: boolean; preset?: MissionPreset; error?: BridgeErrorPayload }>;

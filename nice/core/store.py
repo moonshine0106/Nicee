@@ -1032,6 +1032,19 @@ class NiceStore:
         with self._lock:
             self._conn.close()
 
+    @contextmanager
+    def read_snapshot(self):
+        """Read related records at one WAL snapshot without taking a write lock."""
+        with self._lock:
+            if self._conn.in_transaction:
+                yield
+                return
+            self._conn.execute("BEGIN")
+            try:
+                yield
+            finally:
+                self._conn.rollback()
+
     def _begin_immediate(self) -> None:
         self._conn.execute("BEGIN IMMEDIATE")
 
@@ -2083,7 +2096,9 @@ class NiceStore:
 
         self.run_in_immediate_transaction(_revoke)
 
-    def revoke_pending_mission_approvals(self, mission_id: str, reason: str) -> int:
+    def revoke_pending_mission_approvals(
+        self, mission_id: str, reason: str, *, expected_generation: int | None = None,
+    ) -> int:
         now = utc_now_iso()
         with self._lock:
             self._begin_immediate()
@@ -2096,14 +2111,29 @@ class NiceStore:
                                           THEN COALESCE(decided_by, 'cancellation_guard') ELSE decided_by END,
                         decided_at = COALESCE(decided_at, :now)
                     WHERE mission_id = :mission_id AND (status = 'pending' OR dispatch_state = 'approved_decided')
+                      AND (:gen IS NULL OR (mission_generation = :gen AND EXISTS (
+                        SELECT 1 FROM missions WHERE mission_id = :mission_id AND owner_generation = :gen
+                      )))
                     """,
-                    {"status": ApprovalStatus.CANCELLED.value, "reason": reason[:500], "now": now, "mission_id": mission_id},
+                    {"status": ApprovalStatus.CANCELLED.value, "reason": reason[:500], "now": now,
+                     "mission_id": mission_id, "gen": expected_generation},
                 )
                 self._conn.execute("COMMIT")
                 return cur.rowcount
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    def list_mission_prompt_records(self, mission_id: str, generation: int) -> list[ApprovalRecord]:
+        """Exclude decided tool calls and previous owners from desktop updates."""
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT * FROM approvals WHERE mission_id = ? AND mission_generation = ?
+                   AND (status IN ('pending','timeout','expired')
+                        OR (status = 'cancelled' AND decided_by = 'cancellation_guard'))
+                   ORDER BY created_at DESC, rowid DESC""", (mission_id, generation),
+            ).fetchall()
+            return [self._row_to_approval(r) for r in rows]
 
     def list_mission_approvals(self, mission_id: str, *, pending_only: bool = False) -> list[ApprovalRecord]:
         with self._lock:
@@ -2412,6 +2442,7 @@ class NiceStore:
         only_if_statuses: Iterable[str] | None = None,
         checkpoint_generation: int | None = None,
         expected_generation: int | None = None,
+        retry_node: WorkflowNodeRunRecord | None = None,
         **updates: Any,
     ) -> int:
         def _serialize_input_sources(raw_val: Any, *, max_json_chars: int = 200_000) -> str:
@@ -2608,6 +2639,13 @@ class NiceStore:
                     f"UPDATE workflow_node_runs SET {', '.join(fields)} WHERE {where}",
                     vals,
                 )
+                # A crash must not leave a failed attempt without its scheduled retry.
+                if retry_node is not None and cur.rowcount:
+                    if (retry_node.mission_id, retry_node.node_id, retry_node.attempt_no) != (
+                        mission_id, node_id, attempt_no + 1,
+                    ):
+                        raise ValueError("Retry must be the next attempt of the same workflow node.")
+                    self._insert_workflow_node_run_locked(retry_node)
                 self._conn.execute("COMMIT")
                 return cur.rowcount
             except Exception:
@@ -2903,11 +2941,16 @@ class NiceStore:
         with self._lock:
             self._begin_immediate()
             try:
-                if expected_generation is not None and not self._workflow_action_allowed_locked(
-                    mission_id, expected_generation
-                ):
-                    self._conn.execute("ROLLBACK")
-                    return ("stale_generation", 0)
+                if expected_generation is not None:
+                    owner = self._conn.execute(
+                        "SELECT owner_generation, pause_reason FROM missions WHERE mission_id = ?", (mission_id,)
+                    ).fetchone()
+                    if owner is None or owner["owner_generation"] != expected_generation:
+                        self._conn.execute("ROLLBACK")
+                        return ("stale_generation", 0)
+                    if owner["pause_reason"] == "OWNER_TREE_EXIT_UNPROVEN":
+                        self._conn.execute("ROLLBACK")
+                        return ("owner_unconfirmed", 0)
                 if checkpoint is not None:
                     node_id, attempt_no, generation = checkpoint
                     if (
@@ -3678,10 +3721,91 @@ class NiceStore:
                     """,
                     (now, candidate_id),
                 )
+                self._complete_merged_review_locked(approval_id)
                 self._conn.execute("COMMIT")
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    def reconcile_merged_reviews(self, mission_id: str | None = None) -> int:
+        """Backfill manual merges saved before the final review also closed the workflow."""
+        with self._lock, self._conn:
+            self._begin_immediate()
+            rows = self._conn.execute(
+                """SELECT a.approval_id FROM workflow_merge_authorizations a
+                   JOIN workflow_runs w USING (mission_id)
+                   WHERE a.status = 'merged' AND w.status = 'failed'
+                     AND (? IS NULL OR a.mission_id = ?)""", (mission_id, mission_id),
+            ).fetchall()
+            return sum(self._complete_merged_review_locked(r["approval_id"]) for r in rows)
+
+    def _complete_merged_review_locked(self, approval_id: str) -> bool:
+        # Only the approved review actually used for the landed commit can supersede a failed review.
+        row = self._conn.execute(
+            """SELECT a.mission_id, a.candidate_id, a.reviewed_candidate_sha, a.receipt_id,
+                      a.updated_at AS merged_at, a.merged_commit_sha, w.status AS run_status, w.snapshot_json,
+                      r.reviewer_provider, r.reviewer_model, r.reviewer_spec_json, r.created_at AS reviewed_at
+               FROM workflow_merge_authorizations a
+               JOIN workflow_candidates c USING (mission_id, candidate_id)
+               JOIN workflow_candidate_reviews r USING (mission_id, candidate_id, receipt_id)
+               JOIN workflow_runs w USING (mission_id)
+               JOIN missions m USING (mission_id)
+               WHERE a.approval_id = ? AND a.status = 'merged' AND a.merged_commit_sha <> ''
+                 AND a.owner_generation = m.owner_generation AND c.status = 'merged'
+                 AND c.candidate_head_sha = a.reviewed_candidate_sha
+                 AND r.candidate_head_sha = a.reviewed_candidate_sha AND r.binding_snapshot_sha256 = a.binding_snapshot_sha256
+                 AND r.status = 'valid' AND r.verdict = 'approved' AND r.full_diff_reviewed = 1
+                 AND m.status = w.status AND (
+                     (m.status = 'failed' AND m.pause_reason = 'WORKFLOW_NODE_FAILED')
+                     OR (m.status = 'paused_for_human' AND m.pause_reason = 'REVIEW_TIMEOUT')
+                 )""",
+            (approval_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        mid = row["mission_id"]
+        latest = self.list_latest_workflow_node_runs(mid)
+        unfinished = [n for n in latest if n.status != "completed"]
+        if len(unfinished) != 1:
+            return False
+        node = unfinished[0]
+        if row["run_status"] == "paused_for_human":
+            if node.status != "awaiting_human" or node.error_code != "REVIEW_TIMEOUT":
+                return False
+        elif node.status != "failed":
+            return False
+        if (node.kind != "review" or node.candidate_id != row["candidate_id"]
+                or node.candidate_head_sha != row["reviewed_candidate_sha"]
+                or not node.ended_at or node.ended_at > row["reviewed_at"]):
+            return False
+        try:
+            graph = json.loads(row["snapshot_json"])["workflow"]
+            specs = {n["node_id"]: n for n in graph["nodes"]}
+            if (set(specs) != {n.node_id for n in latest}
+                    or specs[node.node_id].get("review_target") != "candidate_diff"
+                    or any(e["source_node_id"] == node.node_id for e in graph["edges"])):
+                return False
+            reasoning = json.loads(row["reviewer_spec_json"]).get("reasoning_level") or ""
+        except (KeyError, ValueError, TypeError, AttributeError):
+            return False
+
+        # Keep the original error visible in history and attribute the retry to the actual reviewer.
+        result = {"receipt_id": row["receipt_id"], "candidate_id": node.candidate_id,
+                  "reviewed_head_sha": node.candidate_head_sha, "approved": True, "full_diff_reviewed": True,
+                  "merged_commit_sha": row["merged_commit_sha"], "verdict": "REVIEW_PASS"}
+        self._insert_workflow_node_run_locked(WorkflowNodeRunRecord(
+            id=f"wnr_{uuid.uuid4().hex[:12]}", mission_id=mid, node_id=node.node_id, kind=node.kind,
+            title=node.title, attempt_no=node.attempt_no + 1, status="completed", review_verdict="approved",
+            provider=row["reviewer_provider"], native_model=row["reviewer_model"], reasoning_level=reasoning,
+            target_base_commit_sha=node.target_base_commit_sha, candidate_id=node.candidate_id,
+            candidate_head_sha=node.candidate_head_sha, input_sources_json=node.input_sources_json,
+            ended_at=row["reviewed_at"], output_text="手动复审通过，已合并。", output_json=json.dumps(result),
+        ))
+        self._conn.execute("UPDATE workflow_runs SET status='completed', updated_at=? WHERE mission_id=?",
+                           (row["merged_at"], mid))
+        self._conn.execute("UPDATE missions SET status='completed', pause_reason='', updated_at=? WHERE mission_id=?",
+                           (row["merged_at"], mid))
+        return True
 
     @staticmethod
     def _row_to_workflow_run(r: sqlite3.Row) -> WorkflowRunRecord:

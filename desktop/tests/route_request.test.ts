@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { BoundWorkspaceInfo, GenerateWorkflowDagResult, PreviewWorkflowRouteResult, WorkflowRoutePreviewDto } from "../src/shared/types";
-import { applyGoalChange, createInitialMissionState, type MissionStudioState } from "../src/state/missionState";
+import { applyGoalChange, applyGateCommandsChange, applyWorkspaceBound, createInitialMissionState, draftTestSettings, finishModelScan, type MissionStudioState } from "../src/state/missionState";
 import { runWorkflowRoute } from "../src/state/routeRequest";
 
 function deferred<T>() {
@@ -40,6 +40,48 @@ function fixture() {
   return { get state() { return state; }, update, sequence, preview, secondPreview, generated, calls, route,
     run: (mode: "preview_route" | "generate_dag") => runWorkflowRoute(mode, api, state, sequence, update) };
 }
+
+test("blank test rows keep auto detection and manual commands stay with their repository", () => {
+  const auto = { gate_source: "auto", gate_commands: [] };
+  assert.deepEqual(draftTestSettings(createInitialMissionState().gateCommands), auto);
+  assert.deepEqual(draftTestSettings([[""], ["  ", ""]]), auto);
+  const original = fixture().state;
+  const manual = { gate_source: "manual", gate_commands: [["check", ""]] };
+  assert.deepEqual(draftTestSettings([[""], ...original.gateCommands]), manual);
+  assert.deepEqual(draftTestSettings([["", "--test"]]).gate_commands, [["", "--test"]]);
+  const reset = applyGateCommandsChange({ ...original, hasCustomWorkflowConfig: true }, []);
+  assert.deepEqual(draftTestSettings(reset.gateCommands), auto);
+  assert.equal(reset.activeWorkflow, original.activeWorkflow);
+  const rebound = { ...original.workspace!, workspace_handle: "ws-B" };
+  assert.deepEqual(draftTestSettings(applyWorkspaceBound(original, rebound).gateCommands), manual);
+  const switched = applyWorkspaceBound(original, { ...rebound, repo_common_dir_sha256: "c".repeat(64) });
+  assert.deepEqual(draftTestSettings(switched.gateCommands), auto);
+});
+
+test("a queued launch survives a successful scan only for the unchanged workspace and draft", () => {
+  const original = fixture().state;
+  const workspace = { ...original.workspace!, discovery_pending: true };
+  const queued = { ...original, workspace, busyAction: "wait_for_models" };
+  const discovery = { models_catalog: [{ provider: "codex" as const, native_model: "gpt-6.2-sol",
+    supported_reasoning_levels: ["high"], available: true }], providers_status: [] };
+  const finish = (state: MissionStudioState) => finishModelScan(state, workspace, true, { ok: true, discovery });
+  const ready = finish(queued);
+  assert.equal(ready.busyAction, "wait_for_models");
+  assert.equal(ready.workspace?.discovery_pending, false);
+  assert.equal(ready.workspace?.models_catalog.length, 1);
+  assert.equal(finish({ ...queued, busyAction: null }).busyAction, null);
+  assert.equal(finish(applyGoalChange(queued, "other")).busyAction, null);
+  assert.equal(finish(applyGateCommandsChange(queued, [])).busyAction, null);
+  const rebound = applyWorkspaceBound(queued, { ...workspace });
+  assert.equal(finish(rebound), rebound);
+  assert.equal(rebound.busyAction, null);
+  for (const result of [null, { ok: true, discovery: { models_catalog: [], providers_status: [] } }]) {
+    const failed = finishModelScan(queued, workspace, true, result);
+    assert.equal(failed.busyAction, null);
+    assert.ok(failed.errorBanner);
+    assert.equal(failed.goal, queued.goal);
+  }
+});
 
 test("late preview errors cannot clear a newer generation request; both use their own RPC", async () => {
   const f = fixture();

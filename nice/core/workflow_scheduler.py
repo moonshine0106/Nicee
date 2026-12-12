@@ -114,6 +114,7 @@ from nice.core.workflow_candidates import (
     require_workflow_candidate_file_changes,
     resolve_upstream_candidates_for_write_node,
     run_candidate_gates,
+    review_timeout_s,
     run_candidate_review,
     verify_candidate_l2_evidence,
     workflow_gate_source,
@@ -820,6 +821,7 @@ class WorkflowDagScheduler:
             "workflow_source": str(workflow_source or "manual"),
             "gate_mode": "strict_offline" if bound_policy and bound_policy.auto_merge_local else gate_mode,
             "gate_source": eff_gate_source,
+            "auto_delivery": workflow_source in ("auto_route", "generated"),
             "mock_mode": bool(mock_mode),
             "enforce_generated_policy": bool(strict_policy),
             "planning_risk_level": "high" if policy_val.is_high_risk else "low",
@@ -947,6 +949,7 @@ class WorkflowDagScheduler:
         mission_id: str,
         *,
         reason: str = "WORKER_SHUTDOWN_PAUSED",
+        expected_generation: int | None = None,
     ) -> dict[str, Any]:
         """Suspend an active DAG on worker/window close without cancelling write nodes."""
         with self.io_lock:
@@ -963,6 +966,8 @@ class WorkflowDagScheduler:
         wf_run = self.store.get_workflow_run(mission_id)
         if mission is None or wf_run is None:
             return {"suspended": False, "reason": "WORKFLOW_RUN_NOT_FOUND"}
+        if expected_generation is not None and mission.owner_generation != expected_generation:
+            return {"suspended": False, "reason": "STALE_MISSION_GENERATION"}
         if wf_run.status in ("completed", "cancelled", "failed"):
             return {"suspended": False, "reason": "ALREADY_TERMINAL", "status": wf_run.status}
 
@@ -977,19 +982,19 @@ class WorkflowDagScheduler:
             spec = node_by_id.get(nr.node_id)
             if spec is not None and spec.kind == "execute" and spec.execution_mode == "modify_code":
                 if nr.worktree_path:
-                    res_state = self._reconcile_interrupted_write_node_locked(mission, wf_run, spec, nr)
+                    res_state = self._reconcile_interrupted_write_node_locked(mission, wf_run, spec, nr, expected_generation=mission.owner_generation)
                     if res_state == "paused_unknown":
                         paused_unknown_nodes.append(nr.node_id)
                 else:
                     self.store.update_workflow_node_run(
                         mission_id,
                         nr.node_id,
-                        attempt_no=nr.attempt_no,
+                        attempt_no=nr.attempt_no, expected_generation=mission.owner_generation,
                         only_if_statuses=("running",),
                         status="paused_unknown",
                         error_code="WRITE_NODE_OUTCOME_UNKNOWN",
                         error_message="写入节点在工作进程关闭时中断（尚未保存工作树路径），请选择清理重试或中止。",
-                        conflict_info_json={"probe_state": "worktree_missing", "available_actions": ["retry_clean", "abort"]},
+                        conflict_info_json=self._missing_worktree_info(nr),
                         ended_at=utc_now_iso(),
                     )
                     paused_unknown_nodes.append(nr.node_id)
@@ -997,7 +1002,7 @@ class WorkflowDagScheduler:
                 self.store.update_workflow_node_run(
                     mission_id,
                     nr.node_id,
-                    attempt_no=nr.attempt_no,
+                    attempt_no=nr.attempt_no, expected_generation=mission.owner_generation,
                     only_if_statuses=("running",),
                     status="ready",
                     started_at=None,
@@ -1008,7 +1013,7 @@ class WorkflowDagScheduler:
             mission_id,
             "paused_for_human",
             pause_reason=pause_reason,
-            only_if_non_terminal=True,
+            only_if_non_terminal=True, expected_generation=mission.owner_generation,
         )
         if updated_wf > 0:
             self._emit_event(
@@ -1106,8 +1111,10 @@ class WorkflowDagScheduler:
         input_sources: list[dict[str, Any]],
         cwd: Path,
         *,
+        attempt_no: int,
         on_before_dispatch: Callable[[], None] | None = None,
         resume_session_id: str | None = None,
+        turn_timeout_s: float | None = None,
     ) -> WorkflowNodeExecutionResult:
         is_write_node = node.kind == "execute" and node.execution_mode == "modify_code"
         repo_root = Path(mission.repo_root).resolve()
@@ -1137,6 +1144,9 @@ class WorkflowDagScheduler:
             base_commit_sha=mission.base_commit_sha,
         )
         wf_for_prompt = self.store.get_workflow_run(mission.mission_id)
+        frozen = json.loads(wf_for_prompt.snapshot_json) if wf_for_prompt else {}
+        policy_id = frozen.get("project_policy_id")
+        repo_hash = compute_repo_common_dir_sha256(mission.repo_common_dir, is_common_dir=True) if policy_id else None
         eff_prompt_gate_source = workflow_gate_source(wf_for_prompt) if wf_for_prompt is not None else "manual"
         prompt = _build_node_prompt(
             mission,
@@ -1209,19 +1219,6 @@ class WorkflowDagScheduler:
                     if asyncio.iscoroutine(res):
                         await res
 
-            wf_for_apr = self.store.get_workflow_run(mission.mission_id)
-            pol_id_apr: str | None = None
-            pol_ver_apr: str | None = None
-            if wf_for_apr is not None:
-                try:
-                    snap_apr = json.loads(wf_for_apr.snapshot_json or "{}")
-                    if isinstance(snap_apr, dict):
-                        pol_id_apr = snap_apr.get("project_policy_id") or None
-                        pol_ver_apr = snap_apr.get("project_policy_version_sha256") or None
-                except Exception:
-                    pol_id_apr = None
-                    pol_ver_apr = None
-            repo_sha_apr = compute_repo_common_dir_sha256(mission.repo_common_dir, is_common_dir=True)
             decision = await self.approval_broker.handle_mission_request(
                 mission_id=mission.mission_id,
                 mission_generation=launch_generation,
@@ -1231,7 +1228,7 @@ class WorkflowDagScheduler:
                 authorized_workspace=cwd,
                 read_only_enforce=(not is_write_node),
                 acp_stage3_guard=(is_write_node and capabilities.protocol == "acp"),
-                auto_allow_worktree_commands=(is_write_node and not pol_id_apr),
+                auto_allow_worktree_commands=(is_write_node and not policy_id),
                 forbidden_roots=self.store.sensitive_paths() if hasattr(self.store, "sensitive_paths") else (),
                 declared_protected_paths=declared_protected,
                 on_approval_created=_notify_apr if self._on_approval_created is not None else None,
@@ -1240,9 +1237,9 @@ class WorkflowDagScheduler:
                     or not self._workflow_execution_owned(mission.mission_id, launch_generation)
                 ),
                 defer_dispatch_commit=True,
-                project_policy_id=pol_id_apr,
-                project_policy_version_sha256=pol_ver_apr,
-                repo_common_dir_sha256=repo_sha_apr,
+                project_policy_id=policy_id,
+                project_policy_version_sha256=frozen.get("project_policy_version_sha256"),
+                repo_common_dir_sha256=repo_hash,
                 target_branch=mission.target_branch,
                 extra_payload={
                     "workflow_is_dag": True,
@@ -1259,8 +1256,6 @@ class WorkflowDagScheduler:
             return decision
 
         handle = None
-        latest_nr = self.store.get_workflow_node_run(mission.mission_id, node.node_id)
-        attempt_no = int(latest_nr.attempt_no) if latest_nr is not None else 1
         try:
             open_kwargs: dict[str, Any] = {
                 "cwd": cwd,
@@ -1349,7 +1344,7 @@ class WorkflowDagScheduler:
                     on_event=_on_event,
                     on_approval=_on_approval,
                     on_before_rpc_send=on_before_dispatch,
-                    timeout_s=self.node_timeout_s,
+                    timeout_s=self.node_timeout_s if turn_timeout_s is None else turn_timeout_s,
                 )
             except RpcError as rpc_exc:
                 self._persist_dag_node_telemetry(
@@ -1459,11 +1454,11 @@ class WorkflowDagScheduler:
                 return nr.error_code or "NODE_AWAITING_HUMAN"
         return ""
 
-    def _signed_delivery_candidate(
+    def _delivery_candidate(
         self, mission_id: str, graph: WorkflowGraphSnapshot, write_nodes: set[str],
         latest_nodes: dict[str, WorkflowNodeRunRecord],
     ) -> WorkflowCandidateRecord | None:
-        """Only the current terminal write may stand for the signed workflow's delivery."""
+        """Only the current terminal write may stand for the workflow's delivery."""
         terminal_writes = {
             nid for nid in write_nodes
             if not (write_nodes & set(compute_downstream_nodes(graph, nid)))
@@ -1501,6 +1496,125 @@ class WorkflowDagScheduler:
                 return "MERGE_LANDED_NEEDS_SYNC"
         return "POLICY_AUTO_MERGE_NOT_DELIVERED"
 
+    @staticmethod
+    def _auto_delivery_enabled(frozen: dict[str, Any]) -> bool:
+        # Older tasks stored only the gate source.
+        return frozen.get("auto_delivery", frozen.get("gate_source") == "auto") is True
+
+    def _try_auto_delivery(
+        self, mission_id: str, generation: int, graph: WorkflowGraphSnapshot,
+        write_nodes: set[str], frozen: dict[str, Any],
+    ) -> bool:
+        """Return True when delivery needs attention and completion must wait."""
+        policy_id = frozen.get("project_policy_id")
+        version = frozen.get("project_policy_version_sha256")
+        if not write_nodes:
+            return False
+        if policy_id:
+            if not version or not frozen.get("project_policy_auto_merge_local"):
+                return False
+        elif not self._auto_delivery_enabled(frozen):
+            return False
+
+        latest = {n.node_id: n for n in self.store.list_latest_workflow_node_runs(mission_id)}
+        if any(n.node_id not in latest or latest[n.node_id].status != "completed" for n in graph.nodes):
+            return False  # The atomic completion check handles incomplete nodes.
+        candidate = self._delivery_candidate(mission_id, graph, write_nodes, latest)
+        if policy_id:
+            reason = self._try_policy_delivery(mission_id, generation, candidate, str(policy_id), str(version))
+            event = "workflow_policy_auto_merge_blocked"
+            context = {"policy_id": str(policy_id)}
+        elif candidate is not None and candidate.status == "ready_to_merge":
+            reason, detail = self._land_reviewed_candidate(mission_id, generation, candidate)
+            event = "workflow_auto_merge_skipped"
+            context = {"detail": detail}
+        else:
+            return False
+
+        if not reason:
+            return False
+        if self.store.update_workflow_run_status(
+            mission_id, "paused_for_human", pause_reason=reason, only_if_non_terminal=True,
+            expected_generation=generation,
+        ):
+            self._emit_event(
+                mission_id, event,
+                {**context, "candidate_id": candidate.candidate_id if candidate else None, "reason": reason},
+                node_id=candidate.node_id if candidate else None,
+            )
+        return True
+
+    def _try_policy_delivery(
+        self, mission_id: str, generation: int, candidate: WorkflowCandidateRecord | None,
+        policy_id: str, version: str,
+    ) -> str:
+        if candidate is None:
+            return "POLICY_AUTO_MERGE_NO_UNIQUE_DELIVERABLE"
+        try:
+            reason = self._signed_delivery_pause_reason(candidate)
+            if reason != "POLICY_AUTO_MERGE_NOT_DELIVERED" or candidate.status != "ready_to_merge":
+                return reason
+            result = self.merge_service.execute_policy_auto_merge(
+                mission_id, candidate.candidate_id, policy_id=policy_id,
+                policy_version_sha256=version, owner_generation=generation,
+            )
+            if result.worktree_sync_status == "needs_human_sync":
+                return "MERGE_LANDED_NEEDS_SYNC"
+            if result.status == "merged":
+                merged = self.store.get_workflow_candidate(candidate.candidate_id)
+                if merged is not None:
+                    return self._signed_delivery_pause_reason(merged)
+            return reason
+        except Exception as exc:
+            return getattr(exc, "code", None) or "POLICY_AUTO_MERGE_BLOCKED"
+
+    def _land_reviewed_candidate(
+        self, mission_id: str, generation: int, candidate: WorkflowCandidateRecord,
+    ) -> tuple[str, str]:
+        """Use existing receipts for the default route. No extra agent turns."""
+        try:
+            if json.loads(candidate.protected_paths_touched_json or "[]"):
+                return "AUTO_MERGE_NEEDS_HUMAN", "protected_paths_touched"
+            pre = self.merge_service.validate_candidate_merge_preconditions(
+                mission_id,
+                candidate.candidate_id,
+                expected_generation=generation,
+            )
+            if pre.get("same_provider_review"):
+                return "AUTO_MERGE_NEEDS_HUMAN", "same_provider_review"
+            if pre.get("diff_truncated"):
+                return "AUTO_MERGE_NEEDS_HUMAN", "diff_truncated"
+            review_ev = pre["review_evidence"]
+            mission_end = pre["mission"]
+            merge_res = self.merge_service.execute_candidate_merge(
+                mission_id,
+                candidate.candidate_id,
+                approval_id=f"wma_auto_{uuid.uuid4().hex[:10]}",
+                owner_generation=generation,
+                expected_receipt_id=review_ev.receipt_id,
+                expected_binding_snapshot_sha256=pre["binding_snapshot_sha256"],
+                expected_target_base_commit_sha=candidate.target_base_commit_sha,
+                expected_candidate_ref=f"refs/heads/{candidate.branch_name}",
+                expected_reviewed_candidate_sha=candidate.candidate_head_sha,
+                expected_target_ref=f"refs/heads/{mission_end.target_branch}",
+                expected_old_target_sha=review_ev.target_head_sha_at_review,
+                expected_diff_sha256=review_ev.diff_sha256,
+                expected_gate_receipt_ids_sha256=pre["gate_receipt_ids_sha256"],
+            )
+            if merge_res.worktree_sync_status == "needs_human_sync":
+                return "MERGE_LANDED_NEEDS_SYNC", "worktree_sync_needs_human"
+            if merge_res.status != "merged":
+                return "AUTO_MERGE_NEEDS_HUMAN", f"merge_status:{merge_res.status}"
+        except Exception as exc:
+            return "AUTO_MERGE_NEEDS_HUMAN", getattr(exc, "code", None) or str(exc)[:200]
+        self._emit_event(
+            mission_id, "workflow_auto_merge_landed",
+            {"candidate_id": candidate.candidate_id, "merged_commit_sha": merge_res.merged_commit_sha,
+             "target_branch": mission_end.target_branch},
+            node_id=candidate.node_id,
+        )
+        return "", ""
+
     def _sync_workflow_pause_status_after_node_action(
         self, mission_id: str, *, expected_generation: int | None = None, allow_owner_recovery: bool = False,
     ) -> str:
@@ -1521,7 +1635,9 @@ class WorkflowDagScheduler:
             status = "completed"
             wf_run = self.store.get_workflow_run(mission_id)
             frozen = json.loads(wf_run.snapshot_json) if wf_run is not None else {}
-            if frozen.get("project_policy_id") and frozen.get("project_policy_auto_merge_local") is True:
+            signed = bool(frozen.get("project_policy_id") and frozen.get("project_policy_auto_merge_local") is True)
+            automatic = not frozen.get("project_policy_id") and self._auto_delivery_enabled(frozen)
+            if signed or automatic:
                 graph = parse_and_validate_workflow_graph(frozen["workflow"])
                 write_nodes = {n.node_id for n in graph.nodes if n.kind == "execute" and n.execution_mode == "modify_code"}
                 if write_nodes:
@@ -1529,13 +1645,18 @@ class WorkflowDagScheduler:
                     if not all(n.node_id in by_id and by_id[n.node_id].status == "completed" for n in graph.nodes):
                         status, pause_reason = "paused_for_human", "WORKFLOW_INCOMPLETE_NODES_REMAINING"
                     else:
-                        delivery = self._signed_delivery_candidate(mission_id, graph, write_nodes, by_id)
-                        pause_reason = (
-                            self._signed_delivery_pause_reason(delivery) if delivery is not None
-                            else "POLICY_AUTO_MERGE_NO_UNIQUE_DELIVERABLE"
-                        )
-                        if pause_reason:
-                            status = "paused_for_human"
+                        delivery = self._delivery_candidate(mission_id, graph, write_nodes, by_id)
+                        if signed:
+                            pause_reason = (
+                                self._signed_delivery_pause_reason(delivery) if delivery is not None
+                                else "POLICY_AUTO_MERGE_NO_UNIQUE_DELIVERABLE"
+                            )
+                            if pause_reason:
+                                status = "paused_for_human"
+                        elif delivery is not None and delivery.status == "ready_to_merge":
+                            # The final checkpoint has been accepted. Let the worker resume just
+                            # the delivery step instead of marking unmerged code as completed.
+                            status = "running"
 
         changed = self.store.update_workflow_run_status(
             mission_id, status, pause_reason=pause_reason, only_if_non_terminal=True,
@@ -1557,6 +1678,7 @@ class WorkflowDagScheduler:
         wf_run: WorkflowRunRecord,
         node_spec: WorkflowNodeSpec,
         node_run: WorkflowNodeRunRecord,
+        *, expected_generation: int | None = None,
     ) -> str:
         """Inspect a crashed `running` write node and pause cleanly without overwriting worktree edits."""
         probe = _probe_write_worktree_state(self.store, node_run)
@@ -1567,7 +1689,7 @@ class WorkflowDagScheduler:
                     self.store.update_workflow_node_run(
                         mission.mission_id,
                         node_run.node_id,
-                        attempt_no=node_run.attempt_no,
+                        attempt_no=node_run.attempt_no, expected_generation=expected_generation,
                         only_if_statuses=("running",),
                         status="ready",
                         candidate_id=cand.candidate_id,
@@ -1578,7 +1700,7 @@ class WorkflowDagScheduler:
                 self.store.update_workflow_node_run(
                     mission.mission_id,
                     node_run.node_id,
-                    attempt_no=node_run.attempt_no,
+                    attempt_no=node_run.attempt_no, expected_generation=expected_generation,
                     status="awaiting_approval",
                     candidate_id=cand.candidate_id,
                     candidate_head_sha=cand.candidate_head_sha,
@@ -1591,11 +1713,11 @@ class WorkflowDagScheduler:
         self.store.update_workflow_node_run(
             mission.mission_id,
             node_run.node_id,
-            attempt_no=node_run.attempt_no,
+            attempt_no=node_run.attempt_no, expected_generation=expected_generation,
             status="paused_unknown",
             error_code="WRITE_NODE_OUTCOME_UNKNOWN",
             error_message=f"写入节点在中断前的状态未知（{probe['probe_state']}），请选择采纳提交、补交、干净重试或中止。",
-            conflict_info_json=probe,
+            conflict_info_json={**self._retry_progress(node_run, keep_candidate=True), **probe},
             ended_at=utc_now_iso(),
         )
         self._emit_event(
@@ -1753,7 +1875,7 @@ class WorkflowDagScheduler:
                         status="paused_unknown",
                         error_code="WRITE_NODE_OUTCOME_UNKNOWN",
                         error_message="写入节点在中断前状态未知，请选择清理并重跑或中止。",
-                        conflict_info_json={"probe_state": "worktree_missing", "available_actions": ["retry_clean", "abort"]},
+                        conflict_info_json=self._missing_worktree_info(nr),
                         ended_at=utc_now_iso(),
                     )
                     paused_unknown_nodes.append(nr.node_id)
@@ -1978,7 +2100,7 @@ class WorkflowDagScheduler:
                     output_json=out_json,
                     error_code="PROTECTED_PATH_APPROVAL_REQUIRED",
                     error_message="采纳的提交触及受保护路径，需人工确认后继续。",
-                    conflict_info_json={},
+                    conflict_info_json=self._retry_progress(node_run),
                     ended_at=utc_now_iso(),
                 )
                 if changed_n == 0:
@@ -2010,7 +2132,7 @@ class WorkflowDagScheduler:
                 output_json=out_json,
                 error_code=None,
                 error_message=None,
-                conflict_info_json={},
+                conflict_info_json=self._retry_progress(node_run),
                 ended_at=utc_now_iso(),
             )
             if changed_n == 0:
@@ -2026,6 +2148,7 @@ class WorkflowDagScheduler:
             return {"action": action, "node_status": "ready", "candidate_id": cand.candidate_id, "workflow_status": next_run_status}
 
         if action == "retry_clean":
+            next_attempt = self._retry_paused_write(mission, spec, node_run)
             if node_run.worktree_path and Path(node_run.worktree_path).exists():
                 try:
                     self.workspace_manager.safe_remove_worktree(
@@ -2037,33 +2160,6 @@ class WorkflowDagScheduler:
                     )
                 except Exception:
                     pass
-            changed_n = self.store.update_workflow_node_run(
-                mission_id,
-                node_id,
-                attempt_no=node_run.attempt_no,
-                only_if_statuses=("paused_unknown",),
-                status="failed",
-                error_code="REPLACED_BY_RETRY",
-                error_message="已发起干净重试",
-                ended_at=node_run.ended_at or utc_now_iso(),
-            )
-            if changed_n == 0:
-                raise MissionError("INVALID_NODE_RECOVERY_STATE", f"Node `{node_id}` state changed concurrently.")
-            next_attempt = WorkflowNodeRunRecord(
-                id=f"wnr_{uuid.uuid4().hex[:12]}",
-                mission_id=mission_id,
-                node_id=node_id,
-                kind=spec.kind,
-                title=spec.title,
-                attempt_no=node_run.attempt_no + 1,
-                status="ready",
-                review_verdict=None,
-                provider=spec.model.provider,
-                native_model=spec.model.native_model,
-                reasoning_level=spec.model.reasoning_level,
-                input_sources_json=node_run.input_sources_json,
-            )
-            self.store.insert_workflow_node_run(next_attempt)
             self._emit_event(
                 mission_id,
                 "workflow_node_ready",
@@ -2161,32 +2257,7 @@ class WorkflowDagScheduler:
             if picked is None or picked.mission_id != mission_id:
                 raise MissionError("CANDIDATE_NOT_FOUND", f"Candidate `{candidate_id}` not found.")
 
-            self.store.update_workflow_node_run(
-                mission_id,
-                node_id,
-                attempt_no=node_run.attempt_no,
-                status="failed",
-                error_code="RESOLVED_BY_PICK_CANDIDATE",
-                error_message=f"已选择候选 {candidate_id} 作为唯一起点继续执行",
-                ended_at=node_run.ended_at or utc_now_iso(),
-            )
-            next_attempt = WorkflowNodeRunRecord(
-                id=f"wnr_{uuid.uuid4().hex[:12]}",
-                mission_id=mission_id,
-                node_id=node_id,
-                kind=spec.kind,
-                title=spec.title,
-                attempt_no=node_run.attempt_no + 1,
-                status="ready",
-                review_verdict=None,
-                provider=spec.model.provider,
-                native_model=spec.model.native_model,
-                reasoning_level=spec.model.reasoning_level,
-                input_sources_json=node_run.input_sources_json,
-                parent_candidate_ids_json=json.dumps([candidate_id], ensure_ascii=False),
-                conflict_info_json=json.dumps({"picked_candidate_id": candidate_id}, ensure_ascii=False),
-            )
-            self.store.insert_workflow_node_run(next_attempt)
+            next_attempt = self._retry_paused_write(mission, spec, node_run, candidate_id=candidate_id)
             self._emit_event(
                 mission_id,
                 "workflow_conflict_resolved",
@@ -2236,6 +2307,59 @@ class WorkflowDagScheduler:
         self._notify_state_changed(mission_id)
         return {"action": "abort_node", "workflow_status": next_run_status}
 
+    def _retry_paused_write(
+        self, mission: MissionRecord, spec: WorkflowNodeSpec, previous: WorkflowNodeRunRecord,
+        *, candidate_id: str | None = None,
+    ) -> WorkflowNodeRunRecord:
+        progress = self._retry_progress(previous, keep_candidate=True)
+        if candidate_id:
+            progress["picked_candidate_id"] = candidate_id
+        base = progress.get("picked_candidate_id")
+        retry = WorkflowNodeRunRecord(
+            id=f"wnr_{uuid.uuid4().hex[:12]}", mission_id=mission.mission_id, node_id=spec.node_id,
+            kind=spec.kind, title=spec.title, attempt_no=previous.attempt_no + 1, status="ready",
+            provider=spec.model.provider, native_model=spec.model.native_model,
+            reasoning_level=spec.model.reasoning_level, input_sources_json=previous.input_sources_json,
+            parent_candidate_ids_json=json.dumps([base] if base else []),
+            conflict_info_json=json.dumps(progress),
+        )
+        changed = self.store.update_workflow_node_run(
+            mission.mission_id, spec.node_id, attempt_no=previous.attempt_no,
+            expected_generation=mission.owner_generation, only_if_statuses=(previous.status,),
+            status="failed", ended_at=previous.ended_at or utc_now_iso(), retry_node=retry,
+            error_code="RESOLVED_BY_PICK_CANDIDATE" if candidate_id else "REPLACED_BY_RETRY",
+            error_message=f"已选择候选 {candidate_id} 作为唯一起点继续执行" if candidate_id else "已发起干净重试",
+        )
+        if not changed:
+            code = "INVALID_NODE_CONFLICT_STATE" if candidate_id else "INVALID_NODE_RECOVERY_STATE"
+            raise MissionError(code, f"Node `{spec.node_id}` state changed concurrently.")
+        return retry
+
+    @staticmethod
+    def _retry_progress(previous: WorkflowNodeRunRecord | None, *, keep_candidate: bool = False) -> dict[str, Any]:
+        """Keep the test budget across retries, and the selected base when resuming the same work."""
+        if previous is None:
+            return {}
+        try:
+            info = json.loads(previous.conflict_info_json or "{}")
+        except (TypeError, ValueError):
+            return {}
+        if not isinstance(info, dict):
+            return {}
+        if info.get("l2_failure_category") == "auto_gate_no_tests":
+            info.setdefault("tests_requested", True)
+        keys = ["tests_requested", "l2_self_heal_round"]
+        if keep_candidate:
+            keys.append("picked_candidate_id")
+        return {key: info[key] for key in keys if key in info}
+
+    def _missing_worktree_info(self, previous: WorkflowNodeRunRecord) -> dict[str, Any]:
+        return {
+            **self._retry_progress(previous, keep_candidate=True),
+            "probe_state": "worktree_missing",
+            "available_actions": ["retry_clean", "abort"],
+        }
+
     @staticmethod
     def _build_rework_sources(
         base_sources: list[dict[str, Any]],
@@ -2284,6 +2408,57 @@ class WorkflowDagScheduler:
             if node_states.get(sib_id, "pending") != "pending":
                 return True
         return False
+
+    def _policy_block_reason(
+        self, frozen: dict[str, Any], mission: MissionRecord, workflow: WorkflowRunRecord, *, needs_call: bool,
+    ) -> str:
+        """The binding is frozen. Revocations, expiry and remaining calls are live."""
+        policy_id = frozen.get("project_policy_id")
+        if not policy_id:
+            return ""
+        policy = self.store.get_project_policy(str(policy_id))
+        valid, reason = is_policy_currently_valid(
+            policy,
+            expected_repo_common_dir_sha256=compute_repo_common_dir_sha256(mission.repo_common_dir, is_common_dir=True),
+            expected_target_branch=mission.target_branch,
+            expected_policy_version_sha256=str(frozen.get("project_policy_version_sha256") or ""),
+            expected_gate_commands_sha256=workflow.gate_commands_sha256,
+        )
+        if not valid or policy is None:
+            return reason or "POLICY_INVALIDATED"
+        if needs_call and self.store.get_project_calls_used(mission.mission_id) >= int(policy.max_calls_per_mission):
+            return "POLICY_CALL_BUDGET_EXHAUSTED"
+        return ""
+
+    def gate_retry_checkpoint(
+        self, workflow: WorkflowRunRecord, candidate: WorkflowCandidateRecord,
+    ) -> WorkflowNodeRunRecord | None:
+        """Only resume a test-related pause on the exact candidate being retried."""
+        if workflow.status != "paused_for_human" or candidate.status != "active":
+            return None
+        frozen = json.loads(workflow.snapshot_json)
+        if frozen.get("auto_delivery") is not True or frozen.get("project_policy_id"):
+            return None
+        waiting = [
+            n for n in self.store.list_latest_workflow_node_runs(workflow.mission_id)
+            if n.status == "awaiting_human" and n.candidate_id == candidate.candidate_id
+            and n.candidate_head_sha == candidate.candidate_head_sha
+        ]
+        if len(waiting) != 1:
+            return None
+        node = waiting[0]
+        graph = parse_and_validate_workflow_graph(frozen["workflow"])
+        spec = next((n for n in graph.nodes if n.node_id == node.node_id), None)
+        if spec is None:
+            return None
+        if spec.kind == "review" and spec.review_target == "candidate_diff":
+            return node if node.error_code in ("GATES_NOT_CONFIGURED", "L2_GATE_EVIDENCE_INVALID") else None
+        if (spec.kind == "execute" and not spec.pause_after_complete
+                and node.node_id == candidate.node_id and node.attempt_no == candidate.attempt_no
+                and node.error_code in ("QUALITY_GATE_INFRA_FAILURE", "QUALITY_GATE_CODE_FAILURE",
+                                        "AUTO_GATE_ENV_UNSUPPORTED", "AUTO_GATE_NO_TESTS_FOUND", "L2_SELF_HEAL_EXHAUSTED")):
+            return node
+        return None
 
     def confirm_node_checkpoint(
         self,
@@ -2414,19 +2589,10 @@ class WorkflowDagScheduler:
                 rework_round=target_nr.attempt_no,
                 human_comment=comment,
             )
-            target_conflict_json = (
-                json.dumps(
-                    {"picked_candidate_id": rework_cand.candidate_id},
-                    separators=(",", ":"),
-                    ensure_ascii=False,
-                )
-                if (
-                    rework_cand is not None
-                    and target_spec.kind == "execute"
-                    and target_spec.execution_mode == "modify_code"
-                )
-                else "{}"
-            )
+            target_conflict = self._retry_progress(target_nr)
+            if rework_cand is not None and target_spec.kind == "execute" and target_spec.execution_mode == "modify_code":
+                target_conflict["picked_candidate_id"] = rework_cand.candidate_id
+            target_conflict_json = json.dumps(target_conflict, separators=(",", ":"), ensure_ascii=False)
             target_next = WorkflowNodeRunRecord(
                 id=f"wnr_{uuid.uuid4().hex[:12]}",
                 mission_id=mission_id,
@@ -2506,7 +2672,9 @@ class WorkflowDagScheduler:
 
         # A checkpoint can acknowledge a passed candidate review, never stand in for one.
         candidate_review = spec.kind == "review" and spec.review_target == "candidate_diff"
-        retry_review = candidate_review and cur_nr.error_code in ("GATES_NOT_CONFIGURED", "L2_GATE_EVIDENCE_INVALID")
+        retry_review = candidate_review and cur_nr.error_code in (
+            "GATES_NOT_CONFIGURED", "L2_GATE_EVIDENCE_INVALID", "REVIEW_TIMEOUT",
+        )
         if candidate_review and cur_nr.review_verdict != "approved" and not retry_review:
             raise MissionError("CANDIDATE_REVIEW_NOT_APPROVED", "候选审阅尚未通过。请按暂停原因处理，不能将此节点手动确认为完成。")
         cur_out: dict[str, Any] = {}
@@ -2536,17 +2704,9 @@ class WorkflowDagScheduler:
             )
             if retry_review and not is_workflow_run_policy_deliverable(wf_run):
                 raise MissionError("WORKFLOW_NOT_DELIVERABLE", "冻结的路线不满足交付门槛，请配置完整门禁后新建任务。")
-            if frozen_obj.get("project_policy_id"):
-                policy = self.store.get_project_policy(str(frozen_obj["project_policy_id"]))
-                ok, reason = is_policy_currently_valid(
-                    policy,
-                    expected_repo_common_dir_sha256=compute_repo_common_dir_sha256(mission.repo_common_dir, is_common_dir=True),
-                    expected_target_branch=mission.target_branch,
-                    expected_policy_version_sha256=str(frozen_obj.get("project_policy_version_sha256") or ""),
-                    expected_gate_commands_sha256=wf_run.gate_commands_sha256,
-                )
-                if not ok:
-                    raise MissionError(reason, "项目授权已不适用于本次核验；请检查当前门禁和授权。")
+            reason = self._policy_block_reason(frozen_obj, mission, wf_run, needs_call=False)
+            if reason:
+                raise MissionError(reason, "项目授权已不适用于本次核验，请检查当前门禁和授权。")
         updated = self.store.update_workflow_node_run(
             mission_id,
             node_id,
@@ -2693,8 +2853,8 @@ class WorkflowDagScheduler:
         self,
         mission: MissionRecord,
         graph: WorkflowGraphSnapshot,
-    ) -> tuple[bool, bool, tuple[str, ...], bool]:
-        """Compute `(has_review_obligation, has_unreviewed_candidates, eligible_providers, diff_truncated_requires_codex)`."""
+    ) -> tuple[bool, bool, tuple[str, ...]]:
+        """Segmented reviews can reserve any eligible independent provider."""
         has_write_nodes = any(n.kind == "execute" and n.execution_mode == "modify_code" for n in graph.nodes)
         cands = [
             c
@@ -2702,7 +2862,7 @@ class WorkflowDagScheduler:
             if c.status in ("active", "ready_to_merge")
         ]
         if not has_write_nodes and not cands:
-            return False, False, (), False
+            return False, False, ()
 
         unreviewed_cands: list[WorkflowCandidateRecord] = []
         for c in cands:
@@ -2714,8 +2874,6 @@ class WorkflowDagScheduler:
         has_unreviewed = bool(unreviewed_cands) or (has_write_nodes and not cands)
         contributing: list[str] = []
         is_high_risk = _classify_mission_risk_and_protected(mission.goal, "")[0]
-        diff_truncated_req_codex = False
-        repo_root = Path(mission.repo_root).resolve()
 
         target_cands = unreviewed_cands if unreviewed_cands else cands
         for c in target_cands:
@@ -2728,13 +2886,6 @@ class WorkflowDagScheduler:
                         contributing.append(ps)
             except Exception:
                 pass
-            if c.has_code_changes and c.target_base_commit_sha and c.candidate_head_sha:
-                try:
-                    db = compute_commit_diff(repo_root, c.target_base_commit_sha, c.candidate_head_sha)
-                    if db.diff_truncated or not db.diff_complete:
-                        diff_truncated_req_codex = True
-                except Exception:
-                    pass
         if not contributing:
             for n in graph.nodes:
                 if n.kind == "execute" and n.execution_mode == "modify_code":
@@ -2743,7 +2894,7 @@ class WorkflowDagScheduler:
                         contributing.append(ps)
         manual_provider = frozen_manual_review_provider(self.store.get_workflow_run(mission.mission_id))
         eligible = compute_eligible_reviewer_providers(contributing, is_high_risk=is_high_risk, manual_review_provider=manual_provider)
-        return True, has_unreviewed, eligible, diff_truncated_req_codex and manual_provider is None
+        return True, has_unreviewed, eligible
 
     async def _refresh_provider_quota(
         self,
@@ -2817,6 +2968,7 @@ class WorkflowDagScheduler:
         mock_mode: bool = False,
         mock_scenario: str = "standard",
         node_executor: NodeExecutor | None = None,
+        expected_generation: int | None = None,
     ) -> WorkflowRunRecord:
         """Execute (or resume from SQLite) a frozen DAG workflow run with Phase C worktree/candidate support."""
         mission = self.store.get_mission(mission_id)
@@ -2828,6 +2980,8 @@ class WorkflowDagScheduler:
             return wf_run
 
         run_generation = int(mission.owner_generation)
+        if expected_generation is not None and run_generation != expected_generation:
+            raise MissionError("STALE_MISSION_GENERATION", "任务已由其他实例接管。")
 
         def _owns_launch() -> bool:
             return self._workflow_execution_owned(mission_id, run_generation)
@@ -2843,6 +2997,8 @@ class WorkflowDagScheduler:
 
         _require_launch_owner()
         frozen_obj = json.loads(wf_run.snapshot_json)
+        auto_delivery = self._auto_delivery_enabled(frozen_obj)
+        auto_rework = bool(auto_delivery or self._enable_bounded_self_heal or frozen_obj.get("project_policy_id"))
         graph = parse_and_validate_workflow_graph(frozen_obj["workflow"])
         repo_root = Path(mission.repo_root).resolve()
 
@@ -2931,7 +3087,7 @@ class WorkflowDagScheduler:
                 ready_queue.append(nid)
             elif nr.status == "running":
                 if spec.kind == "execute" and spec.execution_mode == "modify_code" and nr.worktree_path:
-                    node_states[nid] = self._reconcile_interrupted_write_node_locked(mission, wf_run, spec, nr)
+                    node_states[nid] = self._reconcile_interrupted_write_node_locked(mission, wf_run, spec, nr, expected_generation=run_generation)
                     if node_states[nid] == "ready":
                         ready_queue.append(nid)
                 else:
@@ -3130,6 +3286,8 @@ class WorkflowDagScheduler:
             reservation_dispatched = False
             reservation_generation = int(mission.owner_generation)
             pre_turn_git_snap = None
+            reviewing = False
+            timeout_retry = False
             is_write_node = spec.kind == "execute" and spec.execution_mode == "modify_code"
             exec_cwd = repo_root
 
@@ -3225,6 +3383,7 @@ class WorkflowDagScheduler:
                 contributing_providers: list[str] = []
                 review_cand: WorkflowCandidateRecord | None = None
                 review_diff = None
+                formal_review_result = None
                 saved_candidate = None
                 if is_write_node and cur_node_row and cur_node_row.candidate_id:
                     saved_candidate = self.store.get_workflow_candidate(cur_node_row.candidate_id)
@@ -3287,11 +3446,7 @@ class WorkflowDagScheduler:
                                 cand_contrib = json.loads(review_cand.contributing_providers_json or "[]")
                             except Exception:
                                 cand_contrib = []
-                            try:
-                                snap_meta = json.loads(latest_wf.snapshot_json or "{}")
-                            except Exception:
-                                snap_meta = {}
-                            planning_risk = str(snap_meta.get("planning_risk_level") or "low")
+                            planning_risk = str(frozen_obj.get("planning_risk_level") or "low")
                             run_high_risk = is_workflow_run_high_risk(latest_wf)
                             effective_high_risk = bool(
                                 review_cand.is_high_risk
@@ -3320,12 +3475,11 @@ class WorkflowDagScheduler:
                             early_pause_code: str | None = None
                             early_pause_msg = ""
                             early_payload: dict[str, Any] = {}
-                            can_auto_codex_full_diff = bool(
+                            can_auto_full_diff = bool(
                                 review_diff.diff_truncated
                                 and review_diff.diff_complete
-                                and spec.model.provider == Provider.CODEX.value
-                                and node_executor is None
-                                and workflow_gate_source(latest_wf) == "auto"
+                                and using_real_adapter
+                                and auto_delivery
                             )
                             if effective_high_risk and spec.model.provider not in cand_elig:
                                 early_pause_code = "INDEPENDENT_REVIEWER_UNAVAILABLE"
@@ -3342,7 +3496,7 @@ class WorkflowDagScheduler:
                                     "runtime_risk_escalated": runtime_risk_escalated,
                                     "protected_paths_touched": list(live_range.all_protected_touched),
                                 }
-                            elif (review_diff.diff_truncated or not review_diff.diff_complete) and not can_auto_codex_full_diff:
+                            elif (review_diff.diff_truncated or not review_diff.diff_complete) and not can_auto_full_diff:
                                 early_pause_code = "FORMAL_REVIEW_REQUIRED"
                                 early_pause_msg = "Diff 超出内联审阅上限，已提前转候选面板执行完整 diff 正式审阅（未消耗终审预留槽）。"
                                 early_payload = {
@@ -3417,8 +3571,10 @@ class WorkflowDagScheduler:
                                         node_id=node_id,
                                     )
                                 return
-                            if can_auto_codex_full_diff:
+                            timeout_retry = bool(_load_node_conflict_info().get("review_timeout_retry"))
+                            if can_auto_full_diff:
                                 try:
+                                    reviewing = True
                                     rev_ev = await run_candidate_review(
                                         self.store,
                                         latest_mission,
@@ -3432,75 +3588,28 @@ class WorkflowDagScheduler:
                                         custom_argv_by_provider=self.custom_argv_by_provider,
                                         budget_manager=self.budget_manager,
                                         timeout_s=self.node_timeout_s,
+                                        timeout_retry=timeout_retry,
                                     )
+                                    reviewing = False
                                     _require_launch_owner()
                                     rcpt = self.store.get_review_receipt(rev_ev.receipt_id)
                                     rev_text = rcpt.verdict_raw if rcpt is not None else f"verdict={rev_ev.verdict}"
+                                    try:
+                                        issues = extract_single_json_object(rev_text).get("blocking_issues", [])
+                                    except MissionError:
+                                        issues = []  # Stored raw verdicts may be truncated.
                                     rev_out_json = {
+                                        "blocking_issues": issues,
+                                        "reviewed_head_sha": review_cand.candidate_head_sha,
                                         "verdict": rcpt.verdict if rcpt is not None else rev_ev.verdict,
                                         "approved": rev_ev.verdict == "approved",
                                         "full_diff_reviewed": bool(rev_ev.full_diff_reviewed),
                                         "receipt_id": rev_ev.receipt_id,
                                         "candidate_id": review_cand.candidate_id,
                                     }
-                                    if rev_ev.verdict == "approved":
-                                        _update_owned_node(
-                                            mission_id,
-                                            node_id,
-                                            attempt_no=cur_att,
-                                            only_if_statuses=("pending", "ready", "running"),
-                                            status="completed",
-                                            review_verdict="approved",
-                                            output_text=rev_text,
-                                            output_json=rev_out_json,
-                                            candidate_id=review_cand.candidate_id,
-                                            candidate_head_sha=review_cand.candidate_head_sha,
-                                            ended_at=utc_now_iso(),
-                                        )
-                                        node_states[node_id] = "completed"
-                                        self._emit_event(
-                                            mission_id,
-                                            "workflow_node_completed",
-                                            {
-                                                "title": spec.title,
-                                                "kind": spec.kind,
-                                                "review_verdict": "approved",
-                                                "candidate_id": review_cand.candidate_id,
-                                                "full_diff_reviewed": bool(rev_ev.full_diff_reviewed),
-                                            },
-                                            node_id=node_id,
-                                        )
-                                        return
-                                    pause_reason = "REVIEW_NEEDS_HUMAN"
-                                    _update_owned_node(
-                                        mission_id,
-                                        node_id,
-                                        attempt_no=cur_att,
-                                        only_if_statuses=("pending", "ready", "running"),
-                                        status="awaiting_human",
-                                        review_verdict=rev_ev.verdict,
-                                        output_text=rev_text,
-                                        output_json=rev_out_json,
-                                        error_code=pause_reason,
-                                        error_message=f"完整 diff 审阅未通过（{rev_ev.verdict}），请查看审阅详情或候选面板。",
-                                        candidate_id=review_cand.candidate_id,
-                                        candidate_head_sha=review_cand.candidate_head_sha,
-                                        ended_at=utc_now_iso(),
+                                    formal_review_result = WorkflowNodeExecutionResult(
+                                        output_text=rev_text, output_json=rev_out_json, review_verdict=rev_ev.verdict,
                                     )
-                                    node_states[node_id] = "awaiting_human"
-                                    self._emit_event(
-                                        mission_id,
-                                        "workflow_node_awaiting_human",
-                                        {
-                                            "title": spec.title,
-                                            "kind": spec.kind,
-                                            "reason": pause_reason,
-                                            "review_verdict": rev_ev.verdict,
-                                            "candidate_id": review_cand.candidate_id,
-                                        },
-                                        node_id=node_id,
-                                    )
-                                    return
                                 except MissionError as rev_exc:
                                     _update_owned_node(
                                         mission_id,
@@ -3555,7 +3664,7 @@ class WorkflowDagScheduler:
                                 }
                             )
 
-                if saved_candidate is None and self.budget_manager.is_enforced():
+                if saved_candidate is None and formal_review_result is None and self.budget_manager.is_enforced():
                     is_final_rev = (
                         self._is_final_review_node(spec)
                         and review_cand is not None
@@ -3567,7 +3676,6 @@ class WorkflowDagScheduler:
                         has_rev_obl,
                         has_unrev_cands,
                         elig_rev_provs,
-                        trunc_req_codex,
                     ) = await asyncio.to_thread(
                         self._compute_eligible_review_providers_for_mission, latest_mission, graph
                     )
@@ -3586,7 +3694,6 @@ class WorkflowDagScheduler:
                         has_review_obligation=has_rev_obl,
                         has_unreviewed_candidates=has_unrev_cands,
                         eligible_review_providers=elig_rev_provs,
-                        diff_truncated_requires_codex=trunc_req_codex,
                     )
                     if not decision.allowed and decision.requires_quota_refresh and spec.model.provider == "codex":
                         ok_ref, _ = await self._refresh_provider_quota(
@@ -3610,7 +3717,6 @@ class WorkflowDagScheduler:
                                 has_review_obligation=has_rev_obl,
                                 has_unreviewed_candidates=has_unrev_cands,
                                 eligible_review_providers=elig_rev_provs,
-                                diff_truncated_requires_codex=trunc_req_codex,
                             )
                     if not decision.allowed:
                         if decision.reason_code == "STALE_MISSION_GENERATION":
@@ -3721,7 +3827,7 @@ class WorkflowDagScheduler:
                         ok_wt, _ = await asyncio.to_thread(_verify_preserved_worktree_locked)
                         if not ok_wt:
                             node_states[node_id] = self._reconcile_interrupted_write_node_locked(
-                                latest_mission, latest_wf, spec, cur_node_row
+                                latest_mission, latest_wf, spec, cur_node_row, expected_generation=run_generation
                             )
                             return
                         exec_cwd = existing_wt.resolve()
@@ -3786,7 +3892,7 @@ class WorkflowDagScheduler:
                                 error_code="CANDIDATE_MERGE_CONFLICT",
                                 error_message=f"并行上游候选整合冲突（{', '.join(prep.conflicted_files)}），请选择保留某一方候选或中止该节点。",
                                 parent_candidate_ids_json=list(prep.parent_candidate_ids),
-                                conflict_info_json=prep.conflict_details or {},
+                                conflict_info_json={**self._retry_progress(cur_node_row), **(prep.conflict_details or {})},
                                 ended_at=utc_now_iso(),
                             )
                             self._emit_event(
@@ -3815,7 +3921,9 @@ class WorkflowDagScheduler:
                             parent_candidate_ids_json=parent_cand_ids,
                         )
 
-                if saved_candidate is not None:
+                if formal_review_result is not None:
+                    raw_res = formal_review_result
+                elif saved_candidate is not None:
                     assert cur_node_row is not None
                     try:
                         persisted_output = json.loads(cur_node_row.output_json or "{}")
@@ -3853,7 +3961,7 @@ class WorkflowDagScheduler:
                         _require_launch_owner()
                         if reservation_dispatched:
                             return
-                        if "project_policy_id" in json.loads(latest_wf.snapshot_json):
+                        if "project_policy_id" in frozen_obj:
                             ok, reason = self.store.consume_project_dispatch(
                                 mission_id, reservation_generation, reservation.reservation_id if reservation else None,
                             )
@@ -3917,14 +4025,20 @@ class WorkflowDagScheduler:
                             ):
                                 resume_sid = sr_meta["native_session_id"].strip()
 
+                    reviewing = self._is_final_review_node(spec) and review_diff is not None
                     if using_real_adapter:
                         raw_res = await self._execute_node_with_real_adapter(
                             latest_mission,
                             spec,
                             list(sources),
                             exec_cwd,
+                            attempt_no=cur_att,
                             on_before_dispatch=_mark_node_dispatched,
                             resume_session_id=resume_sid,
+                            turn_timeout_s=review_timeout_s(
+                                spec.model.reasoning_level, review_diff.diff_total_chars,
+                                retry=timeout_retry, base=self.node_timeout_s,
+                            ) if reviewing else self.node_timeout_s,
                         )
                     else:
                         _mark_node_dispatched()
@@ -3946,6 +4060,7 @@ class WorkflowDagScheduler:
                                     side_effect_uncertain=is_write_node,
                                 ) from rpc_exc
                             raise
+                reviewing = False
                 _require_launch_owner()
                 res, high_risk_plan_checkpoint = classify_node_attempt_output(
                     raw_res,
@@ -4069,6 +4184,39 @@ class WorkflowDagScheduler:
                         )
                         return
 
+                    def schedule_gate_retry(
+                        *, title: str, summary: str, instruction: str, tests_requested: bool, fixes: int,
+                        failure: dict[str, Any], code: str, message: str,
+                    ) -> bool:
+                        retry_sources = [*sources, {
+                            "source_node_id": node_id, "title": title, "kind": "gate_failure",
+                            "summary": summary[:400], "output_text": instruction,
+                        }]
+                        progress = {
+                            "picked_candidate_id": cand.candidate_id, "tests_requested": tests_requested,
+                            "l2_self_heal_round": fixes, "l2_failure_category": failure["l2_failure_category"],
+                        }
+                        retry = WorkflowNodeRunRecord(
+                            id=f"wnr_{uuid.uuid4().hex[:12]}", mission_id=mission_id, node_id=node_id,
+                            kind=spec.kind, title=spec.title, attempt_no=cur_att + 1, status="ready",
+                            provider=spec.model.provider, native_model=spec.model.native_model,
+                            reasoning_level=spec.model.reasoning_level,
+                            input_sources_json=json.dumps(retry_sources, separators=(",", ":"), ensure_ascii=False),
+                            conflict_info_json=json.dumps(progress, separators=(",", ":"), ensure_ascii=False),
+                        )
+                        if not _update_owned_node(
+                            mission_id, node_id, attempt_no=cur_att, only_if_statuses=("pending", "ready", "running"),
+                            status="failed", output_text=res.output_text, output_json={**res.output_json, **failure},
+                            error_code=code, error_message=message, ended_at=utc_now_iso(),
+                            retry_node=retry, **extra_updates,
+                        ):
+                            return False
+                        attempt_by_node[node_id] = retry.attempt_no
+                        node_states[node_id] = "ready"
+                        input_sources_by_node[node_id] = retry_sources
+                        ready_queue.append(node_id)
+                        return True
+
                     configured_gates = parse_gate_commands_from_run(latest_wf)
                     is_auto_gate_run = workflow_gate_source(latest_wf) == "auto"
                     if not configured_gates and is_auto_gate_run and spec.gate_policy != "defer":
@@ -4098,78 +4246,23 @@ class WorkflowDagScheduler:
                             )
                         elif det.status == "no_tests_found":
                             cur_ci_auto = _load_node_conflict_info()
-                            heal_round_auto = int(cur_ci_auto.get("l2_self_heal_round") or 0)
-                            auto_max_heal = min(1, self._max_l2_self_heal_rounds)
-                            if heal_round_auto < auto_max_heal:
-                                next_round = heal_round_auto + 1
-                                next_att = cur_att + 1
-                                _update_owned_node(
-                                    mission_id,
-                                    node_id,
-                                    attempt_no=cur_att,
-                                    only_if_statuses=("pending", "ready", "running"),
-                                    status="failed",
-                                    output_text=res.output_text,
-                                    output_json={
-                                        **res.output_json,
-                                        "auto_gate_detection": det_dict,
-                                        "l2_failure_category": "auto_gate_no_tests",
-                                        "l2_failure_reason": det.reason,
-                                        "l2_self_heal_next_round": next_round,
+                            if not cur_ci_auto.get("tests_requested", cur_ci_auto.get("l2_failure_category") == "auto_gate_no_tests"):
+                                schedule_gate_retry(
+                                    title="补充自动化测试", summary=det.detail,
+                                    instruction=(
+                                        f"{det.detail}\n请在当前隔离工作树内补充最小可离线运行的自动化测试"
+                                        "（Python 使用标准库 unittest 放 `tests/test_*.py`，"
+                                        "JS/网页项目使用 Node 内置 `node:test` 放 `tests/*.test.mjs`），"
+                                        "以便 Nice 独立运行并验证核心功能。"
+                                    ),
+                                    tests_requested=True, fixes=int(cur_ci_auto.get("l2_self_heal_round") or 0),
+                                    failure={
+                                        "auto_gate_detection": det_dict, "l2_failure_category": "auto_gate_no_tests",
+                                        "l2_failure_reason": det.reason, "tests_requested": True,
                                     },
-                                    error_code="AUTO_GATE_NO_TESTS_SELF_HEALING",
-                                    error_message=(
-                                        f"候选 `{cand.candidate_id}` 尚未包含可自动运行的测试文件，"
-                                        f"正在派发第 {next_round}/{auto_max_heal} 轮补充自动化测试。"
-                                    ),
-                                    ended_at=utc_now_iso(),
-                                    **extra_updates,
+                                    code="AUTO_GATE_NO_TESTS_SELF_HEALING",
+                                    message=f"候选 `{cand.candidate_id}` 缺少可运行的测试，正在补充自动化测试。",
                                 )
-                                heal_sources = [
-                                    *list(sources),
-                                    {
-                                        "source_node_id": node_id,
-                                        "title": f"自动验证提示（补充测试第 {next_round}/{auto_max_heal} 轮）",
-                                        "kind": "gate_failure",
-                                        "summary": det.detail[:400],
-                                        "output_text": (
-                                            f"{det.detail}\n"
-                                            "请在当前隔离工作树内补充最小可离线运行的自动化测试"
-                                            "（Python 使用标准库 unittest 放 `tests/test_*.py`；"
-                                            "JS/网页项目使用 Node 内置 `node:test` 放 `tests/*.test.mjs`），"
-                                            "以便 Nice 独立运行并验证核心功能。"
-                                        ),
-                                    },
-                                ]
-                                next_node_run = WorkflowNodeRunRecord(
-                                    id=f"wnr_{uuid.uuid4().hex[:12]}",
-                                    mission_id=mission_id,
-                                    node_id=node_id,
-                                    kind=spec.kind,
-                                    title=spec.title,
-                                    attempt_no=next_att,
-                                    status="ready",
-                                    provider=spec.model.provider,
-                                    native_model=spec.model.native_model,
-                                    reasoning_level=spec.model.reasoning_level,
-                                    input_sources_json=json.dumps(
-                                        heal_sources, separators=(",", ":"), ensure_ascii=False
-                                    ),
-                                    conflict_info_json=json.dumps(
-                                        {
-                                            "picked_candidate_id": cand.candidate_id,
-                                            "l2_self_heal_round": next_round,
-                                            "l2_failure_category": "auto_gate_no_tests",
-                                        },
-                                        separators=(",", ":"),
-                                        ensure_ascii=False,
-                                    ),
-                                )
-                                self.store.insert_workflow_node_run(next_node_run)
-                                attempt_by_node[node_id] = next_att
-                                node_states[node_id] = "ready"
-                                input_sources_by_node[node_id] = heal_sources
-                                ready_queue.append(node_id)
                                 return
 
                             _update_owned_node(
@@ -4254,124 +4347,37 @@ class WorkflowDagScheduler:
                                 node_id=node_id,
                             )
                             if not gates_ok:
-                                try:
-                                    wf_snap_l2 = json.loads(latest_wf.snapshot_json or "{}")
-                                except Exception:
-                                    wf_snap_l2 = {}
-                                bound_pol_id_l2 = (
-                                    wf_snap_l2.get("project_policy_id")
-                                    if isinstance(wf_snap_l2, dict)
-                                    else None
-                                )
-                                bound_pol_ver_l2 = (
-                                    wf_snap_l2.get("project_policy_version_sha256")
-                                    if isinstance(wf_snap_l2, dict)
-                                    else None
-                                )
-                                self_heal_enabled = bool(
-                                    self._enable_bounded_self_heal or bound_pol_id_l2 or is_auto_gate_run
-                                )
-                                eff_max_heal_rounds = (
-                                    self._max_l2_self_heal_rounds
-                                    if (self._enable_bounded_self_heal or bound_pol_id_l2)
-                                    else min(1, self._max_l2_self_heal_rounds)
-                                )
+                                eff_max_heal_rounds = self._max_l2_self_heal_rounds
                                 fail_cat, fail_reason, fail_summary = build_sanitized_gate_failure_summary(
                                     self.store, gate_evs
                                 )
                                 cur_ci_l2 = _load_node_conflict_info()
                                 heal_round = int(cur_ci_l2.get("l2_self_heal_round") or 0)
-                                policy_still_ok = True
-                                pol_block_reason = ""
-                                if bound_pol_id_l2:
-                                    pol_rec_l2 = self.store.get_project_policy(str(bound_pol_id_l2))
-                                    repo_sha_l2 = compute_repo_common_dir_sha256(
-                                        latest_mission.repo_common_dir, is_common_dir=True
-                                    )
-                                    policy_still_ok, pol_block_reason = is_policy_currently_valid(
-                                        pol_rec_l2,
-                                        expected_repo_common_dir_sha256=repo_sha_l2,
-                                        expected_policy_version_sha256=str(bound_pol_ver_l2 or ""),
-                                        expected_target_branch=latest_mission.target_branch,
-                                        expected_gate_commands_sha256=latest_wf.gate_commands_sha256,
-                                    )
-                                    if policy_still_ok and pol_rec_l2 is not None:
-                                        used_node_runs = self.store.get_project_calls_used(mission_id)
-                                        if used_node_runs >= int(pol_rec_l2.max_calls_per_mission):
-                                            policy_still_ok = False
-                                            pol_block_reason = "POLICY_CALL_BUDGET_EXHAUSTED"
-
+                                pol_block_reason = self._policy_block_reason(
+                                    frozen_obj, latest_mission, latest_wf, needs_call=True,
+                                )
                                 if (
-                                    self_heal_enabled and fail_cat == "code_test_failure"
+                                    auto_rework and fail_cat == "code_test_failure"
                                     and heal_round < eff_max_heal_rounds
-                                    and policy_still_ok
+                                    and not pol_block_reason
                                 ):
                                     next_round = heal_round + 1
-                                    next_att = cur_att + 1
-                                    _update_owned_node(
-                                        mission_id,
-                                        node_id,
-                                        attempt_no=cur_att,
-                                        only_if_statuses=("pending", "ready", "running"),
-                                        status="failed",
-                                        output_text=res.output_text,
-                                        output_json={
-                                            **res.output_json,
-                                            "l2_failure_category": fail_cat,
-                                            "l2_failure_reason": fail_reason,
+                                    if not schedule_gate_retry(
+                                        title=f"L2 门禁失败摘要（自愈第 {next_round}/{eff_max_heal_rounds} 轮）",
+                                        summary=fail_summary,
+                                        instruction=(
+                                            f"Candidate `{cand.candidate_id}` failed L2 quality gates ({fail_reason}).\n"
+                                            f"Fix the code/tests in this isolated worktree so all gates pass:\n{fail_summary}"
+                                        ),
+                                        tests_requested=bool(cur_ci_l2.get("tests_requested")), fixes=next_round,
+                                        failure={
+                                            "l2_failure_category": fail_cat, "l2_failure_reason": fail_reason,
                                             "l2_self_heal_next_round": next_round,
                                         },
-                                        error_code="QUALITY_GATE_FAILED_SELF_HEALING",
-                                        error_message=(
-                                            f"候选 `{cand.candidate_id}` L2 门禁代码/测试失败（{fail_reason}），"
-                                            f"正在派发第 {next_round}/{eff_max_heal_rounds} 轮隔离 worktree 自愈修复。"
-                                        ),
-                                        ended_at=utc_now_iso(),
-                                        **extra_updates,
-                                    )
-                                    heal_sources = [
-                                        *list(sources),
-                                        {
-                                            "source_node_id": node_id,
-                                            "title": f"L2 门禁失败摘要（自愈第 {next_round}/{eff_max_heal_rounds} 轮）",
-                                            "kind": "gate_failure",
-                                            "summary": fail_summary[:400],
-                                            "output_text": (
-                                                f"Candidate `{cand.candidate_id}` failed L2 quality gates ({fail_reason}).\n"
-                                                "Fix the code/tests in this isolated worktree so all gates pass:\n"
-                                                f"{fail_summary}"
-                                            ),
-                                        },
-                                    ]
-                                    next_node_run = WorkflowNodeRunRecord(
-                                        id=f"wnr_{uuid.uuid4().hex[:12]}",
-                                        mission_id=mission_id,
-                                        node_id=node_id,
-                                        kind=spec.kind,
-                                        title=spec.title,
-                                        attempt_no=next_att,
-                                        status="ready",
-                                        provider=spec.model.provider,
-                                        native_model=spec.model.native_model,
-                                        reasoning_level=spec.model.reasoning_level,
-                                        input_sources_json=json.dumps(
-                                            heal_sources, separators=(",", ":"), ensure_ascii=False
-                                        ),
-                                        conflict_info_json=json.dumps(
-                                            {
-                                                "picked_candidate_id": cand.candidate_id,
-                                                "l2_self_heal_round": next_round,
-                                                "l2_failure_category": fail_cat,
-                                            },
-                                            separators=(",", ":"),
-                                            ensure_ascii=False,
-                                        ),
-                                    )
-                                    self.store.insert_workflow_node_run(next_node_run)
-                                    attempt_by_node[node_id] = next_att
-                                    node_states[node_id] = "ready"
-                                    input_sources_by_node[node_id] = heal_sources
-                                    ready_queue.append(node_id)
+                                        code="QUALITY_GATE_FAILED_SELF_HEALING",
+                                        message=f"测试失败（{fail_reason}），正在进行第 {next_round}/{eff_max_heal_rounds} 轮修复。",
+                                    ):
+                                        return
                                     self._emit_event(
                                         mission_id,
                                         "workflow_l2_self_heal_triggered",
@@ -4381,7 +4387,7 @@ class WorkflowDagScheduler:
                                             "max_rounds": self._max_l2_self_heal_rounds,
                                             "classification": fail_cat,
                                             "reason": fail_reason,
-                                            "next_attempt": next_att,
+                                            "next_attempt": cur_att + 1,
                                         },
                                         node_id=node_id,
                                     )
@@ -4393,11 +4399,11 @@ class WorkflowDagScheduler:
                                         f"候选 `{cand.candidate_id}` 门禁失败归因为环境/基础设施故障（{fail_reason}），"
                                         "禁止盲目自动修复，已暂停等待人工处理。"
                                     )
-                                elif not self_heal_enabled:
+                                elif not auto_rework:
                                     pause_code_l2 = "QUALITY_GATE_CODE_FAILURE"
                                     pause_msg_l2 = f"候选 `{cand.candidate_id}` 测试未通过：{fail_summary[:400]}"
-                                elif not policy_still_ok:
-                                    pause_code_l2 = pol_block_reason or "POLICY_INVALIDATED_BEFORE_SELF_HEAL"
+                                elif pol_block_reason:
+                                    pause_code_l2 = pol_block_reason
                                     pause_msg_l2 = (
                                         f"候选 `{cand.candidate_id}` 门禁失败，且项目策略/预算已不允许继续自愈（{pause_code_l2}），"
                                         "已暂停等待人工处理。"
@@ -4442,6 +4448,11 @@ class WorkflowDagScheduler:
                                 )
                                 return
 
+                elif formal_review_result is not None:
+                    # Formal review has already bound its receipt and charged each turn.
+                    # Use the same rework and checkpoint logic as an inline review.
+                    extra_updates.update(candidate_id=review_cand.candidate_id,
+                                         candidate_head_sha=review_cand.candidate_head_sha)
                 elif review_cand is not None and review_diff is not None:
                     # Check high-risk independent reviewer invariant & optionally record formal L3 receipt if L2 gates passed
                     try:
@@ -4668,25 +4679,13 @@ class WorkflowDagScheduler:
                 res = replace(res, output_json=enriched_out_json)
 
                 # Check review rework loop / human checkpoint gating before releasing downstream nodes
-                try:
-                    wf_snap_rev = json.loads(latest_wf.snapshot_json or "{}")
-                except Exception:
-                    wf_snap_rev = {}
-                bound_pol_id_rev = (
-                    wf_snap_rev.get("project_policy_id") if isinstance(wf_snap_rev, dict) else None
-                )
-                l3_auto_rework_enabled = bool(
-                    self._enable_bounded_self_heal
-                    or bound_pol_id_rev
-                    or workflow_gate_source(latest_wf) == "auto"
-                )
                 effective_rework_target_id = spec.rework_target_node_id
                 if (
                     effective_rework_target_id is None
                     and spec.kind == "review"
                     and spec.review_target == "candidate_diff"
                     and res.review_verdict == "changes_requested"
-                    and l3_auto_rework_enabled
+                    and auto_rework
                     and review_cand is not None
                     and review_cand.node_id in node_by_id
                     and node_by_id[review_cand.node_id].kind == "execute"
@@ -4845,46 +4844,20 @@ class WorkflowDagScheduler:
                                     return
 
                         if is_candidate_diff_rework and review_cand is not None:
-                            if bound_pol_id_rev:
-                                bound_pol_ver_rev = (
-                                    wf_snap_rev.get("project_policy_version_sha256")
-                                    if isinstance(wf_snap_rev, dict)
-                                    else None
+                            reason = self._policy_block_reason(frozen_obj, latest_mission, latest_wf, needs_call=True)
+                            if reason:
+                                _update_owned_node(
+                                    mission_id, node_id, attempt_no=cur_att,
+                                    only_if_statuses=("pending", "ready", "running"),
+                                    status="awaiting_human", review_verdict=res.review_verdict,
+                                    output_text=res.output_text, output_json=res.output_json,
+                                    error_code=reason,
+                                    error_message=f"项目策略或预算不允许继续返工（{reason}），已暂停。",
+                                    ended_at=utc_now_iso(), **extra_updates,
                                 )
-                                pol_rec_rev = self.store.get_project_policy(str(bound_pol_id_rev))
-                                repo_sha_rev = compute_repo_common_dir_sha256(
-                                    latest_mission.repo_common_dir, is_common_dir=True
-                                )
-                                ok_pol_rev, pol_err_rev = is_policy_currently_valid(
-                                    pol_rec_rev,
-                                    expected_repo_common_dir_sha256=repo_sha_rev,
-                                    expected_policy_version_sha256=str(bound_pol_ver_rev or ""),
-                                    expected_target_branch=latest_mission.target_branch,
-                                    expected_gate_commands_sha256=latest_wf.gate_commands_sha256,
-                                )
-                                if ok_pol_rev and pol_rec_rev is not None:
-                                    used_runs_rev = self.store.get_project_calls_used(mission_id)
-                                    if used_runs_rev >= int(pol_rec_rev.max_calls_per_mission):
-                                        ok_pol_rev = False
-                                        pol_err_rev = "POLICY_CALL_BUDGET_EXHAUSTED"
-                                if not ok_pol_rev:
-                                    _update_owned_node(
-                                        mission_id,
-                                        node_id,
-                                        attempt_no=cur_att,
-                                        only_if_statuses=("pending", "ready", "running"),
-                                        status="awaiting_human",
-                                        review_verdict=res.review_verdict,
-                                        output_text=res.output_text,
-                                        output_json=res.output_json,
-                                        error_code=pol_err_rev or "POLICY_INVALIDATED_BEFORE_REWORK",
-                                        error_message=f"L3 终审返工前项目策略/预算已失效（{pol_err_rev}），已暂停等待人工确认。",
-                                        ended_at=utc_now_iso(),
-                                        **extra_updates,
-                                    )
-                                    node_outputs[node_id] = res
-                                    node_states[node_id] = "awaiting_human"
-                                    return
+                                node_outputs[node_id] = res
+                                node_states[node_id] = "awaiting_human"
+                                return
                             # Phase 4E.3: Invalidate prior L2/L3 evidence before deriving a new candidate commit
                             self.store.invalidate_workflow_candidate_gates(
                                 review_cand.candidate_id, reason="L3_REVIEW_REWORK_REQUESTED"
@@ -4902,16 +4875,7 @@ class WorkflowDagScheduler:
                         )
                         next_target_att = target_att + 1
                         next_rev_att = cur_att + 1
-                        target_conflict: dict[str, Any] = {}
-                        try:
-                            prior_target = self.store.get_workflow_node_run(
-                                mission_id, target_id, attempt_no=target_att,
-                            )
-                            prior_conflict = json.loads(prior_target.conflict_info_json or "{}") if prior_target else {}
-                            if isinstance(prior_conflict, dict) and prior_conflict.get("l2_self_heal_round"):
-                                target_conflict["l2_self_heal_round"] = prior_conflict["l2_self_heal_round"]
-                        except (ValueError, TypeError):
-                            pass
+                        target_conflict = self._retry_progress(latest_nodes_map[target_id])
                         if is_candidate_diff_rework and review_cand is not None:
                             target_conflict.update(
                                 picked_candidate_id=review_cand.candidate_id,
@@ -5136,7 +5100,7 @@ class WorkflowDagScheduler:
                 latest_dirty_row = self.store.get_workflow_node_run(mission_id, node_id, attempt_no=cur_att)
                 if latest_dirty_row is not None and latest_dirty_row.worktree_path:
                     node_states[node_id] = self._reconcile_interrupted_write_node_locked(
-                        latest_mission, latest_wf, spec, latest_dirty_row
+                        latest_mission, latest_wf, spec, latest_dirty_row, expected_generation=run_generation
                     )
                 else:
                     node_states[node_id] = "paused_unknown"
@@ -5182,7 +5146,7 @@ class WorkflowDagScheduler:
                         latest_row_rl = self.store.get_workflow_node_run(mission_id, node_id, attempt_no=cur_att)
                         if latest_row_rl is not None and latest_row_rl.worktree_path:
                             node_states[node_id] = self._reconcile_interrupted_write_node_locked(
-                                latest_mission, latest_wf, spec, latest_row_rl
+                                latest_mission, latest_wf, spec, latest_row_rl, expected_generation=run_generation
                             )
                         else:
                             node_states[node_id] = "paused_unknown"
@@ -5271,7 +5235,7 @@ class WorkflowDagScheduler:
                         if latest_row is not None and latest_row.status in ("pending", "ready", "running"):
                             if latest_row.worktree_path:
                                 node_states[node_id] = self._reconcile_interrupted_write_node_locked(
-                                    latest_mission, latest_wf, spec, latest_row
+                                    latest_mission, latest_wf, spec, latest_row, expected_generation=run_generation
                                 )
                             else:
                                 node_states[node_id] = "paused_unknown"
@@ -5283,7 +5247,7 @@ class WorkflowDagScheduler:
                                     status="paused_unknown",
                                     error_code="WRITE_NODE_OUTCOME_UNKNOWN",
                                     error_message="写入节点在工作进程关闭时中断（尚未保存工作树路径），请选择清理重试或中止。",
-                                    conflict_info_json={"probe_state": "worktree_missing", "available_actions": ["retry_clean", "abort"]},
+                                    conflict_info_json=self._missing_worktree_info(latest_row),
                                     ended_at=utc_now_iso(),
                                 )
                         elif latest_row is not None:
@@ -5326,14 +5290,35 @@ class WorkflowDagScheduler:
                     exc.message if isinstance(exc, MissionError) else str(exc) or err_code,
                     max_len=2000,
                 )
-                policy_blocked = isinstance(exc, MissionError) and err_code.startswith("POLICY_")
-                final_node_status = "awaiting_human" if policy_blocked else "failed"
+                review_timed_out = reviewing and isinstance(exc, TimeoutError)
+                if review_timed_out:
+                    # Requeue only the read-only review. The normal dispatch path checks the
+                    # candidate and reserves a fresh call after this one settles in finally.
+                    if not timeout_retry:
+                        if _update_owned_node(
+                            mission_id, node_id, attempt_no=cur_att, only_if_statuses=("running",),
+                            status="ready", started_at=None,
+                            conflict_info_json={**_load_node_conflict_info(), "review_timeout_retry": True},
+                        ):
+                            node_states[node_id] = "ready"
+                            ready_queue.append(node_id)
+                            self._emit_event(
+                                mission_id, "workflow_review_timeout_retry",
+                                {"title": spec.title, "message": "审阅超时，正在自动重试一次。"}, node_id=node_id,
+                            )
+                        return
+                    err_code = "REVIEW_TIMEOUT"
+                    err_msg = "审阅连续两次超时，已保留代码和测试结果。可以继续审阅或在「候选与合并」更换审阅模型。"
+                pause_node = review_timed_out or (isinstance(exc, MissionError) and err_code.startswith("POLICY_"))
+                final_node_status = "awaiting_human" if pause_node else "failed"
                 updated_rows = _update_owned_node(
                     mission_id,
                     node_id,
                     attempt_no=cur_att,
                     only_if_statuses=("pending", "ready", "running"),
                     status=final_node_status,
+                    **({"conflict_info_json": {**_load_node_conflict_info(), "review_timeout_retry": False}}
+                       if review_timed_out else {}),
                     error_code=err_code,
                     error_message=err_msg,
                     ended_at=utc_now_iso(),
@@ -5348,7 +5333,7 @@ class WorkflowDagScheduler:
                 node_states[node_id] = final_node_status
                 self._emit_event(
                     mission_id,
-                    "workflow_node_awaiting_human" if policy_blocked else "workflow_node_failed",
+                    "workflow_node_awaiting_human" if pause_node else "workflow_node_failed",
                     {"title": spec.title, "kind": spec.kind, "error_code": err_code, "error": err_msg},
                     node_id=node_id,
                 )
@@ -5721,171 +5706,9 @@ class WorkflowDagScheduler:
                         else:
                             self.store.cancel_workflow_run_if_active(mission_id, pause_reason="ABORTED_BY_USER", expected_generation=run_generation)
                     else:
-                        # Phase 4E.2/4E.3: If a human-signed project policy with `auto_merge_local=True` is bound and
-                        # all nodes completed cleanly, attempt controlled local dual-SHA CAS auto-merge BEFORE marking completed!
-                        auto_merge_paused = False
-                        cur_wf_end = self.store.get_workflow_run(mission_id)
-                        if cur_wf_end is not None:
-                            try:
-                                end_snap = json.loads(cur_wf_end.snapshot_json or "{}")
-                            except Exception:
-                                end_snap = {}
-                            pol_id_end = end_snap.get("project_policy_id") if isinstance(end_snap, dict) else None
-                            pol_ver_end = end_snap.get("project_policy_version_sha256") if isinstance(end_snap, dict) else None
-                            pol_auto_end = bool(end_snap.get("project_policy_auto_merge_local")) if isinstance(end_snap, dict) else False
-                            if pol_id_end and pol_ver_end and pol_auto_end and write_nodes:
-                                all_node_rows_end = {
-                                    nr.node_id: nr for nr in self.store.list_latest_workflow_node_runs(mission_id)
-                                }
-                                if all(
-                                    nid in all_node_rows_end and all_node_rows_end[nid].status == "completed"
-                                    for nid in node_by_id
-                                ):
-                                    target_cand = None
-                                    block_code = None
-                                    try:
-                                        target_cand = self._signed_delivery_candidate(
-                                            mission_id, graph, write_nodes, all_node_rows_end,
-                                        )
-                                        if target_cand is None:
-                                            block_code = "POLICY_AUTO_MERGE_NO_UNIQUE_DELIVERABLE"
-                                        else:
-                                            block_code = self._signed_delivery_pause_reason(target_cand)
-                                            if block_code == "POLICY_AUTO_MERGE_NOT_DELIVERED" and target_cand.status == "ready_to_merge":
-                                                merge_res = self.merge_service.execute_policy_auto_merge(
-                                                    mission_id,
-                                                    target_cand.candidate_id,
-                                                    policy_id=str(pol_id_end),
-                                                    policy_version_sha256=str(pol_ver_end),
-                                                    owner_generation=run_generation,
-                                                )
-                                                if merge_res.worktree_sync_status == "needs_human_sync":
-                                                    block_code = "MERGE_LANDED_NEEDS_SYNC"
-                                                elif merge_res.status == "merged":
-                                                    merged_cand = self.store.get_workflow_candidate(target_cand.candidate_id)
-                                                    if merged_cand is not None:
-                                                        block_code = self._signed_delivery_pause_reason(merged_cand)
-                                    except Exception as merge_exc:
-                                        block_code = getattr(merge_exc, "code", None) or "POLICY_AUTO_MERGE_BLOCKED"
-                                    if block_code:
-                                        auto_merge_paused = True
-                                        self.store.update_workflow_run_status(
-                                            mission_id,
-                                            "paused_for_human",
-                                            pause_reason=str(block_code),
-                                            only_if_non_terminal=True, expected_generation=run_generation,
-                                        )
-                                        self._emit_event(
-                                            mission_id,
-                                            "workflow_policy_auto_merge_blocked",
-                                            {
-                                                "candidate_id": target_cand.candidate_id if target_cand else None,
-                                                "policy_id": str(pol_id_end),
-                                                "reason": str(block_code),
-                                            },
-                                            node_id=target_cand.node_id if target_cand else None,
-                                        )
-                            elif (
-                                not pol_id_end
-                                and workflow_gate_source(cur_wf_end) == "auto"
-                                and write_nodes
-                            ):
-                                # One-sentence auto-gate mode: auto-land into the workspace when tests + independent
-                                # full-diff review passed, no protected paths were touched, and the merge is clean.
-                                all_node_rows_end = {
-                                    nr.node_id: nr for nr in self.store.list_latest_workflow_node_runs(mission_id)
-                                }
-                                if all(
-                                    nid in all_node_rows_end and all_node_rows_end[nid].status == "completed"
-                                    for nid in node_by_id
-                                ):
-                                    target_cand = self._signed_delivery_candidate(
-                                        mission_id, graph, write_nodes, all_node_rows_end,
-                                    )
-                                    if target_cand is not None and target_cand.status == "ready_to_merge":
-                                        skip_reason: str | None = None
-                                        skip_detail = ""
-                                        try:
-                                            prot_touched = json.loads(target_cand.protected_paths_touched_json or "[]")
-                                        except Exception:
-                                            prot_touched = ["<unreadable>"]
-                                        if prot_touched:
-                                            skip_reason = "AUTO_MERGE_NEEDS_HUMAN"
-                                            skip_detail = "protected_paths_touched"
-                                        else:
-                                            try:
-                                                pre = self.merge_service.validate_candidate_merge_preconditions(
-                                                    mission_id,
-                                                    target_cand.candidate_id,
-                                                    expected_generation=run_generation,
-                                                )
-                                                if pre.get("same_provider_review") or pre.get("diff_truncated"):
-                                                    skip_reason = "AUTO_MERGE_NEEDS_HUMAN"
-                                                    skip_detail = (
-                                                        "same_provider_review"
-                                                        if pre.get("same_provider_review")
-                                                        else "diff_truncated"
-                                                    )
-                                                else:
-                                                    review_ev = pre["review_evidence"]
-                                                    mission_end = pre["mission"]
-                                                    merge_res = self.merge_service.execute_candidate_merge(
-                                                        mission_id,
-                                                        target_cand.candidate_id,
-                                                        approval_id=f"wma_auto_{uuid.uuid4().hex[:10]}",
-                                                        owner_generation=run_generation,
-                                                        expected_receipt_id=review_ev.receipt_id,
-                                                        expected_binding_snapshot_sha256=pre["binding_snapshot_sha256"],
-                                                        expected_target_base_commit_sha=target_cand.target_base_commit_sha,
-                                                        expected_candidate_ref=f"refs/heads/{target_cand.branch_name}",
-                                                        expected_reviewed_candidate_sha=target_cand.candidate_head_sha,
-                                                        expected_target_ref=f"refs/heads/{mission_end.target_branch}",
-                                                        expected_old_target_sha=review_ev.target_head_sha_at_review,
-                                                        expected_diff_sha256=review_ev.diff_sha256,
-                                                        expected_gate_receipt_ids_sha256=pre["gate_receipt_ids_sha256"],
-                                                    )
-                                                    if merge_res.worktree_sync_status == "needs_human_sync":
-                                                        skip_reason = "MERGE_LANDED_NEEDS_SYNC"
-                                                        skip_detail = "worktree_sync_needs_human"
-                                                    elif merge_res.status == "merged":
-                                                        self._emit_event(
-                                                            mission_id,
-                                                            "workflow_auto_merge_landed",
-                                                            {
-                                                                "candidate_id": target_cand.candidate_id,
-                                                                "merged_commit_sha": merge_res.merged_commit_sha,
-                                                                "target_branch": mission_end.target_branch,
-                                                            },
-                                                            node_id=target_cand.node_id,
-                                                        )
-                                                    else:
-                                                        skip_reason = "AUTO_MERGE_NEEDS_HUMAN"
-                                                        skip_detail = f"merge_status:{merge_res.status}"
-                                            except Exception as auto_merge_exc:
-                                                skip_reason = "AUTO_MERGE_NEEDS_HUMAN"
-                                                skip_detail = (
-                                                    getattr(auto_merge_exc, "code", None)
-                                                    or str(auto_merge_exc)[:200]
-                                                )
-                                        if skip_reason:
-                                            auto_merge_paused = True
-                                            self.store.update_workflow_run_status(
-                                                mission_id,
-                                                "paused_for_human",
-                                                pause_reason=skip_reason,
-                                                only_if_non_terminal=True,
-                                                expected_generation=run_generation,
-                                            )
-                                            self._emit_event(
-                                                mission_id,
-                                                "workflow_auto_merge_skipped",
-                                                {
-                                                    "candidate_id": target_cand.candidate_id,
-                                                    "reason": skip_reason,
-                                                    "detail": skip_detail,
-                                                },
-                                                node_id=target_cand.node_id,
-                                            )
+                        auto_merge_paused = self._try_auto_delivery(
+                            mission_id, run_generation, graph, write_nodes, frozen_obj,
+                        )
                         if not auto_merge_paused:
                             # P0-1: Atomically verify EVERY graph node is persistently `completed` in the SAME SQLite txn
                             # as updating workflow/mission to `completed` (prevents any concurrent resume slip)!

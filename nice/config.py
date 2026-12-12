@@ -89,10 +89,6 @@ DEFAULT_PROTECTED_PATH_PATTERNS: tuple[str, ...] = (
     "payment/",
     "billing/",
     "crypto/",
-    "nice/core/approval.py",
-    "nice/core/router.py",
-    "nice/core/workspace.py",
-    "nice/runtime/process.py",
     ".github/",
 )
 

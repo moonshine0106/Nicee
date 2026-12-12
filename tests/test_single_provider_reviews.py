@@ -20,6 +20,80 @@ class TestSingleProviderReviews(unittest.TestCase):
     setUp = fixture.TestWorkflowPhaseC.setUp
     tearDown = fixture.TestWorkflowPhaseC.tearDown
 
+    def test_segmented_automatic_review_and_merge(self):
+        self._large_diff(False)
+
+    def test_segmented_review_wrong_last_digest_does_not_land(self):
+        self._large_diff(True)
+
+    def test_final_checkpoint_resumes_delivery_without_another_model_call(self):
+        self._large_diff(False, checkpoint=True)
+
+    def _large_diff(self, corrupt, *, checkpoint=False):
+        graph = {"format_version": 2, "nodes": [
+            fixture._node("write", "execute", "Write", native_model="gpt-6.2-sol", execution_mode="modify_code"),
+            fixture._node("verify", "review", "Review", provider="antigravity",
+                          native_model="gemini-4-hydrogen", review_target="candidate_diff", pause_after_complete=checkpoint),
+        ], "edges": [{"edge_id": "check", "source_node_id": "write", "target_node_id": "verify"}]}
+        mission, _ = self.scheduler.create_workflow_mission(
+            repo_root=self.repo, title="Large diff", prompt="Edit app.py", workflow=graph,
+            workflow_source="auto_route", gate_commands=[("test", [sys.executable, "-c", "pass"])],
+        )
+        parts = []
+
+        async def write(m, spec, sources, cwd, *, on_before_dispatch, **kwargs):
+            self.assertEqual(spec.node_id, "write")
+            on_before_dispatch()
+            (cwd / "app.py").write_text("# large sample\n" * 12000 + "# last line\n", encoding="utf8")
+            return WorkflowNodeExecutionResult(output_text="edited")
+
+        async def review(handle, prompt, *, on_before_rpc_send, **kwargs):
+            on_before_rpc_send()
+            candidate, = self.store.list_workflow_candidates(mission.mission_id)
+            part = prompt.split("Diff part:\n", 1)[1]
+            digest = hashlib.sha256(part.encode()).hexdigest()
+            self.assertIn(digest, prompt)
+            parts.append(part)
+            result = json.loads(fixture._formal_code_review(candidate).output_text)
+            result["part_sha256"] = "bad" if corrupt and len(parts) > 1 else digest
+            return TurnResult(provider=Provider.ANTIGRAVITY, model_profile=ModelProfileName.CUSTOM,
+                              native_session_id="fake", status="completed", text=json.dumps(result), duration_s=0.1)
+
+        adapter = SimpleNamespace(open_session=AsyncMock(return_value=SimpleNamespace(native_session_id="fake")),
+                                  run_turn=AsyncMock(side_effect=review), close=AsyncMock())
+        with patch.object(self.scheduler, "_execute_node_with_real_adapter", side_effect=write), \
+             patch.object(candidates, "create_adapter", return_value=adapter):
+            done = asyncio.run(self.scheduler.run_workflow(mission.mission_id))
+        node = self.store.get_workflow_node_run(mission.mission_id, "verify")
+        if checkpoint:
+            self.assertEqual(done.status, "paused_for_human")
+            self.assertEqual(node.status, "awaiting_human")
+            self.assertEqual(self.store.list_workflow_candidates(mission.mission_id)[0].status, "ready_to_merge")
+            result = self.scheduler.confirm_node_checkpoint(
+                mission.mission_id, "verify", action="continue", expected_generation=mission.owner_generation,
+                expected_attempt_no=node.attempt_no,
+            )
+            self.assertTrue(result["should_resume"], result)
+            executor = AsyncMock(side_effect=AssertionError("completed nodes must not rerun"))
+            done = asyncio.run(self.scheduler.run_workflow(mission.mission_id, node_executor=executor))
+            executor.assert_not_awaited()
+        self.assertEqual(len(parts), 2, [(n.status, n.error_message) for n in self.store.list_latest_workflow_node_runs(mission.mission_id)])
+        self.assertIn("# last line", parts[-1])
+        candidate, = self.store.list_workflow_candidates(mission.mission_id)
+        reviews = self.store.list_workflow_candidate_reviews(candidate.candidate_id)
+        self.assertEqual(len([r for r in self.store.list_budget_reservations(mission.mission_id)
+                              if r.scope_kind == "candidate_review"]), 2)
+        if corrupt:
+            self.assertEqual(node.error_code, "FORMAL_REVIEW_REQUIRED")
+            self.assertFalse(reviews)
+            self.assertEqual(candidate.status, "active")
+        else:
+            self.assertEqual(done.status, "completed", node.error_message)
+            self.assertEqual(candidate.status, "merged")
+            receipt = self.store.get_review_receipt(reviews[0].receipt_id)
+            self.assertTrue(receipt.full_diff_reviewed)
+            self.assertEqual(hashlib.sha256("".join(parts).encode()).hexdigest(), receipt.diff_sha256)
+
     def test_protected_truncated_same_provider_review_can_land_only_through_human_path(self):
         graph = {"format_version": 2, "nodes": [
             fixture._node("impl", "execute", "Implement", provider="opencode", native_model="open/model",

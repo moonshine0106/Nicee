@@ -23,6 +23,7 @@ from nice.core.workflow_candidates import (
     rebase_workflow_candidate,
     run_candidate_gates,
     run_candidate_review,
+    review_timeout_s,
 )
 from nice.core.workflow_graph import build_default_four_stage_workflow, parse_and_validate_workflow_graph
 from nice.core.workflow_scheduler import WorkflowDagScheduler, WorkflowNodeExecutionResult
@@ -310,6 +311,7 @@ class TestWorkflowPhaseC(unittest.TestCase):
             worker_create_time_ns=12345,
         )
 
+        progress = {"tests_requested": True, "l2_self_heal_round": 2}
         # Simulate: plan_a already completed; impl_b provisioned worktree & committed in Git, THEN crashed before DB candidate insert!
         wt_mgr = WorkspaceManager()
         wt_rec = wt_mgr.provision_worktree(
@@ -343,6 +345,7 @@ class TestWorkflowPhaseC(unittest.TestCase):
             candidate_branch=wt_rec.branch_name,
             target_base_commit_sha=self.base_sha,
             worktree_start_commit_sha=self.base_sha,
+            conflict_info_json=progress,
             input_sources_json=[{"source_node_id": "plan_a", "title": "方案规划", "kind": "plan", "summary": "Plan ready", "output_text": "Plan ready"}],
         )
 
@@ -362,6 +365,7 @@ class TestWorkflowPhaseC(unittest.TestCase):
         info_b = json.loads(latest_b.conflict_info_json)
         self.assertEqual(info_b["probe_state"], "committed_unregistered")
         self.assertEqual(info_b["head_sha"], committed_sha)
+        self.assertEqual(info_b["l2_self_heal_round"], 2)
 
         # 3. Adopt committed candidate without re-running writes!
         adopted = self.scheduler.recover_write_node(
@@ -369,6 +373,8 @@ class TestWorkflowPhaseC(unittest.TestCase):
         )
         self.assertEqual(adopted["node_status"], "ready")
         self.assertEqual(adopted["workflow_status"], "running")
+        resumed = self.store.get_workflow_node_run(mission.mission_id, "impl_b")
+        self.assertEqual(json.loads(resumed.conflict_info_json), progress)
         cand_id = adopted["candidate_id"]
         cand = self.store.get_workflow_candidate(cand_id)
         assert cand is not None
@@ -741,6 +747,8 @@ class TestWorkflowPhaseC(unittest.TestCase):
                 (cwd / "extra.py").write_text("OK = True\n", encoding="utf-8")
             return WorkflowNodeExecutionResult(output_text=f"{spec.node_id} done")
 
+        progress = {"tests_requested": True, "l2_self_heal_round": 1}
+        self.store.update_workflow_node_run(m_conf.mission_id, "p_c", conflict_info_json=progress)
         paused_conf = asyncio.run(self.scheduler.run_workflow(m_conf.mission_id, node_executor=_parallel_conflict_exec))
         self.assertEqual(paused_conf.status, "paused_for_human")
         node_conf_c = self.store.get_workflow_node_run(m_conf.mission_id, "p_c")
@@ -761,9 +769,22 @@ class TestWorkflowPhaseC(unittest.TestCase):
             m_conf.mission_id, "p_c", action="pick_candidate", candidate_id=cand_a.candidate_id
         )
         self.assertEqual(resolved["workflow_status"], "running")
+        # Simulate a shutdown before the worktree path was saved on the selected branch.
+        self.store.update_workflow_node_run(m_conf.mission_id, "p_c", attempt_no=2, status="running")
+        self.scheduler.suspend_for_shutdown(m_conf.mission_id, reason="WINDOW_CLOSED")
+        paused = self.store.get_workflow_node_run(m_conf.mission_id, "p_c", attempt_no=2)
+        self.assertEqual(json.loads(paused.conflict_info_json)["probe_state"], "worktree_missing")
+        # An insert failure must leave the paused attempt recoverable.
+        with patch.object(self.store, "_insert_workflow_node_run_locked", side_effect=RuntimeError("insert failed")):
+            with self.assertRaisesRegex(RuntimeError, "insert failed"):
+                self.scheduler.recover_write_node(m_conf.mission_id, "p_c", action="retry_clean")
+        self.assertEqual(self.store.get_workflow_node_run(m_conf.mission_id, "p_c", attempt_no=2).status, "paused_unknown")
+        self.scheduler.recover_write_node(m_conf.mission_id, "p_c", action="retry_clean")
+        retried = self.store.get_workflow_node_run(m_conf.mission_id, "p_c", attempt_no=3)
+        self.assertEqual(json.loads(retried.conflict_info_json), {**progress, "picked_candidate_id": cand_a.candidate_id})
         final_conf = asyncio.run(self.scheduler.run_workflow(m_conf.mission_id, node_executor=_parallel_conflict_exec))
         self.assertEqual(final_conf.status, "completed")
-        latest_c = self.store.get_workflow_node_run(m_conf.mission_id, "p_c", attempt_no=2)
+        latest_c = self.store.get_workflow_node_run(m_conf.mission_id, "p_c", attempt_no=3)
         assert latest_c is not None and latest_c.candidate_id is not None
         self.assertEqual(latest_c.status, "completed")
 
@@ -977,6 +998,94 @@ class TestWorkflowPhaseC(unittest.TestCase):
                         pass
             proc.terminate()
             proc.wait(timeout=5)
+
+    def _start_timeout_workflow(self, timeouts):
+        calls = []
+        graph = {"format_version": 2, "nodes": [
+            _node("write", "execute", "Write", execution_mode="modify_code"),
+            _node("review", "review", "Review", provider="antigravity", native_model="gemini-4-hydrogen",
+                  review_target="candidate_diff"),
+        ], "edges": [{"edge_id": "check", "source_node_id": "write", "target_node_id": "review"}]}
+        mission, _ = self.scheduler.create_workflow_mission(
+            repo_root=self.repo, title="Review recovery", prompt="Update app.py", workflow=graph,
+            gate_commands=[("test", [sys.executable, "-c", "assert 1"])],
+        )
+        mid = mission.mission_id
+
+        async def execute(_mission, spec, sources, cwd):
+            calls.append(spec.kind)
+            if spec.kind == "review":
+                if calls.count("review") <= timeouts:
+                    raise TimeoutError()
+                return _formal_code_review(self.store.list_workflow_candidates(mid)[0])
+            (cwd / "app.py").write_text("VALUE = 42\n", encoding="utf-8")
+            return WorkflowNodeExecutionResult(output_text="Implementation ready")
+
+        run = asyncio.run(self.scheduler.run_workflow(mid, node_executor=execute))
+        self.assertEqual(calls, ["execute", "review", "review"])
+        return mission, run, calls, execute
+
+    def test_review_timeout_retry_keeps_candidate_and_can_resume(self) -> None:
+        self.assertEqual(review_timeout_s("high", 0), 480)
+        self.assertEqual(review_timeout_s("high", 100_000, retry=True), 900)
+        m, run, calls, execute = self._start_timeout_workflow(2)
+        mid = m.mission_id
+        self.assertEqual(run.status, "paused_for_human")
+        self.assertEqual(self.store.get_mission(mid).pause_reason, "REVIEW_TIMEOUT")
+        self.scheduler.confirm_node_checkpoint(mid, "review", expected_attempt_no=1, expected_generation=m.owner_generation)
+        self.assertEqual(self.store.get_workflow_node_run(mid, "review").status, "ready")
+        done = asyncio.run(self.scheduler.run_workflow(mid, node_executor=execute))
+        self.assertEqual(done.status, "completed")
+        self.assertEqual(calls, ["execute", "review", "review", "review"])
+        self.assertEqual(len(self.store.list_workflow_candidates(mid)), 1)
+
+    def test_transient_review_timeout_recovers_automatically(self) -> None:
+        m, run, _, _ = self._start_timeout_workflow(1)
+        self.assertEqual(run.status, "completed")
+        self.assertEqual(self.store.get_workflow_node_run(m.mission_id, "review").review_verdict, "approved")
+        self.assertEqual(len(self.store.list_workflow_candidates(m.mission_id)), 1)
+
+    def test_manual_merge_after_review_timeout_completes_only_the_matching_workflow(self) -> None:
+        mission, paused, _, _ = self._start_timeout_workflow(2)
+        mid = mission.mission_id
+        self.assertEqual(paused.status, "paused_for_human")
+        candidate, = self.store.list_workflow_candidates(mid)
+
+        async def review(_mission, cand, *_args):
+            return {"output_text": _formal_code_review(cand).output_text}
+
+        evidence = asyncio.run(run_candidate_review(
+            self.store, mission, paused, candidate.candidate_id,
+            reviewer_provider="antigravity", reviewer_model="gemini-4-hydrogen", reasoning_level="low",
+            require_sandboxed_gates=False, review_executor=review,
+        ))
+        self.assertEqual(self.store.get_mission(mid).status, "paused_for_human")
+        auth = self.scheduler.merge_service.execute_candidate_merge(mid, candidate.candidate_id)
+        self.assertEqual(auth.status, "merged")
+        self.assertEqual(self.store.get_mission(mid).status, "completed")
+        self.assertEqual(self.store.get_mission(mid).pause_reason, "")
+        self.assertEqual(self.store.get_workflow_run(mid).status, "completed")
+        self.assertEqual(self.store.get_workflow_node_run(mid, "review").error_code, "REVIEW_TIMEOUT")
+        recent = {n.node_id: n for n in self.store.list_latest_workflow_node_runs(mid)}
+        self.assertEqual([n.status for n in recent.values()], ["completed", "completed"])
+        retry = recent["review"]
+        self.assertEqual((retry.attempt_no, retry.review_verdict, retry.reasoning_level), (2, "approved", "low"))
+        self.assertEqual(json.loads(retry.output_json)["receipt_id"], evidence.receipt_id)
+        self.assertEqual(self.store.reconcile_merged_reviews(), 0)
+
+        # Recreate the old on-disk state: the merge was recorded but the node was never reconciled.
+        self.store._conn.execute("DELETE FROM workflow_node_runs WHERE id = ?", (retry.id,))
+        self.store.update_workflow_run_status(mid, "failed", pause_reason="WORKFLOW_NODE_FAILED")
+        self.store.update_workflow_node_run(mid, "review", status="failed", error_code="TimeoutError")
+        self.store.update_workflow_node_run(mid, "write", status="failed")
+        self.assertEqual(self.store.reconcile_merged_reviews(mid), 0)
+        self.store.update_workflow_node_run(mid, "write", status="completed")
+        self.store.update_workflow_node_run(mid, "review", candidate_head_sha="f" * 40)
+        self.assertEqual(self.store.reconcile_merged_reviews(mid), 0)
+        self.store.update_workflow_node_run(mid, "review", candidate_head_sha=candidate.candidate_head_sha)
+        self.assertEqual(self.store.reconcile_merged_reviews(), 1)
+        self.assertEqual(self.store.get_workflow_run(mid).updated_at, auth.updated_at)
+        self.assertEqual(self.store.reconcile_merged_reviews(), 0)
 
     def test_c5_terminal_dag_reconciles_inflight_merge_on_recover(self) -> None:
         graph = {

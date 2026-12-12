@@ -13,7 +13,7 @@ interface GateCommandEditorProps {
 
 export function GateCommandEditor({ baseId, commands, onChange, disabled, toolbar, children }: GateCommandEditorProps) {
   const addGateCommandRow = () => {
-    onChange([...commands, ["pytest"]]);
+    onChange([...commands, [""]]);
   };
 
   const removeGateCommandRow = (rowIndex: number) => {

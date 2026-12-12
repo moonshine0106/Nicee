@@ -1,7 +1,24 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import Markdown from "markdown-to-jsx/react";
+import { memo, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { StudioNotice } from "../ui/StudioNotice";
 import { localSpeechTime, modelSpeechRows } from "../../shared/modelSpeech";
 import type { ModelSpeechChunk, WorkflowNodeRunDto } from "../../shared/types";
+
+// Model output is a transcript. Show link labels without navigating away or fetching images.
+const speechOptions = {
+  forceBlock: true,
+  disableParsingRawHTML: true,
+  disableAutoLink: true,
+  optimizeForStreaming: true,
+  overrides: {
+    a: ({ children, href }: { children?: ReactNode; href?: string }) => <span title={href}>{children}</span>,
+    img: ({ alt }: { alt?: string }) => <span>{alt || "图片"}</span>,
+  },
+};
+
+const SpeechText = memo(function SpeechText({ text }: { text: string }) {
+  return <div className="wf-speech-text"><Markdown options={speechOptions}>{text}</Markdown></div>;
+});
 
 export function ModelSpeechFeed({ mission, revision, nodes }: {
   mission: string; revision: string; nodes: WorkflowNodeRunDto[];
@@ -53,7 +70,7 @@ export function ModelSpeechFeed({ mission, revision, nodes }: {
   }}>
     {rows.map(row => <article key={row.key} className="wf-speech-row">
       <header><strong className="mono">{row.model}</strong><time dateTime={row.ts}>{localSpeechTime(row.ts)}</time></header>
-      <p>{row.text}</p>
+      <SpeechText text={row.text} />
     </article>)}
     {status === "error" ? (
       <StudioNotice kind="error" title="模型发言暂时无法读取" onRetry={() => {

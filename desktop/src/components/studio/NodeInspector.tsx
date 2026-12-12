@@ -1,10 +1,10 @@
 import { useId, useState } from "react";
 import { AlertTriangle, Copy, Trash } from "reicon-react";
+import type { ModelOption } from "../../state/missionState";
 import type {
   CandidateSourcePolicy,
   ExecuteNodeMode,
   GatePolicy,
-  ModelCatalogEntry,
   ModelProvider,
   ReviewNodeTarget,
   WorkflowAdvisory,
@@ -22,7 +22,7 @@ const REASONING_FALLBACK = ["low", "medium", "high", "xhigh"];
 
 interface NodeInspectorProps {
   graph: WorkflowGraphDto;
-  catalog: ModelCatalogEntry[];
+  catalog: ModelOption[];
   validation: WorkflowValidationResult;
   advisories?: WorkflowAdvisory[];
   selectedNodeId: string | null;
@@ -229,8 +229,7 @@ export function NodeInspector({
           >
             {providerCatalog.map((entry) => (
               <option key={entry.native_model} value={entry.native_model}>
-                {entry.native_model}
-                {!entry.available ? " (不可用)" : ""}
+                {entry.label}
               </option>
             ))}
             <option value="__custom__">自定义模型…</option>

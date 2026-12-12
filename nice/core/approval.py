@@ -715,7 +715,9 @@ class ApprovalBroker:
             with self.io_lock:
                 if is_cancelled_fn is not None and is_cancelled_fn():
                     if self._store is not None:
-                        self._store.revoke_pending_mission_approvals(mission_id, "MISSION_CANCELLED")
+                        self._store.revoke_pending_mission_approvals(
+                            mission_id, "MISSION_CANCELLED", expected_generation=mission_generation,
+                        )
                     return AdapterApprovalDecision(
                         approved=False,
                         reason="Denied: mission cancelled before approval reply dispatch.",
@@ -752,7 +754,9 @@ class ApprovalBroker:
                             def _finalize_dispatch_under_io_lock() -> bool:
                                 with self.io_lock:
                                     if is_cancelled_fn is not None and is_cancelled_fn():
-                                        self._store.revoke_pending_mission_approvals(mission_id, "MISSION_CANCELLED")
+                                        self._store.revoke_pending_mission_approvals(
+                                            mission_id, "MISSION_CANCELLED", expected_generation=mission_generation,
+                                        )
                                         return False
 
                                     def _refuse(reason: str) -> bool:

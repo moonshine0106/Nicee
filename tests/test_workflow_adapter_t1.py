@@ -311,6 +311,8 @@ class TestWorkflowAdapterT1(unittest.IsolatedAsyncioTestCase):
         plan_runs = [nr for nr in store.list_workflow_node_runs(mission.mission_id) if nr.node_id == "node_plan"]
         self.assertEqual(len(plan_runs), 2)
         self.assertEqual(plan_runs[-1].status, "completed")
+        attempts = {r.attempt_no for r in store.list_node_telemetry(mission.mission_id) if r.node_id == "node_plan"}
+        self.assertEqual(attempts, {1, 2})
 
         cands = store.list_workflow_candidates(mission.mission_id)
         self.assertEqual(len(cands), 1)

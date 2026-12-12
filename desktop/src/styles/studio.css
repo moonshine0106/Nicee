@@ -473,7 +473,6 @@
 .wf-run-error-block { background: var(--status-err-soft); }
 .wf-run-error-block .btn-secondary { margin-top: 8px; background: var(--bg-raised); }
 .wf-run-output { font-size: var(--fs-ui); }
-.wf-candidates-table tbody tr.is-selected { background: var(--bg-selected); }
 @container wf-run (max-width: 810px) {
   .wf-run-split { grid-template-columns: minmax(0,1fr); gap: 16px; }
   .wf-run-inspector { border: 0; padding: 0; grid-row: 2; }

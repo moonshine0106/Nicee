@@ -93,6 +93,7 @@ from nice.core.workflow_graph import (
 from nice.core.workflow_policy import _matches_same_live_owner, _profile_for_provider_and_model
 from nice.core.workflow_planner import (
     MAX_PLANNER_GENERATION_CALLS,
+    OnDemandDagGenerationResult,
     PlannerCancelledCleanupError,
     choose_planner_model,
     generate_workflow_dag_on_demand,
@@ -490,7 +491,9 @@ def _serialize_workflow_candidates_dto(
                             if isinstance(item, str) and item.strip():
                                 issues.append(scrub_secret_text(item.strip(), max_len=400))
                             elif isinstance(item, dict):
-                                txt = str(item.get("detail") or item.get("title") or item.get("message") or "").strip()
+                                txt = str(item.get("issue") or item.get("detail") or item.get("title") or item.get("message") or "").strip()
+                                if txt and item.get("recommended_fix"):
+                                    txt += f" 建议：{item['recommended_fix']}"
                                 if txt:
                                     issues.append(scrub_secret_text(txt, max_len=400))
                 except Exception:
@@ -580,10 +583,16 @@ def _serialize_workflow_candidates_dto(
 
 
 def _fit_bundle_to_frame_budget(bundle: dict[str, Any], *, max_bytes: int = MAX_FRAME_BYTES - 65_536) -> dict[str, Any]:
-    """Guarantee `_serialize_mission_bundle` output fits cleanly inside NDJSON MAX_FRAME_BYTES."""
+    """Keep the current approval and status ahead of optional history and output previews."""
     encoded_len = len(json.dumps(bundle, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
     if encoded_len <= max_bytes:
         return bundle
+
+    if bundle.get("approvals"):
+        bundle["approvals"] = []
+        bundle["approvals_truncated"] = True
+        if len(json.dumps(bundle, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) <= max_bytes:
+            return bundle
 
     wf = bundle.get("workflow_run")
     if isinstance(wf, dict) and isinstance(wf.get("nodes"), list):
@@ -609,8 +618,11 @@ def _fit_bundle_to_frame_budget(bundle: dict[str, Any], *, max_bytes: int = MAX_
             if encoded_len <= max_bytes:
                 return bundle
 
-    if isinstance(bundle.get("events"), list) and len(bundle["events"]) > 30:
+    if bundle.get("events"):
         bundle["events"] = bundle["events"][-30:]
+        if len(json.dumps(bundle, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) > max_bytes:
+            for event in bundle["events"]:
+                event["payload"] = {}
     return bundle
 
 
@@ -630,11 +642,24 @@ def _serialize_mission_bundle(
     events_limit: int = 200,
     workspace_handle: str = "",
     compact_workflow_outputs: bool = False,
+    include_approval_history: bool = False,
+) -> dict[str, Any]:
+    with store.read_snapshot():
+        bundle = _read_mission_bundle(
+            store, mission_id, since_seq, events_limit, workspace_handle, compact_workflow_outputs,
+            include_approval_history,
+        )
+    return _fit_bundle_to_frame_budget(bundle)
+
+
+def _read_mission_bundle(
+    store: NiceStore, mission_id: str, since_seq: int, events_limit: int,
+    workspace_handle: str, compact_workflow_outputs: bool, include_approval_history: bool,
 ) -> dict[str, Any]:
     mission = store.get_mission(mission_id)
     if mission is None:
         raise MissionError("MISSION_NOT_FOUND", f"Mission `{mission_id}` not found.")
-    raw_aprs = store.list_mission_approvals(mission_id)
+    raw_aprs = store.list_mission_approvals(mission_id) if include_approval_history else []
     events = store.list_mission_events(mission_id, since_seq=since_seq, limit=events_limit)
 
     policies = mission.stage_models or {}
@@ -645,7 +670,10 @@ def _serialize_mission_bundle(
     def is_elapsed(apr: Any) -> bool:
         return bool(apr.deadline_at and now_utc > apr.deadline_at)
 
-    current_aprs = [a for a in raw_aprs if a.mission_generation == mission.owner_generation]
+    current_aprs = (
+        [a for a in raw_aprs if a.mission_generation == mission.owner_generation]
+        if include_approval_history else store.list_mission_prompt_records(mission_id, mission.owner_generation)
+    )
     pending_apr_rec = next((a for a in reversed(current_aprs) if a.status == ApprovalStatus.PENDING
                             and not is_elapsed(a) and mission.status not in ("completed", "failed", "cancelled")), None)
     approval_notice = None
@@ -810,7 +838,7 @@ def _serialize_mission_bundle(
         for q in store.list_latest_provider_quota_snapshots()
     ]
 
-    bundle = {
+    return {
         "summary": summary_dto,
         "events": ui_events,
         "pending_approval": pending_approval_dto if wf_run is not None else None,
@@ -845,7 +873,6 @@ def _serialize_mission_bundle(
             for apr in raw_aprs
         ],
     }
-    return _fit_bundle_to_frame_budget(bundle)
 
 
 class _StdoutWriterThread(threading.Thread):
@@ -996,6 +1023,7 @@ class WorkflowWorkerServer:
         self._io_lock = threading.RLock()
         self._manifest_lock = threading.Lock()
         self._policy_dialog_lock = threading.Lock()
+        self._model_request: threading.Thread | None = None
         self._store: NiceStore | None = None
         self._approval_broker: ApprovalBroker | None = None
         self._dag_scheduler: WorkflowDagScheduler | None = None
@@ -1007,6 +1035,7 @@ class WorkflowWorkerServer:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
         self._mission_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._mission_generations: dict[str, int] = {}
         self._mission_task_active_runner: set[str] = set()
         self._dag_relaunch_pending: dict[str, tuple[bool, str]] = {}
         self._mission_mock_scenarios: dict[str, str] = {}
@@ -1055,14 +1084,9 @@ class WorkflowWorkerServer:
 
     def _suspend_or_cancel_tasks_on_shutdown(self, reason: str, *, wait_timeout_s: float = 0.0) -> None:
         """Suspend active DAG runs on worker/window close without cancelling write nodes."""
-        dag_ids: set[str] = set(self._mission_tasks.keys())
-        if self._store is not None:
-            try:
-                for wf in self._store.list_workflow_runs(limit=200):
-                    if wf.status == "running":
-                        dag_ids.add(wf.mission_id)
-            except Exception:
-                pass
+        # The database is shared across worktrees. Only tasks launched here belong to this worker.
+        dag_ids = {mid: self._mission_generations[mid] for mid, task in self._mission_tasks.items()
+                   if mid in self._mission_generations and not task.done()}
 
         if self._approval_broker is not None:
             self._approval_broker.cancel_all_pending()
@@ -1073,8 +1097,8 @@ class WorkflowWorkerServer:
                     if mid not in self._dag_scheduler._cancelled_missions:
                         self._dag_scheduler._suspended_missions.add(mid)
                         ev = self._dag_scheduler._cancel_events.get(mid)
-                        if ev is not None:
-                            ev.set()
+                        if ev is not None and self._loop is not None:
+                            self._loop.call_soon_threadsafe(ev.set)
                         for nt in list(self._dag_scheduler._active_node_tasks.get(mid) or ()):
                             if not nt.done() and self._loop is not None:
                                 try:
@@ -1109,22 +1133,26 @@ class WorkflowWorkerServer:
         if self._dag_scheduler is not None:
             for mid in sorted(dag_ids):
                 try:
-                    self._dag_scheduler.suspend_for_shutdown(mid, reason=reason)
+                    self._dag_scheduler.suspend_for_shutdown(mid, reason=reason, expected_generation=dag_ids[mid])
                 except Exception:
                     pass
 
     def _cleanup_active_workspace_state(self, reason: str) -> None:
-        self._suspend_or_cancel_tasks_on_shutdown(reason, wait_timeout_s=0.0)
+        self._suspend_or_cancel_tasks_on_shutdown(reason, wait_timeout_s=0.0 if self.emergency_abort_reason else 2.0)
+        if reason == "WORKSPACE_SWITCHED" and (
+            any(not t.done() for t in self._mission_tasks.values())
+            or any(not t.done() for group in list(self._candidate_tasks.values()) for t in list(group))
+        ):
+            raise WorkerProtocolError("WORKSPACE_BUSY", "上个项目正在收尾，请稍后再切换。")
+        if self._store is not None:
+            for mid, generation in self._mission_generations.items():
+                self._store.revoke_pending_mission_approvals(mid, reason, expected_generation=generation)
+        self._mission_generations.clear()
         self._mission_tasks.clear()
+        self._mission_task_active_runner.clear()
+        self._dag_relaunch_pending.clear()
         self._mission_mock_scenarios.clear()
         self._candidate_tasks.clear()
-        if self._store is not None:
-            try:
-                for m in self._store.list_missions(limit=200):
-                    if m.status not in ("completed", "cancelled", "failed"):
-                        self._store.revoke_pending_mission_approvals(m.mission_id, reason)
-            except Exception:
-                pass
 
     def _trigger_emergency_abort(self, reason: str) -> None:
         if self.emergency_abort_reason is None:
@@ -1350,6 +1378,11 @@ class WorkflowWorkerServer:
     ) -> None:
         assert self._loop is not None
 
+        owner = store.get_mission(mission_id)
+        if owner is None:
+            raise MissionError("MISSION_NOT_FOUND", "待启动的任务不存在。")
+        generation = owner.owner_generation
+
         async def _run() -> None:
             cur_mock = mock_mode
             cur_scen = mock_scenario
@@ -1359,6 +1392,7 @@ class WorkflowWorkerServer:
                         mission_id,
                         mock_mode=cur_mock,
                         mock_scenario=cur_scen,
+                        expected_generation=generation,
                     )
                     with self._io_lock:
                         pending = self._dag_relaunch_pending.pop(mission_id, None)
@@ -1378,10 +1412,10 @@ class WorkflowWorkerServer:
                     self._dag_relaunch_pending.pop(mission_id, None)
                     self._mission_task_active_runner.discard(mission_id)
                 cur = store.get_mission(mission_id)
-                if cur is not None and cur.status not in ("completed", "cancelled", "failed"):
-                    store.update_workflow_run_status(
-                        mission_id, "failed", pause_reason="ORCHESTRATION_ERROR"
-                    )
+                if cur is not None and store.update_workflow_run_status(
+                    mission_id, "failed", pause_reason="ORCHESTRATION_ERROR",
+                    only_if_non_terminal=True, expected_generation=generation,
+                ):
                     dag_sched._emit_event(
                         mission_id,
                         "orchestration_error",
@@ -1403,6 +1437,7 @@ class WorkflowWorkerServer:
             raise
         with self._io_lock:
             self._mission_tasks[mission_id] = task_obj
+            self._mission_generations[mission_id] = generation
 
     def _build_models_catalog(self, cwd: Path, *, mock_mode: bool = False) -> list[dict[str, Any]]:
         catalog: list[dict[str, Any]] = []
@@ -1479,6 +1514,13 @@ class WorkflowWorkerServer:
         if not isinstance(val, bool):
             raise WorkerProtocolError("INVALID_PARAMS", f"`{key}` must be a boolean.")
         return val
+
+    @staticmethod
+    def _gate_source(params: dict[str, Any], commands: Sequence[Any]) -> str:
+        source = params.get("gate_source", "manual")
+        if source not in ("manual", "auto"):
+            raise WorkerProtocolError("INVALID_PARAMS", "`gate_source` must be manual or auto.")
+        return "manual" if commands else source
 
     @staticmethod
     def _parse_strict_gate_commands(raw_gates: Any) -> list[list[str]]:
@@ -1658,6 +1700,7 @@ class WorkflowWorkerServer:
         allow_write: bool,
         pause_after_plan_approved: bool = False,
         gate_commands: list[list[str]],
+        gate_source: str = "manual",
         catalog: list[dict[str, Any]],
         quotas: list[Any],
         budget_policy: Any,
@@ -1676,6 +1719,7 @@ class WorkflowWorkerServer:
                     {
                         "gate_commands": gate_commands,
                         "has_gate_commands": bool(gate_commands),
+                        "gate_source": gate_source,
                         "pause_after_plan_approved": pause_after_plan_approved,
                     },
                     models_catalog=catalog,
@@ -1765,327 +1809,113 @@ class WorkflowWorkerServer:
 
         return _live_readonly_planner
 
-    def _handle_request(self, req_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        if method == "ping":
-            return {
-                "pong": True,
-                "protocol_version": 2,
-                "pid": os.getpid(),
-                "bound_workspace": str(self._bound_repo_root) if self._bound_repo_root else None,
-                "db_path": str(self._bound_db_path) if self._bound_db_path else None,
-            }
-
-        if method == "bind_workspace":
-            raw_repo = str(params.get("repo_path") or params.get("repo_root") or params.get("cwd") or "").strip()
-            if not raw_repo:
-                raise WorkerProtocolError("INVALID_PARAMS", "`repo_path` or `repo_root` is required.")
-            repo_root = Path(raw_repo).resolve()
-            if params.get("create_project") is True:
-                try:
-                    WorkspaceManager().initialize_empty_repository(repo_root)
-                except FileExistsError as exc:
-                    raise WorkerProtocolError(
-                        "PROJECT_FOLDER_NOT_EMPTY", "请选择一个空文件夹。已有项目请用「绑定 Git 仓库」。"
-                    ) from exc
-                except (OSError, NiceError) as exc:
-                    raise WorkerProtocolError(
-                        "PROJECT_INIT_FAILED", "无法创建项目。请确认本机已安装 Git，并且所选文件夹可写。"
-                    ) from exc
-            workspace_handle = str(params.get("workspace_handle") or (
-                self._bound_workspace_handle if self._bound_repo_root == repo_root else ""
-            ))
-            common_dir, derived_db, repo_id = derive_authoritative_db_path(
-                repo_root, state_root=self._state_root
+    def _cancel_dag(
+        self, store: NiceStore, scheduler: WorkflowDagScheduler, mid: str, generation: int, reason: str,
+    ) -> tuple[str, int]:
+        with self._io_lock:
+            status, changed = store.cancel_workflow_run_if_active(
+                mid, pause_reason=reason, expected_generation=generation,
             )
-            eff_db = self._unsafe_test_db if self._unsafe_test_db is not None else derived_db
-            with self._io_lock:
-                if self._store is None or self._bound_db_path != eff_db:
-                    if self._store is not None:
-                        self._cleanup_active_workspace_state("WORKSPACE_SWITCHED")
-                        self._store.close()
-                        self._store = None
-                        self._approval_broker = None
-                        self._dag_scheduler = None
-                    store = NiceStore(eff_db)
-                    gate_mode = self._gate_sandbox_mode or (
-                        "unsandboxed_test_only" if self._default_mock_mode else "codex_windows_elevated"
-                    )
-                    gate_runner = QualityGateRunner(
-                        sandbox_mode=gate_mode,
-                        require_network_isolation=(gate_mode != "unsandboxed_test_only"),
-                    )
-                    broker = ApprovalBroker(store=store, io_lock=self._io_lock)
-                    dag_sched = WorkflowDagScheduler(
-                        store=store,
-                        approval_broker=broker,
-                        workspace_manager=WorkspaceManager(),
-                        gate_runner=gate_runner,
-                        require_sandboxed_gates=(gate_mode != "unsandboxed_test_only"),
-                        stream_callback=self._emit_display_event,
-                        on_approval_created=self._on_runtime_approval_created,
-                        on_state_changed=self._push_mission_snapshot,
-                        io_lock=self._io_lock,
-                    )
-                    self._store = store
-                    self._approval_broker = broker
-                    self._dag_scheduler = dag_sched
-                    self._bound_repo_root = repo_root
-                    self._bound_common_dir = common_dir
-                    self._bound_db_path = eff_db
+            if status == "stale_generation":
+                raise MissionError("STALE_MISSION_GENERATION", "任务已由其他实例接管。")
+            if status == "owner_unconfirmed":
+                raise MissionError("OWNER_TREE_EXIT_UNPROVEN", "请先确认原任务进程已退出。")
+            if changed:
+                scheduler.cancel(mid)
+                tasks = [self._mission_tasks.get(mid), *self._candidate_tasks.get(mid, ())]
+                for task in tasks:
+                    if task is not None and not task.done() and self._loop is not None:
+                        self._loop.call_soon_threadsafe(task.cancel)
+        if changed:
+            self._push_mission_snapshot(mid)
+        return status, changed
 
-                snap = capture_git_snapshot(repo_root)
-                target_branch = snap.branch or "main"
-                head_sha = snap.head_sha or get_branch_head_sha(repo_root, target_branch)
-                warnings: list[str] = []
-                git_iso_ok = True
-                try:
-                    verify_safe_git_context(repo_root)
-                except Exception as exc:
-                    git_iso_ok = False
-                    warnings.append(str(exc))
-                if not snap.is_clean:
-                    warnings.append("Main checkout has uncommitted local changes.")
-
-                common_sha = hashlib.sha256(str(common_dir).encode("utf-8")).hexdigest()
-                catalog = self._build_models_catalog(repo_root, mock_mode=self._default_mock_mode)
-                self._last_models_catalog = list(catalog)
-                self._bound_workspace_handle = workspace_handle
-                return {
-                    "repo_root": str(repo_root),
-                    "repo_label": repo_root.name or str(repo_root),
-                    "repo_common_dir": str(common_dir),
-                    "repo_common_dir_sha256": common_sha,
-                    "repo_id": repo_id,
-                    "db_path": str(eff_db),
-                    "target_branch": target_branch,
-                    "head_sha": head_sha,
-                    "working_tree_clean": bool(snap.is_clean),
-                    "models_catalog": catalog,
-                    "providers_status": self._last_providers_status,
-                    "git_isolation_ok": git_iso_ok,
-                    "gate_environment": probe_gate_environment(),
-                    "warnings": warnings,
-                    "missions_schema_ready": True,
-                }
-
-        if method == "discover_models":
-            cwd = self._validate_bound_repo_path(params)
-            catalog = self._build_models_catalog(cwd, mock_mode=self._default_mock_mode)
-            self._last_models_catalog = list(catalog)
-            return {"models_catalog": catalog, "providers_status": self._last_providers_status}
-
-        if method == "list_missions":
-            store, _ = self._require_bound()
-            limit = max(1, min(int(params.get("limit") or 50), 200))
-            summaries: list[dict[str, Any]] = []
-            for m, has_pend, is_dag in store.list_mission_summary_rows(limit=limit):
-                item = asdict(m)
-                item.update(
-                    _build_electron_summary(
-                        m,
-                        has_pending_approval=has_pend and is_dag,
-                        workflow_is_dag=is_dag,
-                        workspace_handle=self._bound_workspace_handle,
-                    )
-                )
-                summaries.append(item)
-            return {"missions": summaries}
-
-        if method in ("get_mission", "get_mission_detail"):
-            store, _ = self._require_bound()
-            mission_id = str(params.get("mission_id") or "").strip()
-            if not mission_id:
-                raise WorkerProtocolError("INVALID_PARAMS", "`mission_id` is required.")
-            since_seq = int(params.get("since_seq") or 0)
-            events_limit = max(1, min(int(params.get("events_limit") or 200), 1000))
-            return _serialize_mission_bundle(
-                store,
-                mission_id,
-                since_seq=since_seq,
-                events_limit=events_limit,
-                workspace_handle=self._bound_workspace_handle,
-            )
-
-        if method == "get_model_speech":
-            store, _ = self._require_bound()
-            mission_id = str(params.get("mission_id") or "")
-            cursor = str(params.get("cursor", "0"))
-            if not mission_id or not cursor.isascii() or not cursor.isdigit() or len(cursor) > 19 or int(cursor) > 2**63 - 1:
-                raise WorkerProtocolError("INVALID_PARAMS", "Invalid model speech cursor or mission.")
-            mission = store.get_mission(mission_id)
-            if (not mission or self._bound_workspace_handle != params.get("workspace_handle")
-                    or self._validate_bound_repo_path({}) != Path(mission.repo_root).resolve()):
-                raise WorkerProtocolError("WORKSPACE_MISMATCH", "Mission is not in the bound workspace.")
-            if params.get("owner_generation") != mission.owner_generation:
-                raise WorkerProtocolError("STALE_GENERATION", "Mission generation has changed.")
-            return store.list_model_speech_page(mission_id, int(cursor))
-
-        if method == "get_workflow_node_output":
-            store, _ = self._require_bound()
-            mission_id = str(params.get("mission_id") or "").strip()
-            node_id = str(params.get("node_id") or "").strip()
-            if not mission_id or not node_id:
-                raise WorkerProtocolError("INVALID_PARAMS", "`mission_id` and `node_id` are required.")
-            attempt_no = int(params.get("attempt_no") or 1)
-            raw_offset = int(params.get("offset") or 0)
-            raw_limit = int(params.get("limit") or 120_000)
-            if raw_offset < 0 or raw_limit < 1 or raw_limit > 180_000:
-                raise WorkerProtocolError(
-                    "INVALID_PARAMS", "`offset` must be >= 0 and `limit` must be between 1 and 180000."
-                )
-            row = store.get_workflow_node_output_row(mission_id, node_id, attempt_no=attempt_no)
-            if row is None:
-                raise MissionError(
-                    "WORKFLOW_NODE_NOT_FOUND",
-                    f"Workflow node `{node_id}` not found in mission `{mission_id}`.",
-                )
-            full_text = str(row["output_text"] or "")
-            total_chars = len(full_text)
-            start_idx = min(raw_offset, total_chars)
-            end_idx = min(total_chars, start_idx + raw_limit)
-            chunk = full_text[start_idx:end_idx]
-            return {
-                "mission_id": mission_id,
-                "node_id": row["node_id"],
-                "attempt_no": int(row["attempt_no"]),
-                "status": row["status"],
-                "review_verdict": row["review_verdict"],
-                "offset": start_idx,
-                "limit": raw_limit,
-                "total_chars": total_chars,
-                "has_more": end_idx < total_chars,
-                "next_offset": end_idx if end_idx < total_chars else None,
-                "output_text": chunk,
-            }
-
-        if method == "preview_workflow_route":
-            store, dag_sched = self._require_bound()
-            repo_root = self._validate_bound_repo_path(params)
-            prompt = str(params.get("prompt") or params.get("goal") or "").strip()
-            if not prompt or len(prompt) > 16_000:
-                raise WorkerProtocolError("INVALID_PARAMS", "`prompt` or `goal` must be 1-16000 chars.")
-            allow_write = self._parse_strict_bool(params, "allow_write", True)
-            pause_after_plan = self._parse_strict_bool(params, "pause_after_plan_approved", False)
-            gate_list = (
-                self._parse_strict_gate_commands(params.get("gate_commands"))
-                if "gate_commands" in params
-                else None
-            )
-            raw_ctx = params.get("repo_context")
-            if raw_ctx is not None and not isinstance(raw_ctx, dict):
-                raise WorkerProtocolError("INVALID_PARAMS", "`repo_context` must be an object.")
-            repo_ctx: dict[str, Any] = dict(raw_ctx) if isinstance(raw_ctx, dict) else {}
-            if gate_list is not None:
-                repo_ctx["gate_commands"] = gate_list
-                repo_ctx["has_gate_commands"] = len(gate_list) > 0
-            raw_preview_gate_source = str(params.get("gate_source") or "").strip().lower()
-            if raw_preview_gate_source in ("auto", "manual"):
-                repo_ctx["gate_source"] = raw_preview_gate_source
-            if "pause_after_plan_approved" in params:
-                repo_ctx["pause_after_plan_approved"] = pause_after_plan
+    @staticmethod
+    def _named_gates(raw_gates: Sequence[Any]) -> list[Any]:
+        if not isinstance(raw_gates, (list, tuple)):
+            raise WorkerProtocolError("INVALID_PARAMS", "`gate_commands` must be an array.")
+        gate_commands: list[Any] = []
+        for idx_g, g in enumerate(raw_gates):
+            if isinstance(g, dict):
+                gate_commands.append(g)
+            elif isinstance(g, (list, tuple)) and len(g) >= 2 and isinstance(g[1], (list, tuple)):
+                gate_commands.append((str(g[0]), list(g[1])))
+            elif isinstance(g, (list, tuple)) and all(isinstance(x, str) for x in g):
+                gate_commands.append((f"gate_{idx_g}", list(g)))
             else:
-                repo_ctx.setdefault("pause_after_plan_approved", pause_after_plan)
+                raise WorkerProtocolError("INVALID_PARAMS", f"Invalid gate command entry at index {idx_g}.")
 
-            raw_catalog = params.get("models_catalog")
-            if isinstance(raw_catalog, list) and raw_catalog:
-                catalog = raw_catalog
-            else:
-                cached = getattr(self, "_last_models_catalog", None)
-                catalog = list(cached) if isinstance(cached, list) and cached else self._build_models_catalog(
-                    repo_root,
-                    mock_mode=self._default_mock_mode,
-                )
+        return gate_commands
 
-            quotas = []
-            for prov_name in ACTIVE_PROVIDERS:
-                quotas.extend(store.list_provider_quota_snapshots(provider=prov_name, limit=4))
+    def _routing_models(
+        self, store: NiceStore, repo_root: Path, mock_mode: bool, supplied: Any = None,
+    ) -> tuple[list[dict[str, Any]], list[Any]]:
+        cached = supplied if isinstance(supplied, list) and supplied else getattr(self, "_last_models_catalog", None)
+        catalog = list(cached) if cached else self._build_models_catalog(repo_root, mock_mode=mock_mode)
+        quotas = [q for provider in ACTIVE_PROVIDERS for q in store.list_provider_quota_snapshots(provider=provider, limit=4)]
+        return catalog, quotas
 
+    def _generate_dag(
+        self, store: NiceStore, scheduler: WorkflowDagScheduler, repo_root: Path, prompt: str,
+        context: dict[str, Any], catalog: list[dict[str, Any]], quotas: list[Any], *,
+        allow_write: bool, mock_mode: bool, target_branch: str = "main",
+    ) -> OnDemandDagGenerationResult:
+        """A draft and a direct launch share the same planner call, accounting scope and timeout."""
+        common = resolve_git_common_dir(repo_root)
+        scope = store.ensure_planner_scope_mission(
+            self._derive_planner_scope_id(common, prompt, allow_write),
+            repo_root=str(repo_root), repo_common_dir=str(common), goal=prompt, target_branch=target_branch,
+        )
+        budget = scheduler.budget_manager
+        planner = self._make_on_demand_planner_callable(
+            repo_root=repo_root, goal=prompt, allow_write=allow_write, mock_mode=mock_mode,
+            pause_after_plan_approved=context["pause_after_plan_approved"],
+            gate_commands=context["gate_commands"], gate_source=context["gate_source"],
+            catalog=catalog, quotas=quotas, budget_policy=budget.policy,
+        )
+        coro = generate_workflow_dag_on_demand(
+            prompt, context, planner_call=planner, models_catalog=catalog, budget_policy=budget.policy,
+            provider_quotas=quotas, allow_write=allow_write, gate_commands=context["gate_commands"],
+            require_budget_context=True, budget_manager=budget, store=store,
+            mission_id=scope.mission_id, owner_generation=scope.owner_generation,
+        )
+        return self._run_coro_with_cancel_on_timeout(
+            coro, timeout_s=float(getattr(self, "_planner_rpc_timeout_s", 60.0))
+        )
+
+    def _plan_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        store, scheduler = self._require_bound()
+        repo_root = self._validate_bound_repo_path(params)
+        prompt = str(params.get("prompt") or params.get("goal") or "").strip()
+        if not prompt or len(prompt) > 16_000:
+            raise WorkerProtocolError("INVALID_PARAMS", "`prompt` or `goal` must be 1-16000 chars.")
+        preview = method == "preview_workflow_route"
+        allow_write = self._parse_strict_bool(params, "allow_write", True)
+        raw_ctx = params.get("repo_context") if preview else None
+        if raw_ctx is not None and not isinstance(raw_ctx, dict):
+            raise WorkerProtocolError("INVALID_PARAMS", "`repo_context` must be an object.")
+        context = dict(raw_ctx or {})
+        if "gate_commands" in params or not preview:
+            commands = self._parse_strict_gate_commands(params.get("gate_commands", []))
+            context.update(gate_commands=commands, has_gate_commands=bool(commands))
+        context["gate_source"] = self._gate_source({**context, **params}, context.get("gate_commands") or [])
+        if "pause_after_plan_approved" in params or "pause_after_plan_approved" not in context:
+            context["pause_after_plan_approved"] = self._parse_strict_bool(params, "pause_after_plan_approved", False)
+        mock = self._default_mock_mode if preview else self._parse_strict_bool(params, "mock_mode", self._default_mock_mode)
+        if mock and not self._default_mock_mode:
+            raise WorkerProtocolError("MOCK_MODE_DISABLED", "Mock planning requires a --mock-mode worker.")
+        catalog, quotas = self._routing_models(store, repo_root, mock, params.get("models_catalog") if preview else None)
+        if preview:
             decision = route_workflow_template(
-                prompt,
-                repo_ctx,
-                models_catalog=catalog,
-                budget_policy=dag_sched.budget_manager.policy,
-                provider_quotas=quotas,
-                allow_write=allow_write,
+                prompt, context, models_catalog=catalog, budget_policy=scheduler.budget_manager.policy,
+                provider_quotas=quotas, allow_write=allow_write,
             )
-            return {
-                "auto_route_enabled": is_auto_route_enabled(),
-                "route": decision.to_dict(),
-            }
+            return {"auto_route_enabled": is_auto_route_enabled(), "route": decision.to_dict()}
+        return self._generate_dag(
+            store, scheduler, repo_root, prompt, context, catalog, quotas, allow_write=allow_write, mock_mode=mock,
+        ).to_dict()
 
-        if method == "generate_workflow_dag":
-            store, dag_sched = self._require_bound()
-            repo_root = self._validate_bound_repo_path(params)
-            prompt = str(params.get("prompt") or params.get("goal") or "").strip()
-            if not prompt or len(prompt) > 16_000:
-                raise WorkerProtocolError("INVALID_PARAMS", "`prompt` or `goal` must be 1-16000 chars.")
-            allow_write = self._parse_strict_bool(params, "allow_write", True)
-            pause_after_plan = self._parse_strict_bool(params, "pause_after_plan_approved", False)
-            gate_list = (
-                self._parse_strict_gate_commands(params["gate_commands"])
-                if "gate_commands" in params
-                else []
-            )
-            mock_mode = self._parse_strict_bool(params, "mock_mode", self._default_mock_mode)
-            if mock_mode and not self._default_mock_mode:
-                raise WorkerProtocolError(
-                    "MOCK_MODE_DISABLED",
-                    "Simulated `mock_mode` planner runs are only allowed when worker starts with `--mock-mode`.",
-                )
-
-            cached = getattr(self, "_last_models_catalog", None)
-            catalog = list(cached) if isinstance(cached, list) and cached else self._build_models_catalog(
-                repo_root,
-                mock_mode=mock_mode,
-            )
-            quotas = []
-            for prov_name in ACTIVE_PROVIDERS:
-                quotas.extend(store.list_provider_quota_snapshots(provider=prov_name, limit=4))
-
-            common_dir = resolve_git_common_dir(repo_root)
-            scope_id = self._derive_planner_scope_id(common_dir, prompt, allow_write)
-            scope_rec = store.ensure_planner_scope_mission(
-                scope_id,
-                repo_root=str(repo_root),
-                repo_common_dir=str(common_dir),
-                goal=prompt,
-            )
-
-            planner_cb = self._make_on_demand_planner_callable(
-                repo_root=repo_root,
-                goal=prompt,
-                allow_write=allow_write,
-                pause_after_plan_approved=pause_after_plan,
-                gate_commands=gate_list,
-                catalog=catalog,
-                quotas=quotas,
-                budget_policy=dag_sched.budget_manager.policy,
-                mock_mode=mock_mode,
-            )
-            coro = generate_workflow_dag_on_demand(
-                prompt,
-                {
-                    "gate_commands": gate_list,
-                    "has_gate_commands": bool(gate_list),
-                    "pause_after_plan_approved": pause_after_plan,
-                },
-                planner_call=planner_cb,
-                models_catalog=catalog,
-                budget_policy=dag_sched.budget_manager.policy,
-                provider_quotas=quotas,
-                allow_write=allow_write,
-                gate_commands=gate_list,
-                require_budget_context=True,
-                budget_manager=dag_sched.budget_manager,
-                store=store,
-                mission_id=scope_rec.mission_id,
-                owner_generation=scope_rec.owner_generation,
-            )
-            gen_res = self._run_coro_with_cancel_on_timeout(
-                coro, timeout_s=float(getattr(self, "_planner_rpc_timeout_s", 60.0))
-            )
-            return gen_res.to_dict()
-
+    def _project_policy_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "get_project_policy":
             store, _ = self._require_bound()
             repo_root = self._validate_bound_repo_path(params)
@@ -2164,269 +1994,415 @@ class WorkflowWorkerServer:
                 "policy": serialize_project_policy(updated_pol) if updated_pol is not None else None,
             }
 
-        if method == "start_mission":
-            store, dag_sched = self._require_bound()
-            repo_root = self._validate_bound_repo_path(params)
-            if params.get("workspace_handle"):
-                self._bound_workspace_handle = str(params["workspace_handle"])
-            prompt = str(params.get("prompt") or params.get("goal") or "").strip()
-            if not prompt:
-                raise WorkerProtocolError("INVALID_PARAMS", "`prompt` or `goal` is required.")
-            title = str(params.get("title") or (prompt[:72].strip() or "Nice Mission"))
-            snap_cur = capture_git_snapshot(repo_root)
-            target_branch = str(params.get("target_branch") or snap_cur.branch or "main").strip()
-            raw_gates = params.get("gate_commands") or ()
-            gate_commands: list[Any] = []
-            for idx_g, g in enumerate(raw_gates):
-                if isinstance(g, dict):
-                    gate_commands.append(g)
-                elif isinstance(g, (list, tuple)) and len(g) >= 2 and isinstance(g[1], (list, tuple)):
-                    gate_commands.append((str(g[0]), list(g[1])))
-                elif isinstance(g, (list, tuple)) and all(isinstance(x, str) for x in g):
-                    gate_commands.append((f"gate_{idx_g}", list(g)))
-                else:
-                    raise WorkerProtocolError("INVALID_PARAMS", f"Invalid gate command entry at index {idx_g}.")
+        raise WorkerProtocolError("UNKNOWN_METHOD", method)
 
-            gate_mode = params.get("gate_mode", "local")
-            if gate_mode not in ("local", "strict_offline"):
-                raise WorkerProtocolError("INVALID_PARAMS", "`gate_mode` must be local or strict_offline.")
-            raw_gate_source = params.get("gate_source", "manual")
-            if raw_gate_source not in ("manual", "auto"):
-                raise WorkerProtocolError("INVALID_PARAMS", "`gate_source` must be manual or auto.")
-            gate_source = "manual" if gate_commands else str(raw_gate_source)
-            raw_policy_id = params.get("project_policy_id")
-            if raw_policy_id is not None and (not isinstance(raw_policy_id, str) or not raw_policy_id.strip()):
-                raise WorkerProtocolError("INVALID_PARAMS", "`project_policy_id` must be a non-empty string if provided.")
-            project_policy_id = raw_policy_id.strip() if isinstance(raw_policy_id, str) else None
-            policy = store.get_project_policy(project_policy_id) if project_policy_id else None
-            if project_policy_id and policy is None:
-                raise MissionError("POLICY_NOT_FOUND", "找不到所选项目策略。")
-            if policy and policy.auto_merge_local:
-                gate_mode = "strict_offline"
-            # On-demand generation itself may cost a planner call; check before routing.
-            if (gate_commands or gate_source == "auto") and gate_mode == "strict_offline":
-                env = probe_gate_environment(gate_mode)
-                if not env["strict_offline_ready"]:
-                    recovery = (
-                        "无人值守自动合并要求严格断网门禁，请恢复严格环境或新建人工合并任务。"
-                        if policy and policy.auto_merge_local else "可关闭严格断网门禁改用本地门禁，或恢复严格环境。"
-                    )
-                    raise MissionError(
-                        "GATE_ENVIRONMENT_NOT_READY",
-                        f"严格断网门禁未就绪：{env['strict_offline_reason']} {recovery}",
-                        details={"gate_environment": env, "gate_mode": gate_mode, "recovery": recovery},
-                    )
+    def _start_mission(self, params: dict[str, Any]) -> dict[str, Any]:
+        store, dag_sched = self._require_bound()
+        repo_root = self._validate_bound_repo_path(params)
+        if params.get("workspace_handle"):
+            self._bound_workspace_handle = str(params["workspace_handle"])
+        prompt = str(params.get("prompt") or params.get("goal") or "").strip()
+        if not prompt:
+            raise WorkerProtocolError("INVALID_PARAMS", "`prompt` or `goal` is required.")
+        title = str(params.get("title") or (prompt[:72].strip() or "Nice Mission"))
+        snap_cur = capture_git_snapshot(repo_root)
+        target_branch = str(params.get("target_branch") or snap_cur.branch or "main").strip()
+        gate_commands = self._named_gates(params.get("gate_commands") or ())
+        gate_mode = params.get("gate_mode", "local")
+        if gate_mode not in ("local", "strict_offline"):
+            raise WorkerProtocolError("INVALID_PARAMS", "`gate_mode` must be local or strict_offline.")
+        gate_source = self._gate_source(params, gate_commands)
+        raw_policy_id = params.get("project_policy_id")
+        if raw_policy_id is not None and (not isinstance(raw_policy_id, str) or not raw_policy_id.strip()):
+            raise WorkerProtocolError("INVALID_PARAMS", "`project_policy_id` must be a non-empty string if provided.")
+        project_policy_id = raw_policy_id.strip() if isinstance(raw_policy_id, str) else None
+        policy = store.get_project_policy(project_policy_id) if project_policy_id else None
+        if project_policy_id and policy is None:
+            raise MissionError("POLICY_NOT_FOUND", "找不到所选项目策略。")
+        if policy and policy.auto_merge_local:
+            gate_mode = "strict_offline"
+        # On-demand generation itself may cost a planner call; check before routing.
+        if (gate_commands or gate_source == "auto") and gate_mode == "strict_offline":
+            env = probe_gate_environment(gate_mode)
+            if not env["strict_offline_ready"]:
+                recovery = (
+                    "无人值守自动合并要求严格断网门禁，请恢复严格环境或新建人工合并任务。"
+                    if policy and policy.auto_merge_local else "可关闭严格断网门禁改用本地门禁，或恢复严格环境。"
+                )
+                raise MissionError(
+                    "GATE_ENVIRONMENT_NOT_READY",
+                    f"严格断网门禁未就绪：{env['strict_offline_reason']} {recovery}",
+                    details={"gate_environment": env, "gate_mode": gate_mode, "recovery": recovery},
+                )
 
-            raw_stage_policies = params.get("stage_policies")
-            raw_stage_models = params.get("stage_models")
-            if raw_stage_policies is not None and raw_stage_models is not None:
+        raw_stage_policies = params.get("stage_policies")
+        raw_stage_models = params.get("stage_models")
+        if raw_stage_policies is not None and raw_stage_models is not None:
+            raise WorkerProtocolError(
+                "INVALID_ARGS",
+                "Cannot pass both `stage_policies` and `stage_models` in the same `start_mission` request.",
+            )
+        if raw_stage_policies is not None and not isinstance(raw_stage_policies, dict):
+            raise WorkerProtocolError("INVALID_ARGS", "`stage_policies` must be an object.")
+        if raw_stage_models is not None and not isinstance(raw_stage_models, dict):
+            raise WorkerProtocolError("INVALID_ARGS", "`stage_models` must be an object.")
+
+        if "pause_after_plan_approved" in params:
+            pause_after_plan_approved = bool(params.get("pause_after_plan_approved"))
+        elif "auto_approve_plan" in params:
+            pause_after_plan_approved = not bool(params.get("auto_approve_plan"))
+        else:
+            pause_after_plan_approved = False
+
+        mock_mode = bool(params.get("mock_mode", self._default_mock_mode))
+        if mock_mode and not self._default_mock_mode:
+            raise WorkerProtocolError(
+                "MOCK_MODE_DISABLED",
+                "Simulated `mock_mode` mission runs are only allowed when worker starts with `--mock-mode`.",
+            )
+        mock_scenario = str(params.get("mock_scenario") or "standard")
+        raw_workflow = params.get("workflow")
+        raw_max_concurrency = params.get("max_concurrency", 2)
+        if (
+            isinstance(raw_max_concurrency, bool)
+            or not isinstance(raw_max_concurrency, int)
+            or not (1 <= raw_max_concurrency <= 4)
+        ):
+            raise WorkerProtocolError(
+                "INVALID_PARAMS", "`max_concurrency` must be an integer between 1 and 4."
+            )
+
+        raw_stage_map = (
+            raw_stage_policies
+            if isinstance(raw_stage_policies, dict)
+            else (raw_stage_models if isinstance(raw_stage_models, dict) else None)
+        )
+        allow_write = self._parse_strict_bool(params, "allow_write", True)
+        auto_route_mode = str(params.get("auto_route_mode") or "").strip().lower()
+        raw_wf_source = str(params.get("workflow_source") or "manual").strip() or "manual"
+        if raw_wf_source not in ("manual", "auto_route", "generated"):
+            raise WorkerProtocolError(
+                "INVALID_PARAMS",
+                "`workflow_source` must be one of `manual`, `auto_route`, or `generated`.",
+            )
+        workflow_source = raw_wf_source
+        enforce_generated_policy = self._parse_strict_bool(params, "enforce_generated_policy", False)
+        declared_protected_paths = self._parse_strict_declared_protected_paths(params)
+        catalog = getattr(self, "_last_models_catalog", None)
+        if raw_workflow is not None:
+            graph = parse_and_validate_workflow_graph(raw_workflow)
+            if raw_stage_map is not None and has_conflicting_stage_models(graph, raw_stage_map):
                 raise WorkerProtocolError(
                     "INVALID_ARGS",
-                    "Cannot pass both `stage_policies` and `stage_models` in the same `start_mission` request.",
+                    "工作流节点模型与 stage_models 冲突，请保持一致后再启动。",
                 )
-            if raw_stage_policies is not None and not isinstance(raw_stage_policies, dict):
-                raise WorkerProtocolError("INVALID_ARGS", "`stage_policies` must be an object.")
-            if raw_stage_models is not None and not isinstance(raw_stage_models, dict):
-                raise WorkerProtocolError("INVALID_ARGS", "`stage_models` must be an object.")
-
-            if "pause_after_plan_approved" in params:
-                pause_after_plan_approved = bool(params.get("pause_after_plan_approved"))
-            elif "auto_approve_plan" in params:
-                pause_after_plan_approved = not bool(params.get("auto_approve_plan"))
+        elif auto_route_mode == "template" or (
+            auto_route_mode and auto_route_mode not in ("off", "none", "false", "0") and is_auto_route_enabled()
+        ):
+            catalog, quotas = self._routing_models(store, repo_root, mock_mode)
+            commands = [g["argv"] for g in normalize_gate_commands(gate_commands)[0]]
+            context = {
+                "gate_commands": commands, "has_gate_commands": bool(commands), "gate_source": gate_source,
+                "pause_after_plan_approved": pause_after_plan_approved,
+                "declared_protected_paths": declared_protected_paths,
+            }
+            if auto_route_mode == "on_demand":
+                generated = self._generate_dag(
+                    store, dag_sched, repo_root, prompt, context, catalog, quotas,
+                    allow_write=allow_write, mock_mode=mock_mode, target_branch=target_branch,
+                )
+                if not generated.ok or generated.decision is None:
+                    raise WorkerProtocolError(
+                        generated.error_code or "PLANNER_GENERATION_LIMIT_EXCEEDED",
+                        generated.error_message or "按需生成工作流失败，请人工确认或切换确定性模板。",
+                    )
+                decision = generated.decision
+                workflow_source = "generated"
             else:
-                pause_after_plan_approved = False
-
-            mock_mode = bool(params.get("mock_mode", self._default_mock_mode))
-            if mock_mode and not self._default_mock_mode:
-                raise WorkerProtocolError(
-                    "MOCK_MODE_DISABLED",
-                    "Simulated `mock_mode` mission runs are only allowed when worker starts with `--mock-mode`.",
+                decision = route_workflow_template(
+                    prompt, context, models_catalog=catalog, budget_policy=dag_sched.budget_manager.policy,
+                    provider_quotas=quotas, allow_write=allow_write,
                 )
-            mock_scenario = str(params.get("mock_scenario") or "standard")
-            raw_workflow = params.get("workflow")
-            raw_max_concurrency = params.get("max_concurrency", 2)
-            if (
-                isinstance(raw_max_concurrency, bool)
-                or not isinstance(raw_max_concurrency, int)
-                or not (1 <= raw_max_concurrency <= 4)
-            ):
-                raise WorkerProtocolError(
-                    "INVALID_PARAMS", "`max_concurrency` must be an integer between 1 and 4."
-                )
+                workflow_source = "auto_route"
+            graph = decision.graph
+            for path in decision.matched_protected_paths:
+                if path not in declared_protected_paths:
+                    declared_protected_paths.append(path)
+            enforce_generated_policy = True
+        else:
+            graph = build_default_four_stage_workflow(
+                raw_stage_map if raw_stage_map is not None else pick_adaptive_stage_models(catalog or []),
+                pause_after_plan_approved=pause_after_plan_approved,
+            )
+        graph = apply_pause_after_plan_to_graph(
+            graph, pause_after_plan_approved=pause_after_plan_approved
+        )
+        pause_violations = validate_pause_after_plan_requirement(
+            graph,
+            pause_after_plan_approved=pause_after_plan_approved,
+            allow_write=allow_write,
+        )
+        if pause_violations:
+            raise WorkerProtocolError(
+                "PAUSE_AFTER_PLAN_NODE_MISSING",
+                pause_violations[0].message,
+            )
 
-            raw_stage_map = (
+        if self._shutdown_event.is_set():
+            raise WorkerProtocolError("WORKER_SHUTDOWN", "工作区正在关闭。")
+        mission, _ = dag_sched.create_workflow_mission(
+            repo_root=repo_root,
+            title=title,
+            prompt=prompt,
+            workflow=graph,
+            target_branch=target_branch,
+            max_concurrency=raw_max_concurrency,
+            mock_mode=mock_mode,
+            gate_commands=gate_commands,
+            stage_models=(
                 raw_stage_policies
                 if isinstance(raw_stage_policies, dict)
                 else (raw_stage_models if isinstance(raw_stage_models, dict) else None)
-            )
-            allow_write = self._parse_strict_bool(params, "allow_write", True)
-            auto_route_mode = str(params.get("auto_route_mode") or "").strip().lower()
-            raw_wf_source = str(params.get("workflow_source") or "manual").strip() or "manual"
-            if raw_wf_source not in ("manual", "auto_route", "generated"):
-                raise WorkerProtocolError(
-                    "INVALID_PARAMS",
-                    "`workflow_source` must be one of `manual`, `auto_route`, or `generated`.",
-                )
-            workflow_source = raw_wf_source
-            enforce_generated_policy = self._parse_strict_bool(params, "enforce_generated_policy", False)
-            declared_protected_paths = self._parse_strict_declared_protected_paths(params)
-            if raw_workflow is not None:
-                graph = parse_and_validate_workflow_graph(raw_workflow)
-                if raw_stage_map is not None and has_conflicting_stage_models(graph, raw_stage_map):
-                    raise WorkerProtocolError(
-                        "INVALID_ARGS",
-                        "工作流节点模型与 stage_models 冲突，请保持一致后再启动。",
-                    )
-            elif auto_route_mode == "template" or (
-                auto_route_mode and auto_route_mode not in ("off", "none", "false", "0") and is_auto_route_enabled()
-            ):
-                cached_cat = getattr(self, "_last_models_catalog", None)
-                route_catalog = list(cached_cat) if isinstance(cached_cat, list) and cached_cat else self._build_models_catalog(
-                    repo_root,
-                    mock_mode=mock_mode,
-                )
-                route_quotas = []
-                for prov_name in ACTIVE_PROVIDERS:
-                    route_quotas.extend(store.list_provider_quota_snapshots(provider=prov_name, limit=4))
-                if auto_route_mode == "on_demand":
-                    common_dir = resolve_git_common_dir(repo_root)
-                    scope_id = self._derive_planner_scope_id(common_dir, prompt, allow_write)
-                    scope_rec = store.ensure_planner_scope_mission(
-                        scope_id,
-                        repo_root=str(repo_root),
-                        repo_common_dir=str(common_dir),
-                        goal=prompt,
-                        target_branch=target_branch,
-                    )
-                    planner_cb = self._make_on_demand_planner_callable(
-                        repo_root=repo_root,
-                        goal=prompt,
-                        allow_write=allow_write,
-                        pause_after_plan_approved=pause_after_plan_approved,
-                        gate_commands=[list(g[1]) if isinstance(g, tuple) else list(g) for g in gate_commands] if gate_commands else [],
-                        catalog=route_catalog,
-                        quotas=route_quotas,
-                        budget_policy=dag_sched.budget_manager.policy,
-                        mock_mode=mock_mode,
-                    )
-                    coro_od = generate_workflow_dag_on_demand(
-                        prompt,
-                        {
-                            "gate_commands": gate_commands,
-                            "has_gate_commands": len(gate_commands) > 0,
-                            "gate_source": gate_source,
-                            "pause_after_plan_approved": pause_after_plan_approved,
-                            "declared_protected_paths": declared_protected_paths,
-                        },
-                        planner_call=planner_cb,
-                        models_catalog=route_catalog,
-                        budget_policy=dag_sched.budget_manager.policy,
-                        provider_quotas=route_quotas,
-                        allow_write=allow_write,
-                        gate_commands=gate_commands,
-                        require_budget_context=True,
-                        budget_manager=dag_sched.budget_manager,
-                        store=store,
-                        mission_id=scope_rec.mission_id,
-                        owner_generation=scope_rec.owner_generation,
-                    )
-                    od_res = self._run_coro_with_cancel_on_timeout(
-                        coro_od, timeout_s=float(getattr(self, "_planner_rpc_timeout_s", 60.0))
-                    )
-                    if not od_res.ok or od_res.decision is None:
-                        raise WorkerProtocolError(
-                            od_res.error_code or "PLANNER_GENERATION_LIMIT_EXCEEDED",
-                            od_res.error_message or "按需生成工作流失败，请人工确认或切换确定性模板。",
-                        )
-                    graph = od_res.decision.graph
-                    for pp in od_res.decision.matched_protected_paths:
-                        if pp not in declared_protected_paths:
-                            declared_protected_paths.append(pp)
-                    workflow_source = "generated"
-                    enforce_generated_policy = True
-                else:
-                    route_decision = route_workflow_template(
-                        prompt,
-                        {
-                            "gate_commands": gate_commands,
-                            "has_gate_commands": len(gate_commands) > 0,
-                            "gate_source": gate_source,
-                            "pause_after_plan_approved": pause_after_plan_approved,
-                            "declared_protected_paths": declared_protected_paths,
-                        },
-                        models_catalog=route_catalog,
-                        budget_policy=dag_sched.budget_manager.policy,
-                        provider_quotas=route_quotas,
-                        allow_write=allow_write,
-                    )
-                    graph = route_decision.graph
-                    for pp in route_decision.matched_protected_paths:
-                        if pp not in declared_protected_paths:
-                            declared_protected_paths.append(pp)
-                    workflow_source = "auto_route"
-                    enforce_generated_policy = True
-            else:
-                graph = build_default_four_stage_workflow(
-                    raw_stage_map if raw_stage_map is not None else pick_adaptive_stage_models(getattr(self, "_last_models_catalog", []) or []),
-                    pause_after_plan_approved=pause_after_plan_approved,
-                )
-            graph = apply_pause_after_plan_to_graph(
-                graph, pause_after_plan_approved=pause_after_plan_approved
-            )
-            pause_violations = validate_pause_after_plan_requirement(
-                graph,
-                pause_after_plan_approved=pause_after_plan_approved,
-                allow_write=allow_write,
-            )
-            if pause_violations:
-                raise WorkerProtocolError(
-                    "PAUSE_AFTER_PLAN_NODE_MISSING",
-                    pause_violations[0].message,
-                )
+            ),
+            allow_write=allow_write,
+            workflow_source=workflow_source,
+            enforce_generated_policy=enforce_generated_policy,
+            models_catalog=catalog,
+            declared_protected_paths=declared_protected_paths,
+            project_policy_id=project_policy_id,
+            gate_mode=gate_mode,
+            gate_source=gate_source,
+            supervisor_pid=self._supervisor_pid,
+            supervisor_create_time_ns=self._supervisor_create_time_ns,
+            worker_pid=os.getpid(),
+            worker_create_time_ns=get_process_create_time_ns(os.getpid()),
+        )
+        self._mission_mock_scenarios[mission.mission_id] = mock_scenario
+        self._record_launcher_manifest_mission(
+            self._bound_db_path, mission.mission_id, mission.owner_generation
+        )
+        self._spawn_dag_mission_task(
+            store,
+            dag_sched,
+            mission.mission_id,
+            mock_mode=mock_mode,
+            mock_scenario=mock_scenario,
+        )
+        return _serialize_mission_bundle(
+            store,
+            mission.mission_id,
+            workspace_handle=self._bound_workspace_handle,
+        )
 
-            mission, _ = dag_sched.create_workflow_mission(
-                repo_root=repo_root,
-                title=title,
-                prompt=prompt,
-                workflow=graph,
-                target_branch=target_branch,
-                max_concurrency=raw_max_concurrency,
-                mock_mode=mock_mode,
-                gate_commands=gate_commands,
-                stage_models=(
-                    raw_stage_policies
-                    if isinstance(raw_stage_policies, dict)
-                    else (raw_stage_models if isinstance(raw_stage_models, dict) else None)
-                ),
-                allow_write=allow_write,
-                workflow_source=workflow_source,
-                enforce_generated_policy=enforce_generated_policy,
-                models_catalog=getattr(self, "_last_models_catalog", None),
-                declared_protected_paths=declared_protected_paths,
-                project_policy_id=project_policy_id,
-                gate_mode=gate_mode,
-                gate_source=gate_source,
-                supervisor_pid=self._supervisor_pid,
-                supervisor_create_time_ns=self._supervisor_create_time_ns,
-                worker_pid=os.getpid(),
-                worker_create_time_ns=get_process_create_time_ns(os.getpid()),
+    def _handle_request(self, req_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "ping":
+            return {
+                "pong": True,
+                "protocol_version": 2,
+                "pid": os.getpid(),
+                "bound_workspace": str(self._bound_repo_root) if self._bound_repo_root else None,
+                "db_path": str(self._bound_db_path) if self._bound_db_path else None,
+            }
+
+        if method == "bind_workspace":
+            raw_repo = str(params.get("repo_path") or params.get("repo_root") or params.get("cwd") or "").strip()
+            if not raw_repo:
+                raise WorkerProtocolError("INVALID_PARAMS", "`repo_path` or `repo_root` is required.")
+            repo_root = Path(raw_repo).resolve()
+            if params.get("create_project") is True:
+                try:
+                    WorkspaceManager().initialize_empty_repository(repo_root)
+                except FileExistsError as exc:
+                    raise WorkerProtocolError(
+                        "PROJECT_FOLDER_NOT_EMPTY", "请选择一个空文件夹。已有项目请用「绑定 Git 仓库」。"
+                    ) from exc
+                except (OSError, NiceError) as exc:
+                    raise WorkerProtocolError(
+                        "PROJECT_INIT_FAILED", "无法创建项目。请确认本机已安装 Git，并且所选文件夹可写。"
+                    ) from exc
+            workspace_handle = str(params.get("workspace_handle") or (
+                self._bound_workspace_handle if self._bound_repo_root == repo_root else ""
+            ))
+            common_dir, derived_db, repo_id = derive_authoritative_db_path(
+                repo_root, state_root=self._state_root
             )
-            self._mission_mock_scenarios[mission.mission_id] = mock_scenario
-            self._record_launcher_manifest_mission(
-                self._bound_db_path, mission.mission_id, mission.owner_generation
-            )
-            self._spawn_dag_mission_task(
-                store,
-                dag_sched,
-                mission.mission_id,
-                mock_mode=mock_mode,
-                mock_scenario=mock_scenario,
-            )
+            eff_db = self._unsafe_test_db if self._unsafe_test_db is not None else derived_db
+            if self._store is not None and self._bound_db_path != eff_db:
+                # Await cancellation outside the lock used by the finalizers.
+                self._cleanup_active_workspace_state("WORKSPACE_SWITCHED")
+            with self._io_lock:
+                if self._store is None or self._bound_db_path != eff_db:
+                    if self._store is not None:
+                        self._store.close()
+                        self._store = None
+                        self._approval_broker = None
+                        self._dag_scheduler = None
+                    store = NiceStore(eff_db)
+                    store.reconcile_merged_reviews()
+                    gate_mode = self._gate_sandbox_mode or (
+                        "unsandboxed_test_only" if self._default_mock_mode else "codex_windows_elevated"
+                    )
+                    gate_runner = QualityGateRunner(
+                        sandbox_mode=gate_mode,
+                        require_network_isolation=(gate_mode != "unsandboxed_test_only"),
+                    )
+                    broker = ApprovalBroker(store=store, io_lock=self._io_lock)
+                    dag_sched = WorkflowDagScheduler(
+                        store=store,
+                        approval_broker=broker,
+                        workspace_manager=WorkspaceManager(),
+                        gate_runner=gate_runner,
+                        require_sandboxed_gates=(gate_mode != "unsandboxed_test_only"),
+                        stream_callback=self._emit_display_event,
+                        on_approval_created=self._on_runtime_approval_created,
+                        on_state_changed=self._push_mission_snapshot,
+                        io_lock=self._io_lock,
+                    )
+                    self._store = store
+                    self._approval_broker = broker
+                    self._dag_scheduler = dag_sched
+                    self._bound_repo_root = repo_root
+                    self._bound_common_dir = common_dir
+                    self._bound_db_path = eff_db
+
+                snap = capture_git_snapshot(repo_root)
+                target_branch = snap.branch or "main"
+                head_sha = snap.head_sha or get_branch_head_sha(repo_root, target_branch)
+                warnings: list[str] = []
+                git_iso_ok = True
+                try:
+                    verify_safe_git_context(repo_root)
+                except Exception as exc:
+                    git_iso_ok = False
+                    warnings.append(str(exc))
+                if not snap.is_clean:
+                    warnings.append("Main checkout has uncommitted local changes.")
+
+                common_sha = hashlib.sha256(str(common_dir).encode("utf-8")).hexdigest()
+                deferred = params.get("defer_discovery") is True and not self._default_mock_mode
+                if deferred:
+                    self._last_providers_status = []
+                    catalog = []
+                else:
+                    catalog = self._build_models_catalog(repo_root, mock_mode=self._default_mock_mode)
+                self._last_models_catalog = list(catalog)
+                self._bound_workspace_handle = workspace_handle
+                return {
+                    "repo_root": str(repo_root),
+                    "repo_label": repo_root.name or str(repo_root),
+                    "repo_common_dir": str(common_dir),
+                    "repo_common_dir_sha256": common_sha,
+                    "repo_id": repo_id,
+                    "db_path": str(eff_db),
+                    "target_branch": target_branch,
+                    "head_sha": head_sha,
+                    "working_tree_clean": bool(snap.is_clean),
+                    "models_catalog": catalog,
+                    "providers_status": self._last_providers_status,
+                    "discovery_pending": deferred,
+                    "git_isolation_ok": git_iso_ok,
+                    "gate_environment": probe_gate_environment(),
+                    "warnings": warnings,
+                    "missions_schema_ready": True,
+                }
+
+        if method == "discover_models":
+            cwd = self._validate_bound_repo_path(params)
+            catalog = self._build_models_catalog(cwd, mock_mode=self._default_mock_mode)
+            self._last_models_catalog = list(catalog)
+            return {"models_catalog": catalog, "providers_status": self._last_providers_status}
+
+        if method == "list_missions":
+            store, _ = self._require_bound()
+            limit = max(1, min(int(params.get("limit") or 50), 200))
+            summaries: list[dict[str, Any]] = []
+            for m, has_pend, is_dag in store.list_mission_summary_rows(limit=limit):
+                item = asdict(m)
+                item.update(
+                    _build_electron_summary(
+                        m,
+                        has_pending_approval=has_pend and is_dag,
+                        workflow_is_dag=is_dag,
+                        workspace_handle=self._bound_workspace_handle,
+                    )
+                )
+                summaries.append(item)
+            return {"missions": summaries}
+
+        if method in ("get_mission", "get_mission_detail"):
+            store, _ = self._require_bound()
+            mission_id = str(params.get("mission_id") or "").strip()
+            if not mission_id:
+                raise WorkerProtocolError("INVALID_PARAMS", "`mission_id` is required.")
+            since_seq = int(params.get("since_seq") or 0)
+            events_limit = max(1, min(int(params.get("events_limit") or 200), 1000))
             return _serialize_mission_bundle(
                 store,
-                mission.mission_id,
+                mission_id,
+                since_seq=since_seq,
+                events_limit=events_limit,
                 workspace_handle=self._bound_workspace_handle,
+                include_approval_history=method == "get_mission",
             )
+
+        if method == "get_model_speech":
+            store, _ = self._require_bound()
+            mission_id = str(params.get("mission_id") or "")
+            cursor = str(params.get("cursor", "0"))
+            if not mission_id or not cursor.isascii() or not cursor.isdigit() or len(cursor) > 19 or int(cursor) > 2**63 - 1:
+                raise WorkerProtocolError("INVALID_PARAMS", "Invalid model speech cursor or mission.")
+            mission = store.get_mission(mission_id)
+            if (not mission or self._bound_workspace_handle != params.get("workspace_handle")
+                    or self._validate_bound_repo_path({}) != Path(mission.repo_root).resolve()):
+                raise WorkerProtocolError("WORKSPACE_MISMATCH", "Mission is not in the bound workspace.")
+            if params.get("owner_generation") != mission.owner_generation:
+                raise WorkerProtocolError("STALE_GENERATION", "Mission generation has changed.")
+            return store.list_model_speech_page(mission_id, int(cursor))
+
+        if method == "get_workflow_node_output":
+            store, _ = self._require_bound()
+            mission_id = str(params.get("mission_id") or "").strip()
+            node_id = str(params.get("node_id") or "").strip()
+            if not mission_id or not node_id:
+                raise WorkerProtocolError("INVALID_PARAMS", "`mission_id` and `node_id` are required.")
+            attempt_no = int(params.get("attempt_no") or 1)
+            raw_offset = int(params.get("offset") or 0)
+            raw_limit = int(params.get("limit") or 120_000)
+            if raw_offset < 0 or raw_limit < 1 or raw_limit > 180_000:
+                raise WorkerProtocolError(
+                    "INVALID_PARAMS", "`offset` must be >= 0 and `limit` must be between 1 and 180000."
+                )
+            row = store.get_workflow_node_output_row(mission_id, node_id, attempt_no=attempt_no)
+            if row is None:
+                raise MissionError(
+                    "WORKFLOW_NODE_NOT_FOUND",
+                    f"Workflow node `{node_id}` not found in mission `{mission_id}`.",
+                )
+            full_text = str(row["output_text"] or "")
+            total_chars = len(full_text)
+            start_idx = min(raw_offset, total_chars)
+            end_idx = min(total_chars, start_idx + raw_limit)
+            chunk = full_text[start_idx:end_idx]
+            return {
+                "mission_id": mission_id,
+                "node_id": row["node_id"],
+                "attempt_no": int(row["attempt_no"]),
+                "status": row["status"],
+                "review_verdict": row["review_verdict"],
+                "offset": start_idx,
+                "limit": raw_limit,
+                "total_chars": total_chars,
+                "has_more": end_idx < total_chars,
+                "next_offset": end_idx if end_idx < total_chars else None,
+                "output_text": chunk,
+            }
+
+        if method in ("preview_workflow_route", "generate_workflow_dag"):
+            return self._plan_request(method, params)
+        if method in ("get_project_policy", "sign_project_policy", "revoke_project_policy"):
+            return self._project_policy_request(method, params)
+        if method == "start_mission":
+            return self._start_mission(params)
 
         if method == "resolve_approval":
             store, _ = self._require_bound()
@@ -2680,21 +2656,10 @@ class WorkflowWorkerServer:
                 bundle.update(rec_dag)
                 return bundle
 
-            # action == "abort"
-            changed_rows = 0
-            with self._io_lock:
-                dag_sched.cancel(mission_id)
-                _, changed_rows = store.cancel_workflow_run_if_active(
-                    mission_id, pause_reason="ABORTED_BY_USER"
-                )
-            if changed_rows > 0:
-                task_obj = self._mission_tasks.get(mission_id)
-                if task_obj is not None and not task_obj.done() and self._loop is not None:
-                    self._loop.call_soon_threadsafe(task_obj.cancel)
-                for ct in list(self._candidate_tasks.get(mission_id) or ()):
-                    if not ct.done() and self._loop is not None:
-                        self._loop.call_soon_threadsafe(ct.cancel)
-                self._push_mission_snapshot(mission_id)
+            generation = int(owner_gen) if owner_gen is not None else self._mission_generations.get(
+                mission_id, m_cur.owner_generation,
+            )
+            self._cancel_dag(store, dag_sched, mission_id, generation, "ABORTED_BY_USER")
             return _serialize_mission_bundle(store, mission_id, workspace_handle=self._bound_workspace_handle)
 
         if method == "cancel_mission":
@@ -2705,24 +2670,13 @@ class WorkflowWorkerServer:
             m_chk = store.get_mission(mission_id)
             if m_chk is None:
                 raise MissionError("MISSION_NOT_FOUND", f"Mission `{mission_id}` not found.")
-            with self._io_lock:
-                dag_sched.cancel(mission_id)
-                final_status, changed_rows = store.cancel_workflow_run_if_active(
-                    mission_id, pause_reason="CANCELLED_BY_USER"
-                )
-                already_terminal = (
-                    final_status in ("completed", "failed")
-                    or (final_status == "cancelled" and changed_rows == 0)
-                )
-            if not already_terminal:
-                task_obj = self._mission_tasks.get(mission_id)
-                if task_obj is not None and not task_obj.done() and self._loop is not None:
-                    self._loop.call_soon_threadsafe(task_obj.cancel)
-                for ct in list(self._candidate_tasks.get(mission_id) or ()):
-                    if not ct.done() and self._loop is not None:
-                        self._loop.call_soon_threadsafe(ct.cancel)
-            if changed_rows > 0:
-                self._push_mission_snapshot(mission_id)
+            generation = int(params.get("owner_generation", self._mission_generations.get(
+                mission_id, m_chk.owner_generation,
+            )))
+            final_status, changed_rows = self._cancel_dag(
+                store, dag_sched, mission_id, generation, "CANCELLED_BY_USER"
+            )
+            already_terminal = changed_rows == 0
             return {
                 "cancelled": not already_terminal,
                 "already_terminal": already_terminal,
@@ -2814,16 +2768,7 @@ class WorkflowWorkerServer:
             raw_gates = params.get("gate_commands")
             if not mission_id or not isinstance(raw_gates, list):
                 raise WorkerProtocolError("INVALID_PARAMS", "`mission_id` and array `gate_commands` are required.")
-            gate_cmds: list[Any] = []
-            for idx_g, g in enumerate(raw_gates):
-                if isinstance(g, dict):
-                    gate_cmds.append(g)
-                elif isinstance(g, (list, tuple)) and len(g) >= 2 and isinstance(g[1], (list, tuple)):
-                    gate_cmds.append((str(g[0]), list(g[1])))
-                elif isinstance(g, (list, tuple)) and all(isinstance(x, str) for x in g):
-                    gate_cmds.append((f"gate_{idx_g}", list(g)))
-                else:
-                    raise WorkerProtocolError("INVALID_PARAMS", f"Invalid gate command entry at index {idx_g}.")
+            gate_cmds = self._named_gates(raw_gates)
             norm_gates, gates_sha = normalize_gate_commands(gate_cmds)
             changed = store.update_workflow_run_gate_commands(
                 mission_id,
@@ -2836,8 +2781,7 @@ class WorkflowWorkerServer:
             return _serialize_mission_bundle(store, mission_id, workspace_handle=self._bound_workspace_handle)
 
         if method == "run_workflow_candidate_gates":
-            store, _ = self._require_bound()
-            assert self._dag_scheduler is not None
+            store, dag_sched = self._require_bound()
             mission_id = str(params.get("mission_id") or "").strip()
             candidate_id = str(params.get("candidate_id") or "").strip()
             if not mission_id or not candidate_id:
@@ -2850,16 +2794,32 @@ class WorkflowWorkerServer:
             assert self._loop is not None
             repo_r = Path(m_cur.repo_root).resolve()
 
+            checkpoint = dag_sched.gate_retry_checkpoint(wf_cur, cand)
+
             async def _run_gates_bg() -> dict[str, Any]:
                 all_passed, gate_evs, gate_ids_sha = await run_candidate_gates(
                     store,
                     wf_cur,
                     cand,
-                    gate_runner=self._dag_scheduler.gate_runner,
-                    require_sandboxed_gates=self._dag_scheduler.require_sandboxed_gates,
+                    gate_runner=dag_sched.gate_runner,
+                    require_sandboxed_gates=dag_sched.require_sandboxed_gates,
                     expected_repo_root=repo_r,
-                    managed_worktree_root=self._dag_scheduler._worktree_root_for(repo_r),
+                    managed_worktree_root=dag_sched._worktree_root_for(repo_r),
                 )
+                if (all_passed and checkpoint and not self._shutdown_event.is_set()
+                        and self._mission_generations.get(mission_id) == m_cur.owner_generation
+                        and dag_sched.gate_retry_checkpoint(wf_cur, cand) == checkpoint):
+                    # confirm_node_checkpoint revalidates current evidence, attempt and owner.
+                    resumed = dag_sched.confirm_node_checkpoint(
+                        mission_id, checkpoint.node_id, expected_generation=m_cur.owner_generation,
+                        expected_attempt_no=checkpoint.attempt_no,
+                    )
+                    if resumed["should_resume"]:
+                        # Relaunch waits for this event loop, so it must run off-loop.
+                        await asyncio.to_thread(
+                            self._ensure_dag_task_running_or_relaunch, store, dag_sched, mission_id,
+                            woke_active_loop=resumed["woke_active_loop"],
+                        )
                 self._push_mission_snapshot(mission_id)
                 bundle = _serialize_mission_bundle(store, mission_id, workspace_handle=self._bound_workspace_handle)
                 bundle["gate_run_result"] = {
@@ -2914,19 +2874,26 @@ class WorkflowWorkerServer:
             assert self._loop is not None
 
             async def _run_review_bg() -> dict[str, Any]:
-                rev_ev = await run_candidate_review(
-                    store,
-                    m_cur,
-                    wf_cur,
-                    candidate_id,
-                    reviewer_provider=rev_provider,
-                    reviewer_model=rev_model,
-                    reasoning_level=rev_reasoning,
-                    require_sandboxed_gates=self._dag_scheduler.require_sandboxed_gates,
-                    review_executor=_mock_candidate_review if mock_rev else None,
-                    custom_argv_by_provider=self._dag_scheduler.custom_argv_by_provider,
-                    budget_manager=self._dag_scheduler.budget_manager,
-                )
+                for retry in (False, True):
+                    try:
+                        rev_ev = await run_candidate_review(
+                            store,
+                            m_cur,
+                            wf_cur,
+                            candidate_id,
+                            reviewer_provider=rev_provider,
+                            reviewer_model=rev_model,
+                            reasoning_level=rev_reasoning,
+                            timeout_retry=retry,
+                            require_sandboxed_gates=self._dag_scheduler.require_sandboxed_gates,
+                            review_executor=_mock_candidate_review if mock_rev else None,
+                            custom_argv_by_provider=self._dag_scheduler.custom_argv_by_provider,
+                            budget_manager=self._dag_scheduler.budget_manager,
+                        )
+                        break
+                    except TimeoutError as exc:
+                        if retry:
+                            raise MissionError("REVIEW_TIMEOUT", "审阅重试后仍超时，已保留候选，可更换模型再试。") from exc
                 self._push_mission_snapshot(mission_id)
                 bundle = _serialize_mission_bundle(store, mission_id, workspace_handle=self._bound_workspace_handle)
                 reviewed_candidate = store.get_workflow_candidate(candidate_id)
@@ -2934,7 +2901,8 @@ class WorkflowWorkerServer:
                 bundle["candidate_review"] = {**asdict(rev_ev), **flags}
                 return bundle
 
-            self._spawn_candidate_rpc(req_id, mission_id, _run_review_bg())
+            # Each read-only turn enforces its own limit. Allow both turns plus cleanup.
+            self._spawn_candidate_rpc(req_id, mission_id, _run_review_bg(), timeout_s=31 * 60)
             return self._ASYNC_RPC_DEFERRED
 
         if method == "rebase_workflow_candidate":
@@ -3127,20 +3095,19 @@ class WorkflowWorkerServer:
             return bundle
 
         if method in ("shutdown_graceful", "control_shutdown"):
-            with self._io_lock:
-                self._suspend_or_cancel_tasks_on_shutdown("WINDOW_CLOSED", wait_timeout_s=0.5)
             self._shutdown_event.set()
+            self._suspend_or_cancel_tasks_on_shutdown("WINDOW_CLOSED", wait_timeout_s=0.5)
             return {"shutting_down": True, "closed": True}
 
         raise WorkerProtocolError("UNKNOWN_METHOD", f"Unknown method `{method}`.")
 
-    def _spawn_candidate_rpc(self, req_id: Any, mission_id: str, coro: Any) -> None:
+    def _spawn_candidate_rpc(self, req_id: Any, mission_id: str, coro: Any, *, timeout_s: float = 300.0) -> None:
         assert self._loop is not None
 
         async def _runner() -> None:
             task = asyncio.current_task()
             try:
-                result = await asyncio.wait_for(coro, timeout=300.0)
+                result = await asyncio.wait_for(coro, timeout=timeout_s)
                 if not self._shutdown_event.is_set() and not self._writer.broken:
                     self._emit_control({"id": req_id, "ok": True, "result": result})
             except asyncio.CancelledError:
@@ -3227,7 +3194,23 @@ class WorkflowWorkerServer:
             except Exception as exc:
                 self._emit_control({"id": req_id, "ok": False, "error": self._error_payload_for_exception(exc)})
 
-        if method == "sign_project_policy":
+        # Model discovery/plan generation wait on the asyncio loop. Keep stdin free
+        # for approvals, stop and shutdown. Pin the workspace until the reply.
+        model_request = method in ("discover_models", "generate_workflow_dag") or (
+            method == "preview_workflow_route" and not getattr(self, "_last_models_catalog", None)
+        ) or (method == "start_mission" and (
+            params.get("auto_route_mode") == "on_demand" or (
+                params.get("auto_route_mode") == "template" and not getattr(self, "_last_models_catalog", None)
+            )
+        ))
+        if (model_request or method == "bind_workspace") and self._model_request is not None and self._model_request.is_alive():
+            self._emit_control({"id": req_id, "ok": False, "error": {
+                "code": "MODEL_REQUEST_BUSY", "message": "正在扫描模型或生成工作流，请稍后重试。"}})
+            return
+        if model_request and not self._default_mock_mode:
+            self._model_request = threading.Thread(target=dispatch, name="nice-model-request", daemon=True)
+            self._model_request.start()
+        elif method == "sign_project_policy":
             # A user may leave the OS dialog open. The control channel must still accept revocation and shutdown.
             if not self._policy_dialog_lock.acquire(blocking=False):
                 self._emit_control({"id": req_id, "ok": False, "error": {"code": "POLICY_CONFIRMATION_PENDING", "message": "A native confirmation is already pending."}})
@@ -3284,8 +3267,7 @@ class WorkflowWorkerServer:
                 self._dispatch_line(raw_line)
         finally:
             self._shutdown_event.set()
-            with self._io_lock:
-                self._cleanup_active_workspace_state(self.emergency_abort_reason or "WORKER_EXIT")
+            self._cleanup_active_workspace_state(self.emergency_abort_reason or "WORKER_EXIT")
             if self._loop is not None:
                 try:
                     self._loop.call_soon_threadsafe(self._loop.stop)
@@ -3293,6 +3275,8 @@ class WorkflowWorkerServer:
                     pass
             if self._loop_thread is not None:
                 self._loop_thread.join(timeout=2.0)
+            if self._model_request is not None:
+                self._model_request.join(timeout=1.0)
             if self._watchdog_thread is not None:
                 self._watchdog_thread.join(timeout=1.0)
             if self._store is not None:

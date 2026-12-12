@@ -48,9 +48,11 @@ export function isL2GatePauseNode(node: WorkflowNodeRunDto | null | undefined): 
 
 function pauseExplanation(reason: string | null): Explanation {
   if (isL2ReviewBlock(reason)) {
-    return explain("gates", "候选尚未通过质量门禁", "缺少本次候选的有效门禁结果。", "在候选面板配置并运行门禁，全部通过后返回核验节点。", "重新核验会启动正式审阅，不代表任务已经完成。");
+    return explain("gates", "候选尚未通过质量门禁", "缺少本次候选的有效门禁结果。", "在候选面板配置并运行门禁，通过后若仍暂停，再返回核验节点。", "重新核验会启动正式审阅，不代表任务已经完成。");
   }
   switch (reason) {
+    case "REVIEW_TIMEOUT":
+      return explain("review", "审阅超时", "自动重试后仍超时，代码和测试结果已保留。", "继续审阅，或在「候选与合并」换个模型。", "只重新运行审阅。");
     case "AUTO_GATE_ENV_UNSUPPORTED":
       return explain("gate-environment", "环境不支持自动验证", "候选已保留，但本机缺少测试所需运行环境或依赖，未标记为可交付。", "检查缺失环境后重试，或在候选面板手动指定验证命令。", "验证通过前不会合并。");
     case "AUTO_GATE_NO_TESTS_FOUND":
@@ -61,7 +63,7 @@ function pauseExplanation(reason: string | null): Explanation {
       return explain("gate-tests", "测试未通过", "候选未通过测试。", "查看失败摘要。", "未通过的候选不会合并。");
     case "MERGE_LANDED_NEEDS_SYNC": return sync;
     case "AUTO_MERGE_NEEDS_HUMAN":
-      return explain("merge", "待人工确认合并", "测试与审阅已通过，但当前候选需由你手动确认合并（如触及受保护路径、同源审阅或工作区存在未提交改动）。", "在「候选与合并」检查变更并点击「批准并原子合并」。", "已生成的候选代码完整保留，不会丢失。");
+      return explain("merge", "待人工确认合并", "测试与审阅已通过，但当前候选需由你手动确认合并（如触及受保护路径、同源审阅或工作区存在未提交改动）。", "在「候选与合并」检查变更并点击「确认合并」。", "已生成的候选代码完整保留，不会丢失。");
     case "PROVIDER_QUOTA_EXHAUSTED": return quota;
     case "PROTECTED_PATH_APPROVAL_REQUIRED": return protectedPath;
     case "CANDIDATE_MERGE_CONFLICT": return conflict;
@@ -137,7 +139,7 @@ export function collectMissionAttention(state: InboxState): AttentionItem[] {
         let currentGateReason = "";
         if (c && isL2GatePauseNode(n)) {
           if (c.gates_passed) {
-            info = explain("gate-continue", "门禁已通过，待继续", "当前候选已取得有效门禁结果。", "回到节点决定是否继续流程。", "重跑门禁不会自动启动下游模型。");
+            info = explain("gate-continue", "门禁已通过，待继续", "当前候选已取得有效门禁结果。", "回到节点决定是否继续流程。", "继续时会复用当前的测试结果。");
             currentGateReason = info.why;
           } else if (c.gate_failure) {
             info = pauseExplanation(c.gate_failure.error_code);

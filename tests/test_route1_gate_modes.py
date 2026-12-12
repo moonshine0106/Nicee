@@ -36,10 +36,13 @@ class Route1GateTests(unittest.TestCase):
         )
         self.calls = []
 
-    def _start(self, command, mode="local"):
+    def _start(self, command, mode="local", *, auto=False, checkpoint=False):
+        graph = _make_lean_write_graph()
+        graph["nodes"][0]["pause_after_complete"] = checkpoint
         self.m, self.w = self.sched.create_workflow_mission(
             repo_root=self.repo, title="L2 tier validation", prompt="Edit src/calc.py",
-            workflow=_make_lean_write_graph(), gate_commands=[("unit", command)], gate_mode=mode,
+            workflow=graph, gate_commands=[("unit", command)], gate_mode=mode,
+            workflow_source="auto_route" if auto else "manual",
         )
 
         async def execute(_, node, sources, cwd):
@@ -53,6 +56,7 @@ class Route1GateTests(unittest.TestCase):
                     "reviewed_head_sha": re.search(r"^Head SHA:\s*([a-f0-9]{40})$", diff, re.M)[1]}
             return WorkflowNodeExecutionResult(output_text=json.dumps(data), output_json=data, review_verdict="approved")
 
+        self.execute = execute
         asyncio.run(self.sched.run_workflow(self.m.mission_id, node_executor=execute))
         self.c = self.store.list_workflow_candidates(self.m.mission_id)[-1]
 
@@ -107,14 +111,51 @@ class Route1GateTests(unittest.TestCase):
             self.sched.confirm_node_checkpoint(self.m.mission_id, node.node_id, expected_generation=self.m.owner_generation,
                                                expected_attempt_no=node.attempt_no)
         sentinel.write_text("ok")
-        ok, evs, _ = self._retry()
-        self.assertTrue(ok)
-        self.assertEqual(evs[0].candidate_head_sha, self.c.candidate_head_sha)
+        self.assertEqual(self._worker_retry(), (True, 0))
+        evs = self.store.list_workflow_candidate_gates(self.c.candidate_id)
+        self.assertEqual(evs[-1].candidate_head_sha, self.c.candidate_head_sha)
         self.assertIsNone(_serialize_workflow_candidates_dto(self.store, self.m, self.w)[0]["gate_failure"])
         self.assertEqual(self.calls, ["node_implement"])
         result = self.sched.confirm_node_checkpoint(self.m.mission_id, node.node_id, expected_generation=self.m.owner_generation,
                                                     expected_attempt_no=node.attempt_no)
         self.assertEqual(result["action"], "continue")
+
+    def _worker_retry(self):
+        worker = WorkflowWorkerServer(out_stream=io.BytesIO(), enable_live_discovery=False)
+        worker._store, worker._dag_scheduler = self.store, self.sched
+        worker._mission_generations[self.m.mission_id] = self.m.owner_generation
+        async def request():
+            worker._loop = asyncio.get_running_loop()
+            with patch.object(worker, "_spawn_candidate_rpc") as rpc:
+                worker._handle_request(1, "run_workflow_candidate_gates", {
+                    "mission_id": self.m.mission_id, "candidate_id": self.c.candidate_id,
+                })
+                detail = await rpc.call_args.args[2]
+                tasks = list(worker._mission_tasks.values())
+                await asyncio.gather(*tasks)
+                return detail["gate_run_result"]["passed"], len(tasks)
+        with patch.object(self.sched, "_custom_node_executor", self.execute):
+            return asyncio.run(request())
+
+    def test_retry_success_resumes_only_review_and_delivery(self):
+        sentinel = self.root / "prereq"
+        self._start([sys.executable, "-c", f"from pathlib import Path; Path({str(sentinel)!r}).read_text()"], auto=True)
+        self.assertEqual(self._worker_retry(), (False, 0))
+        sentinel.write_text("ok")
+        self.assertEqual(self._worker_retry(), (True, 1))
+        done = self.store.get_workflow_run(self.m.mission_id)
+        self.assertEqual(done.status, "completed")
+        self.assertEqual(self.calls, ["node_implement", "node_code_review"])
+        self.assertEqual(self.store.get_workflow_candidate(self.c.candidate_id).status, "merged")
+
+    def test_retry_respects_user_checkpoint(self):
+        sentinel = self.root / "prereq"
+        self._start([sys.executable, "-c", f"from pathlib import Path; Path({str(sentinel)!r}).read_text()"],
+                    auto=True, checkpoint=True)
+        sentinel.write_text("ok")
+        self.assertEqual(self._worker_retry(), (True, 0))
+        self.assertEqual(self.store.get_workflow_run(self.m.mission_id).status, "paused_for_human")
+        self.assertEqual(self.calls, ["node_implement"])
 
     def test_missing_executable_and_dirty_checkout_have_retryable_infra_receipts(self):
         self._start(["nice-route-1-nonexistent-test-binary-8724"])

@@ -7,6 +7,7 @@ import type {
   MissionEventDto,
   MissionPreset,
   MissionSummaryDto,
+  ModelDiscoveryDto,
   ModelCatalogEntry,
   StageId,
   StageModelSelection,
@@ -58,6 +59,26 @@ export const FALLBACK_MODEL_CATALOG: ModelCatalogEntry[] = [
     note: "Architecture review, security audit & hard debugging",
   },
 ];
+
+export type ModelOption = ModelCatalogEntry & { label: string };
+
+export function modelOptions(workspace: BoundWorkspaceInfo | null): ModelOption[] {
+  // Presets can be edited before there is a project to scan. Never treat a placeholder as a live model.
+  const catalog = workspace?.models_catalog.length ? workspace.models_catalog : FALLBACK_MODEL_CATALOG;
+  return catalog.map(entry => {
+    const status = workspace?.providers_status?.find(p => p.provider === entry.provider)?.status;
+    let hint = "";
+    if (!workspace) hint = "绑定项目后检测";
+    else if (workspace.discovery_pending) hint = "扫描中";
+    else if (!entry.available) {
+      if (status === "not_installed") hint = "CLI 未安装";
+      else if (status === "auth_required") hint = "需登录";
+      else if (status === "probe_failed" || status === "error" || !workspace.models_catalog.length) hint = "扫描失败";
+      else hint = "未检测到";
+    }
+    return { ...entry, label: hint ? `${entry.native_model}（${hint}）` : entry.native_model };
+  });
+}
 
 export interface MissionStudioState {
   workspace: BoundWorkspaceInfo | null;
@@ -155,9 +176,25 @@ function resetWorkflowToSelectedPreset(state: MissionStudioState): {
   };
 }
 
+export function finishModelScan(
+  state: MissionStudioState, workspace: BoundWorkspaceInfo, suggest: boolean,
+  result: { ok: boolean; discovery?: ModelDiscoveryDto; error?: BridgeErrorPayload } | null,
+): MissionStudioState {
+  if (state.workspace !== workspace) return state;
+  const discovery = result?.ok ? result.discovery : undefined;
+  const next = { ...state, workspace: { ...workspace, ...discovery, discovery_pending: false } };
+  if (!discovery?.models_catalog.some(model => model.available)) {
+    return { ...next, busyAction: state.busyAction === "wait_for_models" ? null : state.busyAction,
+      errorBanner: result?.error ?? { code: "DISCOVERY_FAILED",
+        message: discovery ? "未发现可用模型，请检查 CLI 登录状态后重新扫描。" : "扫描模型失败" } };
+  }
+  return suggest && !state.hasCustomWorkflowConfig && state.selectedPresetId === "default-three-model-loop"
+    ? applySuggestedModels(next) : next;
+}
+
 function invalidateRoutedWorkflow(state: MissionStudioState): MissionStudioState {
   const nextBusy =
-    state.busyAction === "preview_route" || state.busyAction === "generate_dag"
+    state.busyAction === "preview_route" || state.busyAction === "generate_dag" || state.busyAction === "wait_for_models"
       ? null
       : state.busyAction;
   if (state.workflowSource !== "manual") {
@@ -193,6 +230,9 @@ export function applyWorkspaceBound(
   const next: MissionStudioState = {
     ...state,
     workspace,
+    gateCommands: state.workspace && state.workspace.repo_common_dir_sha256 !== workspace.repo_common_dir_sha256
+      ? [] : state.gateCommands,
+    busyAction: state.busyAction === "wait_for_models" ? null : state.busyAction,
     ...reset,
     ...(state.workspace?.workspace_handle === workspace.workspace_handle
       ? {}
@@ -228,6 +268,12 @@ export function applyPauseAfterPlanChange(
   pauseAfterPlanApproved: boolean,
 ): MissionStudioState {
   return invalidateRoutedWorkflow({ ...state, pauseAfterPlanApproved });
+}
+
+// Blank draft rows are placeholders. Preserve every argument on a real command.
+export function draftTestSettings(rows: string[][]) {
+  const commands = rows.filter(row => row.some(arg => arg.trim() !== ""));
+  return { gate_commands: commands, gate_source: commands.length ? "manual" : "auto" } as const;
 }
 
 export function applyGateCommandsChange(
@@ -286,7 +332,7 @@ export function applyPresetSelected(
     routePreview: null,
     workflowSource: "manual",
     declaredProtectedPaths: [],
-    busyAction: state.busyAction === "preview_route" || state.busyAction === "generate_dag" ? null : state.busyAction,
+    busyAction: state.busyAction === "preview_route" || state.busyAction === "generate_dag" || state.busyAction === "wait_for_models" ? null : state.busyAction,
     hasCustomWorkflowConfig: found.preset_id !== "default-three-model-loop",
     stageModels: cloneStageModels(found.stage_models),
     activeWorkflow: resolvePresetWorkflow(found),
@@ -309,6 +355,7 @@ export function applyStageModelChange(
   return {
     ...state,
     hasCustomWorkflowConfig: true,
+    busyAction: state.busyAction === "wait_for_models" ? null : state.busyAction,
     stageModels: nextStageModels,
     activeWorkflow: nextWorkflow,
   };

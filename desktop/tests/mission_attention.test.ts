@@ -65,6 +65,9 @@ test("the run view never offers generic completion for an unapproved candidate r
       assert.match(html, />重新核验并启动审阅</);
       assert.doesNotMatch(html, />确认完成</);
     }
+    const timedOut = render("REVIEW_TIMEOUT", null);
+    assert.match(timedOut, />继续审阅</);
+    assert.doesNotMatch(timedOut, />确认完成<|>继续运行<|>打回重做</);
     assert.match(render("CHECKPOINT_AWAITING_HUMAN", "approved"), />确认完成</);
   } finally { await server.close(); }
 });

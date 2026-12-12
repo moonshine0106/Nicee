@@ -44,15 +44,17 @@
    - `modify_code` 节点在受管目录 `.nice/worktrees/` 中创建独立分支与 worktree，运行期间通过 `verify_isolated_workspace` 防止越界写入。
    - 节点提交变更后注册 `workflow_candidates` 记录，锁定 `target_base_commit_sha`、`candidate_head_sha`、`diff_sha256`、`files_changed`、`protected_paths_touched` 与 `contributing_providers`。
 2. **受保护路径二次授权**：
-   - 命中 `DEFAULT_PROTECTED_PATH_PATTERNS`（`auth/`、`security/`、`migrations/`、`payment/`、`billing/`、`crypto/`、核心安全模块及 `.github/`）或目标文本含高风险关键词时，强制高风险标记与人工原生确认；目标路径提取严格拒绝绝对路径与 `..` 父目录穿越。
+   - 命中 `DEFAULT_PROTECTED_PATH_PATTERNS`（`auth/`、`security/`、`migrations/`、`payment/`、`billing/`、`crypto/` 和 `.github/`）或目标文本含高风险关键词时，强制高风险标记与人工原生确认；目标路径提取严格拒绝绝对路径与 `..` 父目录穿越。
 3. **独立沙箱质量门禁（L2）**：
+   - `gate_source` 只决定测试命令来源。未找到测试时最多补测一次，`tests_requested` 与代码修复计数 `l2_self_heal_round` 分开保存。代码测试失败最多修复两轮，环境故障保留候选。
    - `QualityGateRunner` 对固定 `candidate_head_sha` 执行门禁命令，记录退出码、沙箱后端、网络隔离状态与执行后工作区洁净校验，持久化至 `quality_gates` 与 `workflow_candidate_gates`。
 4. **独立代码审查回执（L3）**：
-   - 强制由未参与当前候选代码贡献的独立审查者执行只读审查；若内联 diff 发生截断，`_verify_fixed_sha_full_diff_read` 要求审查者执行精确固定 SHA `git diff` 且输出 SHA-256 与完整 diff 严格一致。
+   - 自动合并要求独立完整审阅。超出内联上限时，Codex 使用固定提交范围的只读 Git 命令并核对完整输出。其他独立审阅者逐段接收同一份完整差异，逐段计费，每次必须确认两个提交和当前段的 SHA-256。只有全部通过才会生成完整审阅回执。单提供方的部分审阅仍需人工确认。
    - 审查结果绑定 `binding_snapshot_sha256`、`gate_receipt_ids_sha256` 与双 SHA，写入 `review_receipts` 与 `workflow_candidate_reviews`。
 5. **显式 Rebase 与双 SHA CAS 原子合并（L4）**：
    - 若目标分支推进导致候选基线落后，支持显式 `rebase_workflow_candidate` 生成新版本候选并使旧门禁/审查回执失效。
-   - 最终合并经由 Electron 主进程两阶段原生弹窗确认，校验 `owner_generation`、`receipt_id`、`binding_snapshot_sha256`、`reviewed_candidate_sha`、`old_target_sha`、`diff_sha256`、`gate_receipt_ids_sha256`，以双 ref / 双 SHA 原子事务落地，并对异常中断提供结果对账恢复。
+   - 新任务的 `auto_delivery` 根据工作流来源冻结。默认路线和按需生成的工作流自动返工并在条件满足时合并，自定义工作流保留人工合并。既有任务缺少此字段时沿用原规则。签署策略的严格门禁要求继续生效。
+   - 人工合并经由 Electron 主进程在原生弹窗前后校验 `owner_generation`、`receipt_id`、`binding_snapshot_sha256`、`reviewed_candidate_sha`、`old_target_sha`、`diff_sha256`、`gate_receipt_ids_sha256`，以双 ref / 双 SHA 原子事务落地，并对异常中断提供结果对账恢复。
 
 ---
 
@@ -78,6 +80,16 @@
 ---
 
 ## 4. 安全边界与进程治理
+
+桌面端先完成绑定，再后台探测模型，扫描期间仍可输入目标、查历史和处理审批。用户可以先提交启动请求。只有当前工作区的探测成功并发现可用模型后，界面才会提交等待中的任务。取消或编辑目标会清除启动请求。模型探测与按需规划共用一个后台请求位置，避免阻塞控制消息。停止任务前在 SQLite 写事务核对运行代次。退出与切换项目只撤销本实例持有的对应代次审批。
+
+任务详情在同一 SQLite 读事务中取出摘要、节点、审批和候选，释放事务后再检查消息大小。日常推送和 `get_mission_detail` 只展示当前审批及最近未答复的提示。完整审批记录保存在数据库中。旧接口 `get_mission` 仍可返回历史，超出消息预算时省略历史并标记 `approvals_truncated`。
+
+调度器由 `_try_auto_delivery` 统一选择交付候选。默认路线确认最后一个暂停点后，如果候选已就绪，调度器复用测试与终审回执，重新检查合并条件。用户打回和模型打回都沿用原有补测记录和修复次数。补测和修复共用一次 SQLite 事务记录上一轮失败并创建下一轮尝试，事务失败时两项一起回滚。
+
+默认任务在原窗口重跑门禁时，Worker 只对仍在等待同一候选、同一提交和同一次尝试的测试阻塞节点继续调度。沿用检查点的代次和测试凭据校验。用户设置的执行后暂停点、旧任务、自定义流程和签署策略任务仍需手动继续。
+
+Worker 的预览和规划入口共用模型目录、额度读取与测试参数解析。按需生成和直接按需启动共用规划调用及计费逻辑。调度器复用冻结的任务配置，涉及项目策略时仍实时检查撤销、到期和调用额度。桌面运行页由 `useWorkflowActions.ts` 统一处理候选操作、检查点和恢复请求，防止重复点击。
 
 - **Electron 渲染隔离**（[desktop/electron/security.ts](../desktop/electron/security.ts)、[desktop/electron/main.ts](../desktop/electron/main.ts)）：
   - 生产态仅加载 `nice-app://app/`，拒绝路径穿越、非白名单扩展名、外链导航与新窗口；

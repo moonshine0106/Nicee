@@ -184,6 +184,7 @@ def stage_desktop(destination: Path, manifest: dict) -> None:
     for package in (
         "@fontsource-variable/geist",
         "@fontsource-variable/geist-mono",
+        "markdown-to-jsx",
         "reicon-react",
         "react",
         "react-dom",

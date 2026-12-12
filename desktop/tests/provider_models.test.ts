@@ -3,7 +3,7 @@ import test from "node:test";
 import { ACTIVE_PROVIDERS, type BoundWorkspaceInfo, type ModelCatalogEntry } from "../src/shared/types";
 import { DEFAULT_BUILT_IN_PRESET, validateStageModelSelection, validatePresetRecord } from "../electron/security";
 import { applyWorkspaceBound, applyPresetsLoaded, applyStageModelChange, applySuggestedModels,
-  createInitialMissionState, DEFAULT_STAGE_MODELS, FALLBACK_MODEL_CATALOG } from "../src/state/missionState";
+  createInitialMissionState, DEFAULT_STAGE_MODELS, FALLBACK_MODEL_CATALOG, modelOptions } from "../src/state/missionState";
 import { validateWorkflowGraph } from "../src/shared/workflowGraph";
 import { buildIsolatedPythonEnv } from "../electron/workflowClient";
 
@@ -15,6 +15,19 @@ function ws(models_catalog: ModelCatalogEntry[], handle = "w_1"): BoundWorkspace
   return { workspace_handle: handle, repo_label: "fixture", models_catalog, repo_common_dir_sha256: "", target_branch: "main",
     head_sha: "", working_tree_clean: true, git_isolation_ok: true, warnings: [] };
 }
+test("template, scanning and detected Codex options do not confuse availability", () => {
+  const sol = FALLBACK_MODEL_CATALOG.find(m => m.provider === "codex")!;
+  const option = (workspace: BoundWorkspaceInfo | null) => modelOptions(workspace).find(m => m.provider === "codex")!;
+  assert.equal(option(null).label, "gpt-6.2-sol（绑定项目后检测）");
+  assert.equal(option(null).available, false);
+  assert.equal(option({ ...ws([]), discovery_pending: true }).label, "gpt-6.2-sol（扫描中）");
+  assert.equal(option(ws([])).label, "gpt-6.2-sol（扫描失败）");
+  assert.equal(option(ws([sol])).label, "gpt-6.2-sol（未检测到）");
+  const live = { ...sol, available: true };
+  assert.equal(option(ws([live])).label, live.native_model);
+  assert.equal(option({ ...ws([live]), discovery_pending: true }).label, "gpt-6.2-sol（扫描中）");
+  assert.equal(option(ws([live])).available, true);
+});
 test("only usable Phase 1 providers are admitted; four-stage graph round trips and dsh accepts off", () => {
   assert.equal(ACTIVE_PROVIDERS.length, 4);
   assert.equal(FALLBACK_MODEL_CATALOG.some(m => m.available), false);

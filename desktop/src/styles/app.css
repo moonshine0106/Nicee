@@ -1129,11 +1129,43 @@ button:disabled {
   font-variant-numeric: tabular-nums;
 }
 
-.wf-speech-row p {
-  margin: var(--sp-2) 0 0;
+.wf-speech-text {
+  margin-top: var(--sp-2);
   max-width: 75ch;
-  white-space: pre-wrap;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
+
+.wf-speech-text :where(p, ul, ol, blockquote, pre, h1, h2, h3, h4, h5, h6) {
+  margin: 0 0 0.65em;
+}
+.wf-speech-text :last-child { margin-bottom: 0; }
+.wf-speech-text :where(p, li) { white-space: pre-line; }
+.wf-speech-text :where(h1, h2, h3, h4, h5, h6) { font-size: 1.06em; font-weight: 650; }
+.wf-speech-text :where(ul, ol) { padding-inline-start: 1.6em; }
+.wf-speech-text li + li { margin-top: 0.2em; }
+.wf-speech-text li::marker { color: var(--text-secondary); }
+.wf-speech-text blockquote {
+  border-left: 3px solid var(--border-control);
+  padding-left: 0.8em;
+  color: var(--text-secondary);
+}
+.wf-speech-text code {
+  font: 0.92em var(--font-mono);
+  background: var(--bg-rail);
+  border-radius: 4px;
+  padding: 0.12em 0.32em;
+}
+.wf-speech-text pre {
+  background: var(--bg-rail);
+  border-radius: 8px;
+  padding: 0.7em 0.9em;
+  overflow-x: auto;
+  white-space: pre;
+}
+.wf-speech-text pre code { padding: 0; }
+.wf-speech-text table { display: block; overflow-x: auto; border-collapse: collapse; }
+.wf-speech-text :where(th, td) { border: 1px solid var(--border-control); padding: 0.25em 0.6em; }
 
 .studio-pre {
   margin: 0;
@@ -2309,49 +2341,6 @@ dialog.nice-modal-dialog::backdrop {
   flex-direction: column;
   gap: var(--sp-6);
   padding-top: var(--sp-2);
-}
-
-.wf-candidates-table-wrap {
-  width: 100%;
-  overflow-x: auto;
-}
-
-.wf-candidates-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: var(--fs-sm);
-  text-align: left;
-}
-
-.wf-candidates-table th {
-  position: sticky;
-  top: 0;
-  padding: var(--sp-3) var(--sp-3);
-  font-weight: 600;
-  color: var(--text-secondary);
-  background: var(--bg-surface);
-  border-bottom: 1px solid var(--border-hairline);
-  white-space: nowrap;
-}
-
-.wf-candidates-table td {
-  padding: var(--sp-3) var(--sp-3);
-  border-bottom: 1px solid var(--border-hairline);
-  color: var(--text-primary);
-  vertical-align: middle;
-  white-space: nowrap;
-}
-
-.wf-candidates-table tbody tr {
-  cursor: pointer;
-}
-
-.wf-candidates-table tbody tr:hover {
-  background: var(--bg-rail);
-}
-
-.wf-candidates-table tbody tr.is-selected {
-  background: var(--bg-rail);
 }
 
 .wf-candidate-detail {

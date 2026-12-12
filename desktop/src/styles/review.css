@@ -45,21 +45,18 @@
 /* Candidate selection */
 .wf-run-split[data-view="candidates"] { display: none; }
 .wf-candidates-panel { padding-top: 0; gap: 20px; min-width: 0; }
-.wf-candidates-table-wrap {
-  max-height: 235px;
-  border: 1px solid var(--border-control);
-  border-radius: 12px;
-}
-.wf-candidates-table { font-size: var(--fs-ui); }
-.wf-candidates-table :is(th, td) { padding: 10px 12px; }
-.wf-candidates-table th { font-weight: 500; }
-.wf-candidates-table td { white-space: normal; overflow-wrap: anywhere; }
-.wf-candidates-table tbody tr:last-child td { border-bottom: 0; }
-.wf-candidates-table .wf-source-title { text-align: start; color: var(--text-primary); }
-.wf-candidates-table tr.is-selected td:first-child { box-shadow: inset 3px 0 var(--accent-primary); }
-.wf-candidates-table tr.is-selected .wf-source-title { color: var(--accent-primary); font-weight: 600; }
-.wf-candidates-table td.text-ok { color: var(--status-ok); }
-.wf-candidates-table td.text-err { color: var(--status-err); }
+.wf-candidate-results { display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: center; }
+.wf-candidate-detail-head .wf-inspector-kind { min-width: 0; max-width: 100%; flex-wrap: wrap; }
+.wf-candidate-detail-head select { min-width: 0; max-width: 100%; width: auto; }
+.wf-candidate-more { border-top: 1px solid var(--border-hairline); padding-top: 14px; }
+.wf-candidate-more > summary, .wf-review-feedback summary { cursor: pointer; color: var(--text-secondary); }
+.wf-candidate-more > summary:hover, .wf-review-feedback summary:hover { color: var(--accent-primary); }
+.wf-candidate-more[open] > summary { margin-bottom: 12px; color: var(--text-primary); }
+.wf-candidate-more .wf-run-block { padding-top: 0; border: 0; align-items: flex-start; }
+.wf-candidate-more .wf-run-node-sub { font: var(--fs-caption) var(--font-mono); margin-bottom: 12px; }
+.wf-review-feedback { background: var(--bg-raised); border-left: 3px solid var(--accent-primary); padding: 12px 16px; }
+.wf-review-feedback .wf-action-buttons, .wf-review-feedback details { margin-top: 10px; }
+.wf-review-feedback li { line-height: 1.65; }
 .wf-candidate-detail { padding-top: 0; border: 0; gap: 18px; overflow-wrap: anywhere; }
 .wf-candidate-detail-head h3 { font-size: var(--fs-body); }
 .wf-candidate-detail-head .nice-icon { color: var(--accent-primary); }
@@ -183,8 +180,6 @@
 .bill-section article { padding: 10px; background: var(--bg-raised); border-radius: 8px; }
 
 @container wf-run (max-width: 810px) {
-  .wf-candidates-table :is(th,td) { padding-inline: 7px; }
-  .wf-candidates-table :is(th,td):nth-child(2) { display: none; }
   .patch-layout { grid-template-columns: minmax(0,1fr); }
   .patch-files { max-height: 112px; border-right: 0; border-bottom: 1px solid var(--border-hairline); }
   .run-bill > summary { gap: 10px; }

@@ -1,9 +1,9 @@
 import { useMemo, useState } from "react";
 import { AlertTriangle, ChevronLeft, Layers } from "reicon-react";
+import type { ModelOption } from "../../state/missionState";
 import type {
   BridgeErrorPayload,
   MissionPreset,
-  ModelCatalogEntry,
   StageId,
   StageModelSelection,
   WorkflowGraphDto,
@@ -33,7 +33,7 @@ interface WorkflowEditorProps {
   activePreset: MissionPreset | null;
   initialGraph: WorkflowGraphDto;
   stageModels: Record<StageId, StageModelSelection>;
-  catalog: ModelCatalogEntry[];
+  catalog: ModelOption[];
   isBusy: boolean;
   errorBanner: BridgeErrorPayload | null;
   onSaveWorkflowPreset: (payload: {

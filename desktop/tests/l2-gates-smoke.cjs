@@ -41,13 +41,14 @@ async function check() {
   ipcMain.handle("nice:set-theme", (_, value) => { nativeTheme.themeSource = value; return true; });
   ipcMain.handle("nice:list-presets", () => [DEFAULT_BUILT_IN_PRESET]);
   ipcMain.handle("nice:select-workspace-dialog", () => ({ workspace }));
-  let scans = 0;
+  let scans = 0, finishRefresh;
   const diffOffsets = [];
   const patch = "diff --git a/index.html b/index.html\n--- a/index.html\n+++ b/index.html\n@@ -4 +4 @@\n-first\n+last 🎨\n";
   const split = patch.indexOf("+last") + 2;
   let staleDiff = false;
-  ipcMain.handle("nice:discover-models", (_, handle) => {
+  ipcMain.handle("nice:discover-models", async (_, handle) => {
     assert.equal(handle, workspace.workspace_handle); scans++;
+    if (scans === 2) await new Promise(resolve => { finishRefresh = resolve; });
     return { ok: true, discovery: { models_catalog: [dsh], providers_status: [{ ...dsStatus, cli_version: "fixture-v2" }, opStatus] } };
   });
   ipcMain.handle("nice:get-workflow-candidate-diff", (_, req) => {
@@ -61,7 +62,20 @@ async function check() {
   });
   ipcMain.handle("nice:list-missions", () => ({ ok: true, missions: [summary] }));
   ipcMain.handle("nice:get-mission-detail", () => ({ ok: true, mission: detail }));
-  ipcMain.handle("nice:get-model-speech", () => ({ ok: true, page: { chunks: [], cursor: "0", has_more: false } }));
+  // Split a Markdown marker across pages as a streaming provider would.
+  const speech = [
+    "1. **拆分核心运动学模块*",
+    "*：实现速度控制\n2. **编写自动化测试**：使用 `node:test`\n\n我会把：\n- 海滨天空\n- 车轮\n\n" +
+      "### 验证结果\n```js\nconst speed = 14;\n```\n\n[src/main.mjs](file:///D:/project/src/main.mjs)\n\n" +
+      "<button>示例</button> ![示意图](https://example.invalid/pic)\n\n" +
+      '{"summary":"测试通过","private":"hidden-protocol-field"}',
+  ];
+  ipcMain.handle("nice:get-model-speech", (_, mission, cursor) => {
+    const index = Number(cursor);
+    const chunks = index < speech.length ? [{ node_id: "write", native_model: "fixture", attempt_no: 1,
+      ts: "2026-12-12T01:02:03Z", seq: String(index + 1), text: speech[index] }] : [];
+    return { ok: true, page: { chunks, cursor: String(index + chunks.length), has_more: index + 1 < speech.length } };
+  });
   ipcMain.handle("nice:launch-mission", (_, req) => {
     const valid = validateLaunchMissionRequest(req, reg);
     assert.ok(valid.ok); launches.push(valid.gate_mode);
@@ -118,7 +132,16 @@ async function check() {
   assert.equal(await js("document.querySelector('.gate-body [role=status]')"), null);
   await fillGoal();
   const launch = () => js("document.querySelector('.goal-composer .btn-primary-pill').click()");
+  await js("document.querySelector('.provider-status summary').click(); document.querySelector('.provider-status button').click()");
+  await wait(() => !!finishRefresh && js("document.querySelector('.goal-composer .btn-primary-pill').innerText.includes('扫描后启动')"), "scan pending");
   await launch();
+  await wait(() => js("document.querySelector('.goal-composer .btn-primary-pill').innerText.includes('取消等待')"), "launch queued");
+  await launch();
+  await wait(() => js("document.querySelector('.goal-composer .btn-primary-pill').innerText.includes('扫描后启动')"), "launch cancelled");
+  await launch();
+  await wait(() => js("document.querySelector('.goal-composer .btn-primary-pill').innerText.includes('取消等待')"), "queued again");
+  assert.deepEqual(launches, []);
+  finishRefresh();
   await wait(() => launches.length === 1 && js("!!document.querySelector('.wf-run-inspector')?.checkVisibility()"), "local launch completed");
   await openDraft();
   assert.equal(await js("document.querySelector('.goal-textarea').value"), "");
@@ -149,6 +172,10 @@ async function check() {
   assert.equal(await js("document.querySelector('.wf-candidates-panel').innerText.includes('测试未通过')"), false);
   assert.match(await js("document.querySelector('.wf-candidates-panel').innerText"), /单 Provider 同源审阅。.*只审阅了部分 diff。/s);
   const diffButton = name => js(`[...document.querySelectorAll('.wf-candidates-panel button')].find(b=>b.innerText===${JSON.stringify(name)}).click()`);
+  assert.equal(await js("document.querySelector('.wf-code-details').open"), false);
+  assert.equal(await js("document.querySelector('.wf-test-details').open"), false);
+  assert.equal(await js("!!document.querySelector('[aria-label=切换候选版本]')"), false);
+  await js("document.querySelector('.wf-code-details summary').click()");
   await diffButton("加载 Diff");
   await wait(() => js("document.querySelector('.wf-diff-box')?.textContent.includes('first')"), "first page of full diff");
   await diffButton("加载更多 Diff");
@@ -171,7 +198,7 @@ async function check() {
   await js("document.querySelector('[role=tab][id$=wf-tab-node]').click()");
   await wait(() => js("document.querySelector('.wf-run-inspector').innerText.includes('继续流程')"), "explicit continue after L2");
   assert.equal(checkpoints.length, 0);
-  await js(`[...document.querySelectorAll('.wf-run-inspector button')].find(b=>b.innerText==='继续流程').click()`);
+  await js(`{ const next = [...document.querySelectorAll('.wf-run-inspector button')].find(b=>b.innerText==='继续流程'); next.click(); next.click(); }`);
   await wait(() => checkpoints.length === 1, "continue only on explicit click");
   assert.deepEqual(checkpoints[0], { mission_handle: summary.mission_handle, node_id: "write", attempt_no: 1,
     owner_generation: 1, action: "continue" });
@@ -179,6 +206,20 @@ async function check() {
   const run = detail.workflow_run;
   const pushDetail = () => win.webContents.send("nice:workflow-event", { type: "mission_state_changed", detail });
   const openTab = tab => js(`document.querySelector('[role=tab][id$=wf-tab-${tab}]').click()`);
+
+  for (const tab of ["node", "events"]) {
+    await openTab(tab);
+    await wait(() => js("document.querySelector('.wf-speech-text')?.innerText.includes('测试通过')"), "formatted model speech");
+    assert.deepEqual(await js(`(() => {
+      const body = document.querySelector('.wf-speech-text');
+      return [body.querySelector("ol li strong")?.textContent, body.querySelector("li code")?.textContent,
+        body.querySelectorAll("ul li").length, body.querySelector("h3")?.textContent,
+        body.querySelector("pre code")?.textContent.trim(), body.querySelectorAll("button,a,img").length,
+        body.textContent.includes("**"), body.textContent.includes("hidden-protocol-field"),
+        body.textContent.includes("src/main.mjs"), body.textContent.includes("file:///")];
+    })()`), ["拆分核心运动学模块", "node:test", 2, "验证结果", "const speed = 14;", 0, false, false, true, false]);
+  }
+  await openTab("node");
 
   // Cache the first attempt, then deliver a snapshot with an earlier attempt listed last.
   const reads = [];
@@ -213,7 +254,8 @@ async function check() {
   });
   await openTab("candidates");
   await wait(() => js("document.querySelectorAll('.wf-candidates-panel .gate-arg-input').length === 4"), "individual arguments");
-  await diffButton("保存门禁并运行");
+  await js("document.querySelector('.wf-test-details summary').click()");
+  await diffButton("保存并运行测试");
   await wait(() => configs.length === 1 && js("!document.querySelector('.wf-candidates-panel .gate-arg-input').disabled"), "save unchanged");
   assert.deepEqual(configs[0], [["node", "--test", "test with spaces.cjs", ""]]);
   await js(`{
@@ -221,7 +263,11 @@ async function check() {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ' 新 文件.cjs ');
     input.dispatchEvent(new Event('input', { bubbles: true }));
   }`);
-  await diffButton("保存门禁并运行");
+  detail.summary.goal = "updated while editing gates";
+  pushDetail();
+  await wait(() => js("document.querySelector('.run-heading h1').textContent.includes('updated while editing gates')"), "background update");
+  await js("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))");
+  await diffButton("保存并运行测试");
   await wait(() => configs.length === 2, "save edited");
   assert.deepEqual(configs[1], [["node", "--test", " 新 文件.cjs ", ""]]);
 
@@ -239,9 +285,16 @@ async function check() {
   pushDetail();
   const panelHas = text => js(`document.querySelector('.wf-candidate-detail')?.innerText.includes('${text}')`);
   const rework = "按审阅意见打回修改";
+  const switchVersion = index => js(`{
+    const select = document.querySelector('[aria-label=切换候选版本]');
+    select.selectedIndex = ${index};
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  }`);
+  await wait(() => panelHas("fix cand_new"), "latest version selected automatically");
+  await switchVersion(0);
   await wait(() => panelHas("fix cand_exact"), "older candidate feedback");
   assert.equal(await panelHas(rework), false);
-  await js("document.querySelector('.wf-candidates-panel tbody tr:last-child').click()");
+  await switchVersion(1);
   await wait(() => panelHas(rework), "matching review");
   current.reviews[0].diff_sha256 = "0".repeat(64);
   pushDetail();
@@ -253,6 +306,39 @@ async function check() {
   await wait(() => checkpoints.length === 2, "rework matching candidate");
   assert.deepEqual(checkpoints[1], { mission_handle: summary.mission_handle, node_id: "review", attempt_no: 2,
     owner_generation: 1, action: "rework", comment: "fix cand_new" });
+  const opened = [];
+  ipcMain.handle("nice:open-workspace", (_, handle) => {
+    opened.push(reg.getWorkspaceRoot(handle));
+    return { ok: true };
+  });
+  const hasFolder = () => js("document.querySelector('.wf-run-actions').innerText.includes('打开工作目录')");
+  assert.equal(await hasFolder(), false);
+  Object.assign(run.nodes.at(-1), { error_code: "REVIEW_TIMEOUT", error_message: "审阅连续两次超时" });
+  run.candidates.at(-1).reviews = [];
+  detail.summary.pause_reason = "REVIEW_TIMEOUT";
+  pushDetail();
+  await openTab("node");
+  await wait(() => js("document.querySelector('.wf-run-inspector')?.innerText.includes('立即查看并确认') || document.querySelector('.wf-run-inspector')?.innerText.includes('继续审阅')"), "review attention");
+  assert.equal(await js("document.querySelector('.wf-run-actions').innerText.includes('继续运行')"), false);
+  assert.ok(await js("document.querySelector('.wf-run-actions, .wf-run-inspector') && document.body.innerText.includes('继续审阅')"));
+  await js("[...document.querySelectorAll('.wf-run-inspector button')].find(b=>b.innerText==='立即查看并确认')?.click()");
+  await wait(() => js("document.querySelector('.wf-run-inspector')?.innerText.includes('继续审阅')"), "resume review");
+  await js("[...document.querySelectorAll('.wf-run-inspector button')].find(b=>b.innerText==='继续审阅').click()");
+  await wait(() => checkpoints.length === 3, "retry just the review node");
+  assert.deepEqual(checkpoints[2], { mission_handle: summary.mission_handle, node_id: "review", attempt_no: 2,
+    owner_generation: 1, action: "continue" });
+  current.status = "merged";
+  run.nodes.at(-1).status = "completed";
+  run.status = detail.summary.status = "completed";
+  detail.summary.pause_reason = "";
+  pushDetail();
+  await wait(hasFolder, "open workspace in overview");
+  await openTab("candidates");
+  await wait(() => panelHas("代码变更"), "merged candidate");
+  assert.equal(await js("!!document.querySelector('.wf-test-details, .wf-review-details')"), false);
+  await js("[...document.querySelectorAll('.wf-run-actions button')].find(b=>b.innerText.includes('打开工作目录')).click()");
+  await wait(() => opened.length === 1, "open bound project directory");
+  assert.deepEqual(opened, [scratch]);
   win.destroy();
 }
 

@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 from pathlib import Path
+from unittest.mock import patch
 import subprocess
 import sys
 import tempfile
@@ -49,6 +50,25 @@ class TestAutoGateDetector(unittest.TestCase):
             self.assertEqual(name, "auto-unittest")
             self.assertIn("unittest", argv)
             self.assertIn("tests", argv)
+
+    def test_embedded_python_discovers_project_imports_without_dirtying_candidate(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nice_embed_") as td:
+            wt = Path(td)
+            (wt / "calc.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
+            (wt / "tests").mkdir()
+            (wt / "tests" / "test_calc.py").write_text(
+                "import unittest\nfrom calc import add\nclass T(unittest.TestCase):\n"
+                "    def test_sum(self): self.assertEqual(add(2, 3), 5)\n", encoding="utf-8",
+            )
+            with patch("nice.core.auto_gates.sys") as runtime:
+                runtime.executable = sys.executable
+                runtime.flags.isolated = 1
+                (_, argv), = detect_candidate_gates(wt).commands
+            # -I reproduces the portable interpreter's missing current directory.
+            run = subprocess.run([argv[0], "-I", *argv[1:]], cwd=wt, capture_output=True, text=True, timeout=15)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("Ran 1 test", run.stderr)
+            self.assertFalse(list(wt.rglob("*.pyc")))
 
     def test_detects_pytest_disables_cacheprovider_and_flags_missing_pytest(self) -> None:
         with tempfile.TemporaryDirectory(prefix="nice_ag_pytest_") as td:
@@ -455,6 +475,21 @@ class TestAutoGateEndToEndWorkflow(unittest.TestCase):
         )
 
     def test_auto_gate_l3_changes_requested_triggers_bounded_rework_and_lands_ready_to_merge(self) -> None:
+        self._exercise_delivery("original")
+
+    def test_bootstrap_then_two_test_fixes_and_review_rework(self) -> None:
+        self._exercise_delivery("bootstrap")
+
+    def test_supplied_command_keeps_test_fixes_review_rework_and_delivery(self) -> None:
+        self._exercise_delivery("supplied")
+
+    def test_review_rework_does_not_reset_exhausted_test_fixes(self) -> None:
+        self._exercise_delivery("regression")
+
+    def test_manual_rework_keeps_test_progress(self) -> None:
+        self._exercise_delivery("manual_rework")
+
+    def _exercise_delivery(self, scenario: str) -> None:
         from nice.desktop_workflow_worker import _serialize_workflow_candidates_dto
 
         with tempfile.TemporaryDirectory(prefix="nice_l3_rework_") as td:
@@ -480,22 +515,21 @@ class TestAutoGateEndToEndWorkflow(unittest.TestCase):
                         "recommended_for": ["review"],
                     },
                 ]
+                gates = [("unit", [sys.executable, "-m", "unittest", "discover", "-s", "tests"])] if scenario == "supplied" else []
+                source = "manual" if gates else "auto"
                 decision = route_workflow_template(
-                    "做个小游戏",
-                    {"gate_source": "auto", "gate_commands": []},
-                    models_catalog=catalog,
-                    allow_write=True,
+                    "做个小游戏", {"gate_source": source, "gate_commands": gates},
+                    models_catalog=catalog, allow_write=True,
                 )
+                graph = decision.graph.to_dict()
+                if scenario == "manual_rework":
+                    for spec in graph["nodes"]:
+                        if spec.get("review_target") == "candidate_diff":
+                            spec["pause_after_complete"] = True
                 mission, _ = sched.create_workflow_mission(
-                    repo_root=repo,
-                    title="做个小游戏",
-                    prompt="做个小游戏",
-                    workflow=decision.graph,
-                    gate_commands=(),
-                    gate_source="auto",
-                    workflow_source="auto_route",
-                    enforce_generated_policy=True,
-                    models_catalog=catalog,
+                    repo_root=repo, title="做个小游戏", prompt="做个小游戏",
+                    workflow=graph, gate_commands=gates, gate_source=source,
+                    workflow_source="auto_route", enforce_generated_policy=True, models_catalog=catalog,
                 )
 
                 impl_round = 0
@@ -508,8 +542,14 @@ class TestAutoGateEndToEndWorkflow(unittest.TestCase):
                     if node.kind == "execute" and node.execution_mode == "modify_code":
                         impl_round += 1
                         has_feedback = any(s.get("kind") == "review_feedback" for s in sources)
+                        if scenario == "bootstrap" and impl_round == 1:
+                            (cwd / "game.py").write_text("def ok(): return False\n", encoding="utf-8")
+                            return WorkflowNodeExecutionResult(output_text="no tests yet")
+                        passes = scenario == "original" or impl_round >= (4 if scenario == "bootstrap" else 3)
+                        if scenario in ("regression", "manual_rework") and rev_round:
+                            passes = False
                         (cwd / "game.py").write_text(
-                            f"IGNORE_REPEAT = {bool(has_feedback)}\ndef ok(): return True\n",
+                            f"# attempt {impl_round}\nIGNORE_REPEAT = {bool(has_feedback)}\ndef ok(): return {passes}\n",
                             encoding="utf-8",
                         )
                         (cwd / "tests").mkdir(exist_ok=True)
@@ -526,11 +566,12 @@ class TestAutoGateEndToEndWorkflow(unittest.TestCase):
                         lines = str(diff_src.get("output_text") or "").splitlines()
                         base_sha = next(ln.split(":", 1)[1].strip() for ln in lines if ln.startswith("Base SHA:"))
                         head_sha = next(ln.split(":", 1)[1].strip() for ln in lines if ln.startswith("Head SHA:"))
-                        if rev_round == 1:
+                        if rev_round == 1 and scenario != "manual_rework":
                             payload = {
                                 "verdict": "REVIEW_FAIL",
                                 "approved": False,
-                                "blocking_issues": ["暂停快捷键应忽略 event.repeat"],
+                                "blocking_issues": ["暂停快捷键应忽略 event.repeat",
+                                                    {"issue": "长按会反复暂停", "recommended_fix": "忽略重复按键"}],
                                 "reviewed_base_sha": base_sha,
                                 "reviewed_head_sha": head_sha,
                                 "full_diff_reviewed": True,
@@ -556,8 +597,23 @@ class TestAutoGateEndToEndWorkflow(unittest.TestCase):
                     return WorkflowNodeExecutionResult(output_text="ok")
 
                 done = asyncio.run(sched.run_workflow(mission.mission_id, node_executor=_exec))
-                self.assertEqual(done.status, "completed")
-                self.assertEqual(impl_round, 2)
+                latest = store.list_latest_workflow_node_runs(mission.mission_id)
+                if scenario == "manual_rework":
+                    checkpoint, = [n for n in latest if n.status == "awaiting_human"]
+                    result = sched.confirm_node_checkpoint(
+                        mission.mission_id, checkpoint.node_id, expected_generation=mission.owner_generation,
+                        expected_attempt_no=checkpoint.attempt_no, action="rework", comment="完善实现",
+                    )
+                    self.assertTrue(result["should_resume"])
+                    done = asyncio.run(sched.run_workflow(mission.mission_id, node_executor=_exec))
+                    latest = store.list_latest_workflow_node_runs(mission.mission_id)
+                if scenario in ("regression", "manual_rework"):
+                    self.assertEqual(done.status, "paused_for_human")
+                    self.assertIn("L2_SELF_HEAL_EXHAUSTED", [n.error_code for n in latest])
+                    self.assertEqual((impl_round, rev_round), (4, 1))
+                    return
+                self.assertEqual(done.status, "completed", [(n.node_id, n.error_code) for n in latest])
+                self.assertEqual(impl_round, {"bootstrap": 5, "supplied": 4, "original": 2}[scenario])
                 self.assertEqual(rev_round, 2)
 
                 wf_latest = store.get_workflow_run(mission.mission_id)
@@ -568,10 +624,10 @@ class TestAutoGateEndToEndWorkflow(unittest.TestCase):
                     wf_latest,
                     node_runs=store.list_workflow_node_runs(mission.mission_id),
                 )
-                first_cand_dto = dtos[0]
+                first_cand_dto = next(d for d in dtos if d["reviews"])
                 self.assertEqual(
                     first_cand_dto["reviews"][0].get("blocking_issues"),
-                    ["暂停快捷键应忽略 event.repeat"],
+                    ["暂停快捷键应忽略 event.repeat", "长按会反复暂停 建议：忽略重复按键"],
                 )
                 latest_cand_dto = dtos[-1]
                 self.assertEqual(latest_cand_dto["status"], "merged")

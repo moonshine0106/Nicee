@@ -24,6 +24,7 @@ const api: NiceDesktopApi = {
 
   // Mission Studio APIs
   selectWorkspaceDialog: (mode) => ipcRenderer.invoke("nice:select-workspace-dialog", mode),
+  openWorkspace: (workspaceHandle) => ipcRenderer.invoke("nice:open-workspace", workspaceHandle),
   discoverModels: (workspaceHandle) => ipcRenderer.invoke("nice:discover-models", workspaceHandle),
   listPresets: () => ipcRenderer.invoke("nice:list-presets"),
   savePreset: (req: SavePresetRequest) => ipcRenderer.invoke("nice:save-preset", req),

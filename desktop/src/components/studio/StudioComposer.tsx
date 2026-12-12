@@ -1,10 +1,10 @@
 import { useMemo, useRef, useState } from "react";
 import { ArrowRight, ChevronDown, FolderOpen, Nodes, Play, ShieldCheck, Sliders } from "reicon-react";
-import type { ModelCatalogEntry, ModelProvider, StageId, StageModelSelection } from "../../shared/types";
+import type { ModelProvider, StageId, StageModelSelection } from "../../shared/types";
 import { firstModelForProvider, missingModel, suggestModel } from "../../shared/providerModels";
 import { MODEL_ID_RE, ACTIVE_PROVIDERS, providerLabel } from "../../shared/types";
 import { analyzeWorkflowAdvisories, isStandardFourStageGraph } from "../../shared/workflowGraph";
-import type { MissionStudioState } from "../../state/missionState";
+import { draftTestSettings, type MissionStudioState, type ModelOption } from "../../state/missionState";
 import { NiceIcon } from "../ui/NiceIcon";
 import { NODE_KIND_ICON } from "./WorkflowCanvas";
 import { GateCommandEditor } from "./GateCommandEditor";
@@ -23,7 +23,7 @@ const REASONING_FALLBACK = ["low", "medium", "high", "xhigh"];
 interface StudioComposerProps {
   baseId: string;
   studio: MissionStudioState;
-  catalog: ModelCatalogEntry[];
+  catalog: ModelOption[];
   isBusy: boolean;
   canLaunch: boolean;
   phaseBRunnable: boolean;
@@ -71,7 +71,8 @@ export function StudioComposer({
   const isStandardGraph = isStandardFourStageGraph(studio.activeWorkflow);
   const options = useRef<HTMLDetailsElement>(null);
   const autoRoute = studio.workflowSource === "manual" && !studio.hasCustomWorkflowConfig;
-  const gateLabel = studio.gateCommands.length ? `${studio.gateCommands.length} 条测试` : "自动测试";
+  const commandCount = draftTestSettings(studio.gateCommands).gate_commands.length;
+  const gateLabel = commandCount ? `手动测试 · ${commandCount} 条` : "自动测试";
   const revealOptions = (selector: string) => {
     if (!options.current) return;
     options.current.open = true;
@@ -89,7 +90,7 @@ export function StudioComposer({
     [studio.activeWorkflow],
   );
 
-  const replacements = !studio.workspace || studio.workflowSource !== "manual" ? [] :
+  const replacements = !studio.workspace || studio.workspace.discovery_pending || studio.workflowSource !== "manual" ? [] :
     studio.activeWorkflow.nodes.filter(n => missingModel(catalog, n.model)).map(n => ({
       node: n, suggested: suggestModel(catalog, n.model, n.kind === "review"),
     }));
@@ -178,15 +179,16 @@ export function StudioComposer({
             </button>
             <button type="button" className="composer-tool" onClick={() => revealOptions(".gate-toolbar input")}>
               <NiceIcon icon={ShieldCheck} />
-              {studio.gateMode === "strict_offline" ? "严格断网" : gateLabel}
+              {gateLabel}{studio.gateMode === "strict_offline" ? " · 严格断网" : ""}
               <NiceIcon icon={ChevronDown} />
             </button>
           </div>
           {studio.workspace ? (
-            <button type="button" className="btn-primary-pill" disabled={!canLaunch}
+            <button type="button" className="btn-primary-pill" disabled={!canLaunch && studio.busyAction !== "wait_for_models"}
               title="Ctrl / ⌘ + Enter" onClick={() => void onLaunchMission()}>
               <NiceIcon icon={Play} />
-              {studio.busyAction === "launch_mission" ? "正在启动…" : "启动协作任务"}
+              {studio.busyAction === "wait_for_models" ? "取消等待" : studio.workspace.discovery_pending
+                ? "扫描后启动" : studio.busyAction === "launch_mission" ? "正在启动…" : "启动协作任务"}
             </button>
           ) : (
             <button type="button" className="btn-primary-pill" disabled={isBusy}
@@ -240,7 +242,7 @@ export function StudioComposer({
                 <button
                   type="button"
                   className="btn-inline-link"
-                  disabled={isBusy}
+                  disabled={isBusy || studio.workspace?.discovery_pending}
                   onClick={() => void onGenerateWorkflowDag()}
                 >
                   <span>{studio.busyAction === "generate_dag" ? "生成中…" : "按需生成 DAG"}</span>
@@ -281,12 +283,12 @@ export function StudioComposer({
           <NiceIcon icon={Sliders} />
           <span>高级选项</span>
           <NiceIcon icon={ChevronDown} />
-          {(studio.gateCommands.length > 0 || studio.hasCustomWorkflowConfig || studio.pauseAfterPlanApproved) && (
+          {(commandCount > 0 || studio.hasCustomWorkflowConfig || studio.pauseAfterPlanApproved) && (
             <span className="text-muted tabular-nums">
               ({[
                 studio.pauseAfterPlanApproved ? "方案确认" : "",
                 studio.hasCustomWorkflowConfig ? "已自定义流程" : "",
-                studio.gateCommands.length > 0 ? `${studio.gateCommands.length} 条门禁` : "",
+                commandCount ? gateLabel : "",
               ].filter(Boolean).join(" · ")})
             </span>
           )}
@@ -309,7 +311,7 @@ export function StudioComposer({
                 <button
                   type="button"
                   className="btn-ghost"
-                  disabled={isBusy || studio.workspace === null || studio.goal.trim().length === 0}
+                  disabled={isBusy || studio.workspace === null || studio.workspace.discovery_pending || studio.goal.trim().length === 0}
                   onClick={() => void onPreviewWorkflowRoute()}
                 >
                   <NiceIcon icon={Sliders} />
@@ -388,8 +390,7 @@ export function StudioComposer({
                   >
                     {providerCatalog.map((entry) => (
                       <option key={entry.native_model} value={entry.native_model}>
-                        {entry.native_model}
-                        {!entry.available ? " (不可用)" : ""}
+                        {entry.label}
                       </option>
                     ))}
                     <option value="__custom__">自定义模型…</option>
@@ -500,18 +501,27 @@ export function StudioComposer({
             onChange={onGateCommandsChange}
             disabled={isBusy}
             toolbar={
-              <label className="checkbox-inline" title="本地模式使用候选工作树，测试仍以当前用户权限运行，可以联网。">
-                <input type="checkbox" checked={studio.gateMode === "strict_offline"} disabled={isBusy}
-                  onChange={(e) => onStrictGatesChange(e.target.checked)} />
-                <span>严格断网门禁</span>
-              </label>
+              <>
+                <strong>{gateLabel}</strong>
+                {studio.gateCommands.length > 0 && (
+                  <button type="button" className="btn-inline-link" disabled={isBusy}
+                    onClick={() => onGateCommandsChange([])}>
+                    恢复自动测试
+                  </button>
+                )}
+                <label className="checkbox-inline" title="本地模式使用候选工作树，测试仍以当前用户权限运行，可以联网。">
+                  <input type="checkbox" checked={studio.gateMode === "strict_offline"} disabled={isBusy}
+                    onChange={(e) => onStrictGatesChange(e.target.checked)} />
+                  <span>严格断网门禁</span>
+                </label>
+              </>
             }
           >
-            {studio.gateCommands.length === 0 && (
-              <p className="wf-field-hint">
-                默认留空：Nice 会在实现提交后自动探测并独立运行项目测试；如本机缺少运行环境或无测试，将保留候选并如实报告，不会误报交付。
-              </p>
-            )}
+            <p className="wf-field-hint">
+              {commandCount
+                ? "本次只运行你指定的测试命令。恢复自动测试会清空下方命令。"
+                : "无需填写命令。代码写好后，Nice 会自动查找并运行测试。找不到测试时，会让执行模型补写一次。"}
+            </p>
 
             {studio.gateMode === "strict_offline" && studio.workspace?.gate_environment?.strict_offline_ready === false && (
               <p role="status" className="text-warn">
