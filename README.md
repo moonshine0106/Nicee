@@ -20,9 +20,9 @@
 - **跟进任务**。代码在独立 Git 工作树里修改。运行时可以看模型发言、追加要求，或用 `Ctrl + K` 找回最近的任务。
 - **决定交付方式**。可以让满足条件的改动自动合并，也可以先保留候选。想比较两种实现时，使用双方案竞选，检查两边的测试、审阅和网页预览后再选一个合并。
 
-[图解一次完整任务](docs/studio-guide.md) · [从源码启动](#从源码开发与打包) · [下载已发布的便携版](https://github.com/moonshine0106/Nicee/releases)
+[图解一次完整任务](docs/studio-guide.md) · [从源码启动](#从源码开发与打包) · [下载 v0.5.0 Windows x64 便携版](https://github.com/moonshine0106/Nicee/releases/download/v0.5.0/Nice-0.5.0-Windows-x64.zip)
 
-> 本文介绍 `main` 分支。已有便携包可能还没有新版模型面板、双方案对比和附件功能。要体验本页展示的界面，请从源码启动。
+> **v0.5.0** 已包含新版模型面板、双方案对比和附件功能。下载后完整解压到新目录，双击 `Nice.exe`。可在[发布页](https://github.com/moonshine0106/Nicee/releases/tag/v0.5.0)核对 ZIP 的 SHA-256。
 
 ---
 
@@ -98,7 +98,7 @@ npm run start
 npm run package:win
 ```
 
-`npm run package:win` 会自动清空并重编 Electron 主进程与 Vite 前端、拉取并校验 SHA-256 固定的嵌入式 Python 3.13.17、裁剪语言包（仅保留 `zh-CN.pak` 与 `en-US.pak`）、收集第三方许可证至 `resources/licenses/`，并输出高压缩比便携包 `dist/Nice-0.4.0-Windows-x64.zip`。
+`npm run package:win` 会自动清空并重编 Electron 主进程与 Vite 前端、拉取并校验 SHA-256 固定的嵌入式 Python 3.13.17、裁剪语言包（仅保留 `zh-CN.pak` 与 `en-US.pak`）、收集第三方许可证至 `resources/licenses/`，并输出高压缩比便携包 `dist/Nice-0.5.0-Windows-x64.zip`。
 
 ---
 
@@ -125,7 +125,7 @@ npm run test:fast
 npm run test:all
 
 # 对解压后的便携包运行独立冒烟
-node dist-electron/tests/electron-smoke.js ..\dist\Nice-0.4.0-Windows-x64\Nice.exe
+node dist-electron/tests/electron-smoke.js ..\dist\Nice-0.5.0-Windows-x64\Nice.exe
 ```
 
 按模块过滤或调整并发数：
@@ -215,7 +215,8 @@ Nice/
   - [docs/architecture-v0.4.md](docs/architecture-v0.4.md) — 工作流、审阅重试、合并与桌面显示的实现说明
   - [docs/workflow-studio-acceptance.md](docs/workflow-studio-acceptance.md) — Windows 桌面操作与验收清单
 - **版本演进**：
-  - `v0.4.0+`：收敛为纯桌面 **Nice Studio**，补充按需 DAG 规划、任务账单与配额观测、项目级预授权策略、极简模型发言流，以及双档 L2 质量门禁（默认本地工作树门禁，严格断网按需启用）。
+  - `v0.5.0` 支持按阶段配置模型、添加附件、排队执行任务和对比两套实现。新版工作台可搜索任务历史、在画布中撤销和重做，并在交付概览检查网页预览与验收结果。
+  - `v0.4.0`：收敛为纯桌面 **Nice Studio**，补充按需 DAG 规划、任务账单与配额观测、项目级预授权策略、极简模型发言流，以及双档 L2 质量门禁（默认本地工作树门禁，严格断网按需启用）。
   - `v0.3.0`：统一编排至 `WorkflowDagScheduler`，新增方案自动返工闭环与人工暂停检查点。
   - `v0.2.0`：首批 Windows x64 便携桌面端发布与隔离写分支治理。
 - **历史设计归档**（仅供追溯早期演进）：[Phase 1](docs/phase1-implementation.md) · [Phase 2](docs/phase2-implementation.md) · [Phase 2 M2](docs/phase2-milestone2-implementation.md)

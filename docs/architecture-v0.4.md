@@ -1,4 +1,4 @@
-# Nice Studio v0.4.0 架构与工作流规范
+# Nice Studio v0.5.0 架构与工作流规范
 
 > 本文说明当前源码的桌面架构。操作示例见[工作台图解](studio-guide.md)。开发入口见[源码导航](../AGENTS.md)。当前项目策略的撤销何时生效，见 [Phase 4E 授权截止点](phase4e-authorization-cutoff.md)。
 
