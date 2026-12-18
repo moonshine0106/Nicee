@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 from dataclasses import asdict
 from datetime import datetime, timezone
 import hashlib
@@ -47,6 +48,10 @@ from nice.adapters.base import (
 from nice.adapters.registry import ACTIVE_PROVIDERS, create_adapter, get_provider_spec
 from nice.config import PermissionMode, Provider
 from nice.core.approval import ApprovalBroker
+from nice.core.rework import ledger, limits
+from nice.core.web_preview import WebPreviews, screenshot_path
+from nice.core.project_context import input_context, input_summary, project_notes
+from nice.core.workflow_changes import continuation, request_text, with_requirements
 from nice.core.discovery import discover_provider_capabilities
 from nice.core.models import (
     ApprovalRecord,
@@ -394,6 +399,9 @@ def _serialize_workflow_candidates_dto(
     auths_by_candidate = _group_by_candidate_id(all_auths)
     mission_has_inflight_merge = any(a.status in ("executing_git", "ref_landed") for a in all_auths)
     gate_cmds = parse_gate_commands_from_run(wf_run)
+    snapshot = _safe_json_loads(wf_run.snapshot_json, {})
+    delivery_mode = snapshot.get("workflow", {}).get("delivery_mode")
+    web_checks = store.mission_web_checks(mission.mission_id) if snapshot.get("web_acceptance") else {}
 
     out: list[dict[str, Any]] = []
     for c in cands:
@@ -428,6 +436,9 @@ def _serialize_workflow_candidates_dto(
                     "reason": str(cand_nr_out.get("l2_failure_reason") or cand_nr.error_code.lower()),
                     "summary": str(cand_nr_out.get("l2_failure_summary") or cand_nr.error_message or ""),
                 }
+        web = web_checks.get((c.candidate_id, c.candidate_head_sha), {})
+        if web.get("status") in ("failed", "unknown") and not gate_failure:
+            gate_failure = _web_failure_projection(web)
         gates_configured = bool(gate_cmds)
         gates_passed = False
         gate_ids_sha = ""
@@ -467,7 +478,9 @@ def _serialize_workflow_candidates_dto(
 
         has_inflight_auth = any(a.status in ("executing_git", "ref_landed") for a in c_auths)
         ready_to_merge = bool(
-            not mission_has_inflight_merge
+            delivery_mode != "candidate"
+            and (delivery_mode != "competition" or wf_run.status == "completed")
+            and not mission_has_inflight_merge
             and not has_inflight_auth
             and c.status in ("active", "ready_to_merge")
             and c.has_code_changes
@@ -486,6 +499,9 @@ def _serialize_workflow_candidates_dto(
                     from nice.core.workflow_policy import extract_single_json_object
 
                     parsed_rv = extract_single_json_object(raw_verdict)
+                    for field in ("suggestions", "unverified", "resolved_ids"):
+                        if isinstance(parsed_rv.get(field), list):
+                            meta[field] = [scrub_secret_text(str(v), max_len=400) for v in parsed_rv[field][:20]]
                     raw_issues = parsed_rv.get("blocking_issues") or parsed_rv.get("findings")
                     if isinstance(raw_issues, list):
                         for item in raw_issues[:10]:
@@ -493,6 +509,8 @@ def _serialize_workflow_candidates_dto(
                                 issues.append(scrub_secret_text(item.strip(), max_len=400))
                             elif isinstance(item, dict):
                                 txt = str(item.get("issue") or item.get("detail") or item.get("title") or item.get("message") or "").strip()
+                                if txt and item.get("id"):
+                                    txt = f"{item['id']} · {txt}"
                                 if txt and item.get("recommended_fix"):
                                     txt += f" 建议：{item['recommended_fix']}"
                                 if txt:
@@ -552,6 +570,7 @@ def _serialize_workflow_candidates_dto(
                 "plan_output_sha256": c.plan_output_sha256,
                 "has_code_changes": bool(c.has_code_changes),
                 "files_changed": files_changed,
+                **({"web": web} if web and web["status"] != "skip" else {}),
                 "protected_paths_touched": protected_touched,
                 "protected_authorized": protected_authorized,
                 "is_high_risk": bool(c.is_high_risk),
@@ -625,6 +644,15 @@ def _fit_bundle_to_frame_budget(bundle: dict[str, Any], *, max_bytes: int = MAX_
             for event in bundle["events"]:
                 event["payload"] = {}
     return bundle
+
+
+def _web_failure_projection(report: dict) -> dict[str, str]:
+    failed = report.get("status") == "failed"
+    return {
+        "error_code": "QUALITY_GATE_CODE_FAILURE" if failed else "QUALITY_GATE_INFRA_FAILURE",
+        "category": "code_test_failure" if failed else "environment_or_infra_failure",
+        "reason": "web_acceptance", "summary": "、".join(report["errors"]),
+    }
 
 
 def _gate_failure_projection(store: NiceStore, rows: list[Any]) -> dict[str, str] | None:
@@ -783,6 +811,12 @@ def _read_mission_bundle(
             "mission_id": wf_run.mission_id,
             "format_version": wf_run.workflow_format_version,
             "snapshot": snap_obj.get("workflow") if isinstance(snap_obj, dict) else None,
+            "rework": ledger(node_runs, snap_obj.get("rework_limits") or limits()),
+            "parent_mission_id": snap_obj.get("parent_mission_id"),
+            "dependency": store.dependency(mission_id) if wf_run.status == "queued" else None,
+            "inputs": snap_obj.get("inputs"),
+            "change_targets": snap_obj.get("change_targets", []),
+            "requirements": store.workflow_requirements(mission_id),
             "snapshot_sha256": wf_run.snapshot_sha256,
             "max_concurrency": wf_run.max_concurrency,
             "status": wf_run.status,
@@ -805,6 +839,13 @@ def _read_mission_bundle(
             "updated_at": wf_run.updated_at,
         }
 
+        if snap_obj.get("inputs"):
+            reader = next((n for n in reversed(node_runs) if n.node_id == snap_obj["inputs"]["reader"]), None)
+            if reader and reader.status == "completed":
+                workflow_run_dto["inputs"]["summary"] = input_summary(reader)
+            elif reader and reader.error_message:
+                workflow_run_dto["inputs"]["error"] = reader.error_message
+
     if wf_run is None:
         legacy_steps = _read_legacy_mission_steps(store.db_path, mission_id)
 
@@ -815,6 +856,8 @@ def _read_mission_bundle(
         workspace_handle=workspace_handle,
     )
 
+    if wf_run and snap_obj.get("parent_mission_id") and snap_obj.get("wish_text"):
+        summary_dto["goal"] = snap_obj["wish_text"]
     telemetry_summary_dto = store.summarize_mission_telemetry(mission_id)
     if wf_run is not None and wf_run.status in ("completed", "failed", "cancelled"):
         telemetry_summary_dto["gate_timing"] = store.summarize_candidate_gate_timing(mission_id)
@@ -1012,6 +1055,7 @@ class WorkflowWorkerServer:
         self._control_put_timeout_s = max(0.05, float(control_put_timeout_s))
         self._write_stall_timeout_s = max(0.05, float(write_stall_timeout_s))
 
+        self.web_previews = WebPreviews(self._emit_control)
         self._control_outbox: queue.Queue[bytes | None] = queue.Queue(maxsize=_CONTROL_QUEUE_MAX)
         self._display_outbox: queue.Queue[bytes] = queue.Queue(maxsize=_DISPLAY_QUEUE_MAX)
         self._writer = _StdoutWriterThread(
@@ -1039,6 +1083,8 @@ class WorkflowWorkerServer:
         self._loop_thread: threading.Thread | None = None
         self._mission_tasks: dict[str, asyncio.Task[Any]] = {}
         self._mission_generations: dict[str, int] = {}
+        self._queue_due = 0.0
+        self._last_dependency = None
         self._mission_task_active_runner: set[str] = set()
         self._dag_relaunch_pending: dict[str, tuple[bool, str]] = {}
         self._mission_mock_scenarios: dict[str, str] = {}
@@ -1995,6 +2041,59 @@ class WorkflowWorkerServer:
 
         raise WorkerProtocolError("UNKNOWN_METHOD", method)
 
+    def _advance_queue(self, explicit: str | None = None) -> None:
+        store, scheduler = self._require_bound()
+        mid = store.queue_front(self._bound_common_dir)
+        if not mid or (explicit and explicit != mid):
+            if explicit:
+                raise MissionError("QUEUE_ORDER", "请先处理队首任务。")
+            return
+        dep = store.dependency(mid)
+        if self._last_dependency != (mid, dep):
+            self._last_dependency = (mid, dep)
+            self._push_mission_snapshot(mid)
+        if not explicit and dep.get("status") != "completed":
+            return
+        if (any(not t.done() for t in list(self._mission_tasks.values()))
+                or any(not t.done() for group in list(self._candidate_tasks.values()) for t in list(group))):
+            if explicit:
+                raise MissionError("QUEUE_BUSY", "前一任务尚未结束。")
+            return
+        mission = store.get_mission(mid)
+        if Path(mission.repo_root).resolve() != self._bound_repo_root:
+            if explicit:
+                raise MissionError("QUEUE_WORKSPACE", "请打开该排队任务原来的工作目录。")
+            return
+        run = store.get_workflow_run(mid)
+        mock = bool(json.loads(run.snapshot_json).get("mock_mode"))
+        if mock != self._default_mock_mode:
+            raise MissionError("QUEUE_MODE", "排队任务的运行环境已变化。")
+        try:
+            sha = get_branch_head_sha(self._bound_repo_root, mission.target_branch)
+        except Exception as exc:
+            store.fail_queued(mid, "QUEUE_BRANCH_UNAVAILABLE")
+            scheduler._emit_event(mid, "queue_start_failed", {"error": str(exc)})
+            self._push_mission_snapshot(mid)
+            return
+        if not store.claim_queued(mid, sha, proceed=bool(explicit), owner={
+            "supervisor_pid": self._supervisor_pid, "supervisor_create_time_ns": self._supervisor_create_time_ns,
+            "worker_pid": os.getpid(), "worker_create_time_ns": get_process_create_time_ns(os.getpid()),
+        }):
+            if explicit:
+                raise MissionError("QUEUE_BUSY", "请先完成或结束前置任务。")
+            return
+        generation = store.get_mission(mid).owner_generation
+        try:
+            self._record_launcher_manifest_mission(self._bound_db_path, mid, generation)
+            scheduler._emit_event(mid, "workflow_queue_started", {"after": dep["mission_id"], "base_commit_sha": sha})
+            self._spawn_dag_mission_task(store, scheduler, mid, mock_mode=mock,
+                                         mock_scenario=self._mission_mock_scenarios.get(mid, "standard"))
+        except Exception:
+            store.update_workflow_run_status(mid, "failed", pause_reason="QUEUE_LAUNCH_FAILED",
+                                             expected_generation=generation, only_if_non_terminal=True)
+            self._push_mission_snapshot(mid)
+            raise
+
     def _start_mission(self, params: dict[str, Any]) -> dict[str, Any]:
         store, dag_sched = self._require_bound()
         repo_root = self._validate_bound_repo_path(params)
@@ -2133,6 +2232,8 @@ class WorkflowWorkerServer:
                 raw_stage_map if raw_stage_map is not None else pick_adaptive_stage_models(catalog or []),
                 pause_after_plan_approved=pause_after_plan_approved,
             )
+        if "review_mode" in params:
+            graph = parse_and_validate_workflow_graph({**graph.to_dict(), "review_mode": params["review_mode"]})
         graph = apply_pause_after_plan_to_graph(
             graph, pause_after_plan_approved=pause_after_plan_approved
         )
@@ -2154,6 +2255,9 @@ class WorkflowWorkerServer:
             title=title,
             prompt=prompt,
             workflow=graph,
+            serial=True, attachments=params.get("attachments"),
+            parent_mission_id=params.get("parent_mission_id"),
+            wish_text=params.get("wish_text"),
             target_branch=target_branch,
             max_concurrency=raw_max_concurrency,
             mock_mode=mock_mode,
@@ -2177,6 +2281,9 @@ class WorkflowWorkerServer:
             worker_create_time_ns=get_process_create_time_ns(os.getpid()),
         )
         self._mission_mock_scenarios[mission.mission_id] = mock_scenario
+        if mission.status == "queued":
+            self._queue_due = 0
+            return _serialize_mission_bundle(store, mission.mission_id, workspace_handle=self._bound_workspace_handle)
         self._record_launcher_manifest_mission(
             self._bound_db_path, mission.mission_id, mission.owner_generation
         )
@@ -2194,6 +2301,49 @@ class WorkflowWorkerServer:
         )
 
     def _handle_request(self, req_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method in ("project_notes", "advance_queue"):
+            store, _ = self._require_bound()
+            self._validate_bound_repo_path(params)
+            if self._bound_workspace_handle != params.get("workspace_handle"):
+                raise MissionError("WORKSPACE_MISMATCH", "项目已切换，请重新打开。")
+            if method == "project_notes":
+                notes = project_notes(params["notes"]) if "notes" in params else None
+                return {"notes": store.project_notes(self._bound_common_dir, notes)}
+            mid = str(params.get("mission_id", ""))
+            if not mid or store.get_mission(mid) is None:
+                raise MissionError("MISSION_NOT_FOUND", "排队任务不存在。")
+            self._advance_queue(mid)
+            return _serialize_mission_bundle(store, mid, workspace_handle=self._bound_workspace_handle)
+        if method in ("continue_wish", "add_requirement"):
+            store, scheduler = self._require_bound()
+            root = self._validate_bound_repo_path(params)
+            mid = str(params.get("mission_id") or "")
+            generation = params.get("owner_generation")
+            text = request_text(params.get("request"))
+            if type(generation) is not int or self._mission_generations.get(mid, generation) != generation:
+                raise MissionError("STALE_MISSION_GENERATION", "任务已更新，请重新打开。")
+            if method == "continue_wish":
+                return self._start_mission(continuation(store, root, mid, generation, text))
+            scheduler.add_requirement(mid, str(params.get("node_id") or ""), generation, text)
+            return _serialize_mission_bundle(store, mid, workspace_handle=self._bound_workspace_handle)
+        if method == "web_check_result":
+            if self._loop:
+                self._loop.call_soon_threadsafe(self.web_previews.complete, params)
+            return {}
+        if method == "close_web_preview":
+            self.web_previews.close(params.get("token"))
+            return {}
+        if method in ("open_web_preview", "web_screenshot"):
+            store, _ = self._require_bound()
+            candidate = store.get_workflow_candidate(str(params.get("candidate_id", "")))
+            if not candidate or candidate.mission_id != params.get("mission_id"):
+                raise MissionError("CANDIDATE_NOT_FOUND", "找不到本次任务的候选版本。")
+            report = store.web_check(candidate)
+            if method == "web_screenshot" and report.get("screenshot"):
+                return {"image": base64.b64encode(screenshot_path(store, candidate).read_bytes()).decode("ascii")}
+            if method == "open_web_preview" and report.get("entry") and self._bound_repo_root:
+                return self.web_previews.open(self._bound_repo_root, candidate, report["entry"])
+            raise MissionError("WEB_PREVIEW_UNAVAILABLE", "当前版本没有可用的网页预览。")
         if method == "ping":
             return {
                 "pong": True,
@@ -2253,6 +2403,7 @@ class WorkflowWorkerServer:
                         gate_runner=gate_runner,
                         require_sandboxed_gates=(gate_mode != "unsandboxed_test_only"),
                         stream_callback=self._emit_display_event,
+                        web_previews=self.web_previews,
                         on_approval_created=self._on_runtime_approval_created,
                         on_state_changed=self._push_mission_snapshot,
                         io_lock=self._io_lock,
@@ -2595,6 +2746,8 @@ class WorkflowWorkerServer:
                 )
 
             wf_run = store.get_workflow_run(mission_id)
+            if wf_run and wf_run.status == "queued" and action != "abort":
+                raise MissionError("QUEUE_ORDER", "请等待前一任务完成。")
             if wf_run is None:
                 if action != "abort":
                     raise MissionError("LEGACY_MISSION_READ_ONLY", "旧四阶段任务可查看历史或终止。请新建 DAG 任务继续。")
@@ -2811,6 +2964,7 @@ class WorkflowWorkerServer:
                     wf_cur,
                     cand,
                     gate_runner=dag_sched.gate_runner,
+                    web_previews=self.web_previews,
                     require_sandboxed_gates=dag_sched.require_sandboxed_gates,
                     expected_repo_root=repo_r,
                     managed_worktree_root=dag_sched._worktree_root_for(repo_r),
@@ -2836,7 +2990,7 @@ class WorkflowWorkerServer:
                     "passed": all_passed,
                     "gate_receipt_ids_sha256": gate_ids_sha,
                     "count": len(gate_evs),
-                    **(_gate_failure_projection(store, gate_evs) or {}),
+                    **(_gate_failure_projection(store, gate_evs) or ({} if all_passed else _web_failure_projection(store.web_check(cand)))),
                 }
                 return bundle
 
@@ -2887,7 +3041,10 @@ class WorkflowWorkerServer:
                     try:
                         rev_ev = await run_candidate_review(
                             store,
-                            m_cur,
+                            input_context(store, with_requirements(m_cur, [
+                                r for r in store.workflow_requirements(mission_id) if r["node_id"] == cand_chk.node_id
+                            ]), json.loads(wf_cur.snapshot_json), None,
+                                {n.node_id: n for n in store.list_latest_workflow_node_runs(mission_id)}),
                             wf_cur,
                             candidate_id,
                             reviewer_provider=rev_provider,
@@ -3268,6 +3425,15 @@ class WorkflowWorkerServer:
         reader_thread.start()
         try:
             while not self._shutdown_event.is_set() and not self._writer.broken:
+                if (self._store and time.monotonic() >= self._queue_due
+                        and not (self._model_request and self._model_request.is_alive())):
+                    self._queue_due = time.monotonic() + 1
+                    try:
+                        self._advance_queue()
+                    except Exception:
+                        # A reader or another worker may be changing the queue.
+                        # Never assign this error to the next mission in line.
+                        self._queue_due = time.monotonic() + 5
                 try:
                     raw_line = stdin_q.get(timeout=0.05)
                 except queue.Empty:
@@ -3304,6 +3470,8 @@ class WorkflowWorkerServer:
                     self._store.close()
                 except Exception:
                     pass
+            for token in list(self.web_previews.opened):
+                self.web_previews.close(token)
             self._writer.stop()
             self._writer.join(timeout=0.5 if self.emergency_abort_reason else 2.0)
         return 1 if self.emergency_abort_reason else 0

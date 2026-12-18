@@ -751,7 +751,9 @@ class Phase4EDualConsumptionAndUnattendedTests(unittest.TestCase):
                         payload = {
                             "verdict": "REVIEW_FAIL",
                             "approved": False,
-                            "blocking_issues": ["Add docstring to add()"],
+                            "blocking_issues": [{"id": "ADD", "title": "Add docstring to add()",
+                            "requirement": "Document add()", "evidence": "No function docstring",
+                            "impact": "Missing API help", "verification": "Inspect add.__doc__"}],
                             "reviewed_base_sha": base_sha,
                             "reviewed_head_sha": head_sha,
                             "full_diff_reviewed": True,

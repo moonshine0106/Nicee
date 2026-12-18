@@ -1220,7 +1220,9 @@ def _run_single_t1_task(
                         "verdict": "NEEDS_REVISION",
                         "canonical_plan_sha256": plan_sha,
                         "blocking_issues": [
-                            "Plan proposes eval() and echoing raw secret values; replace with safe regex parser."
+                            {"id": "B1", "title": "Use safe regex parser",
+                            "requirement": "Safe parsing", "evidence": "Plan uses eval()",
+                            "impact": "Echoes raw secrets", "verification": "Read parsing steps"}
                         ],
                         "p0_count": 1,
                         "p1_count": 0,
@@ -1264,7 +1266,9 @@ def _run_single_t1_task(
                         "verdict": "REVIEW_FAIL",
                         "approved": False,
                         "blocking_issues": [
-                            "Handle backward now_s safely and validate capacity/refill_per_sec/cost > 0."
+                            {"id": "B2", "title": "Validate capacity/refill_per_sec/cost",
+                            "requirement": "Handle backward now_s safely", "evidence": "Clock regression unguarded",
+                            "impact": "Invalid balance", "verification": "Test backward clock"}
                         ],
                         "reviewed_base_sha": base_sha,
                         "reviewed_head_sha": head_sha,

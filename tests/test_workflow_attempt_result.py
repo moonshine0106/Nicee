@@ -28,6 +28,30 @@ class TestWorkflowAttemptResult(unittest.TestCase):
             "blocking_issues": [], "p0_count": 0, "p1_count": 0, "summary": "ok",
         })
 
+    def test_pelican_review_needs_evidence_and_keeps_advice_separate(self):
+        from nice.core.workflow_policy import _parse_final_review_json
+
+        def review(verdict, blockers, **fields):
+            return _parse_final_review_json(json.dumps({
+                "verdict": verdict, "approved": verdict == "REVIEW_PASS", "blocking_issues": blockers,
+                "reviewed_base_sha": "base", "reviewed_head_sha": "head", "full_diff_reviewed": True,
+                **fields,
+            }))
+
+        advice = ["脚掌偶尔偏离踏板", "车轮视觉倒转", "增加移动端支持"]
+        approved = review("REVIEW_PASS", [], suggestions=advice, resolved_ids=["S", "H"])
+        self.assertTrue(approved["approved"])
+        self.assertEqual(approved["suggestions"], advice)
+        self.assertEqual(approved["resolved_ids"], ["S", "H"])
+        for issues in ([], ["更换配色"], [{"title": "重构动画引擎", "category": "suggestion"}]):
+            self.assertEqual(review("REVIEW_FAIL", issues)["reason"], "REVIEW_REASON_CONFLICT")
+        self.assertEqual(review("REVIEW_PASS", [], unverified=["无法核对主体"])["verdict"], "REVIEW_BLOCK")
+        for title, requirement in [("画面只有滑块", "画鹈鹕骑车"), ("动画不再播放", "保留骑行动画"),
+                                   ("脚掌偶尔偏离踏板", "脚掌全程踩在踏板上")]:
+            issue = {"id": "B1", "title": title, "requirement": requirement, "impact": title,
+                     "verification": "回放动画", "evidence": "模拟截图第 5 帧"}
+            self.assertEqual(review("REVIEW_FAIL", [issue])["verdict"], "REVIEW_FAIL")
+
     def test_executor_shapes_and_session_metadata(self):
         raw = WorkflowNodeExecutionResult("password=example-value", {"n": 1}, native_session_id="s",
                                          session_resumed=True, clean_side_effect_free=False)
@@ -61,7 +85,7 @@ class TestWorkflowAttemptResult(unittest.TestCase):
         for raw, review, plans, gate, verdict, reason, checkpoint in (
             (proof, spec, [self.plan_text], True, "approved", None, True),
             (self.proof("{}"), spec, ["{}"], True, "approved", None, False),
-            (self.proof(self.plan_text, "NEEDS_REVISION"), spec, [self.plan_text], True, "changes_requested", None, False),
+            (self.proof(self.plan_text, "NEEDS_REVISION"), spec, [self.plan_text], True, "needs_human", "REVIEW_REASON_CONFLICT", False),
             (proof, spec, [], True, "needs_human", "PLAN_REVIEW_INPUT_MISSING", False),
             (proof, spec, ["{}"], True, "needs_human", "PLAN_REVIEW_HASH_MISMATCH", False),
             (proof, replace(spec, model=self.plan.model), [self.plan_text], True,

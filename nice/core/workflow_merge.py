@@ -107,6 +107,12 @@ class WorkflowCandidateMergeService:
                 f"Expected generation {expected_generation}, current is {mission.owner_generation}.",
             )
 
+        if json.loads(wf_run.snapshot_json).get("workflow", {}).get("delivery_mode") == "competition":
+            if force_strict or wf_run.status != "completed":
+                raise MissionError("COMPETITION_NOT_READY", "请等待双方案流程完成后手动选择合并版本。")
+            if any(c.status == "merged" for c in self.store.list_workflow_candidates(mission_id)):
+                raise MissionError("COMPETITION_DECIDED", "本次双方案已有合并版本。")
+
         inflight_auths = [
             a
             for a in self.store.list_workflow_merge_authorizations(mission_id)
@@ -647,7 +653,8 @@ class WorkflowCandidateMergeService:
         mission = pre["mission"]
         wf_run = pre["wf_run"]
         frozen = json.loads(wf_run.snapshot_json)
-        if (frozen.get("project_policy_id") != policy_id
+        if (frozen.get("workflow", {}).get("delivery_mode") in ("candidate", "confirm", "competition")
+                or frozen.get("project_policy_id") != policy_id
                 or frozen.get("project_policy_version_sha256") != policy_version_sha256
                 or frozen.get("project_policy_auto_merge_local") is not True):
             raise MissionError("POLICY_BINDING_MISMATCH", "Auto-merge requires the exact policy frozen for this mission.")

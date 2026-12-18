@@ -1140,11 +1140,13 @@ export function validateLaunchMissionRequest(
       ok: true;
       repoRoot: string;
       goal: string;
+      attachments?: LaunchMissionRequest["attachments"];
       stage_models: Record<StageId, StageModelSelection>;
       pause_after_plan_approved: boolean;
       gate_commands: string[][];
       gate_mode: NonNullable<LaunchMissionRequest["gate_mode"]>;
       gate_source?: "auto" | "manual";
+      review_mode?: "light" | "standard" | "strict";
       auto_route_mode?: "off" | "template";
       workflow?: WorkflowGraphDto;
       max_concurrency?: number;
@@ -1166,6 +1168,15 @@ export function validateLaunchMissionRequest(
   if (goal.length === 0 || goal.length > 16000) {
     return { ok: false, error: { code: "INVALID_ARGS", message: "Mission goal must be between 1 and 16000 chars." } };
   }
+  const files = obj.attachments;
+  if (files !== undefined && (!Array.isArray(files) || files.length > 4 ||
+      files.some(file => !file || typeof file.name !== "string" || !file.name || file.name.length > 180 ||
+        /[\\/\r\n\0]/.test(file.name) || !["image/jpeg", "image/png", "text/plain"].includes(file.mime) ||
+        typeof file.data !== "string" || !file.data || file.data.length > 640000 ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(file.data)) ||
+      files.reduce((size, file) => size + file.data.length, 0) > 640000)) {
+    return { ok: false, error: { code: "INVALID_ATTACHMENT", message: "附件格式无效或超出限制，请重新添加。" } };
+  }
   const stageModels = validateStageModelsMap(obj.stage_models);
   if (!stageModels) {
     return { ok: false, error: { code: "INVALID_ARGS", message: "Invalid stage model selection." } };
@@ -1175,6 +1186,10 @@ export function validateLaunchMissionRequest(
   }
   if (obj.gate_source !== undefined && obj.gate_source !== "auto" && obj.gate_source !== "manual") {
     return { ok: false, error: { code: "INVALID_ARGS", message: "无效的门禁来源设置。" } };
+  }
+  const mode = obj.review_mode;
+  if (mode !== undefined && mode !== "light" && mode !== "standard" && mode !== "strict") {
+    return { ok: false, error: { code: "INVALID_ARGS", message: "验收模式无效。" } };
   }
   if (obj.auto_route_mode !== undefined && obj.auto_route_mode !== "off" && obj.auto_route_mode !== "template") {
     return { ok: false, error: { code: "INVALID_ARGS", message: "无效的自动路由模式。" } };
@@ -1287,9 +1302,11 @@ export function validateLaunchMissionRequest(
     ok: true,
     repoRoot,
     goal,
+    ...(files?.length ? { attachments: files.map(({ name, mime, data }) => ({ name, mime, data })) } : {}),
     stage_models: stageModels,
     gate_mode: obj.gate_mode ?? "local",
     ...(obj.gate_source !== undefined ? { gate_source: obj.gate_source } : {}),
+    ...(mode ? { review_mode: mode } : {}),
     ...(obj.auto_route_mode !== undefined ? { auto_route_mode: obj.auto_route_mode } : {}),
     pause_after_plan_approved: Boolean(obj.pause_after_plan_approved),
     gate_commands: gateCommands,

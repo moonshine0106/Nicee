@@ -1,5 +1,6 @@
 import type {
   ApprovalPromptDto,
+  WishFile,
   BoundWorkspaceInfo,
   GateMode,
   BridgeErrorPayload,
@@ -85,11 +86,13 @@ export function modelOptions(workspace: BoundWorkspaceInfo | ModelPreview | null
 export interface MissionStudioState {
   workspace: BoundWorkspaceInfo | null;
   modelPreview?: ModelPreview;
+  modelScanError?: string;
   presets: MissionPreset[];
   selectedPresetId: string;
   stageModels: Record<StageId, StageModelSelection>;
   activeWorkflow: WorkflowGraphDto;
   goal: string;
+  attachments?: WishFile[];
   pauseAfterPlanApproved: boolean;
   gateCommands: string[][];
   gateMode: GateMode;
@@ -186,6 +189,7 @@ export function finishModelScan(
   if (state.workspace !== workspace) return state;
   const discovery = result?.ok ? result.discovery : undefined;
   const next = { ...state, workspace: { ...workspace, ...discovery, discovery_pending: false },
+    modelScanError: discovery ? undefined : result?.error?.message || "扫描模型失败",
     errorBanner: state.errorBanner?.code === "DISCOVERY_FAILED" ? null : state.errorBanner };
   if (!discovery?.models_catalog.some(model => model.available)) {
     return { ...next, busyAction: state.busyAction === "wait_for_models" ? null : state.busyAction,
@@ -203,6 +207,7 @@ function invalidateRoutedWorkflow(state: MissionStudioState): MissionStudioState
       : state.busyAction;
   if (state.workflowSource !== "manual") {
     const reset = resetWorkflowToSelectedPreset(state);
+    reset.activeWorkflow.review_mode = state.activeWorkflow.review_mode;
     return {
       ...state,
       ...reset,
@@ -234,7 +239,9 @@ export function applyWorkspaceBound(
   const next: MissionStudioState = {
     ...state,
     workspace,
+    attachments: state.workspace?.workspace_handle === workspace.workspace_handle ? state.attachments : [],
     modelPreview: undefined,
+    modelScanError: undefined,
     gateCommands: state.workspace && state.workspace.repo_common_dir_sha256 !== workspace.repo_common_dir_sha256
       ? [] : state.gateCommands,
     busyAction: state.busyAction === "wait_for_models" ? null : state.busyAction,
@@ -293,6 +300,7 @@ export function applyRoutePreviewLoaded(
   route: WorkflowRoutePreviewDto,
 ): MissionStudioState {
   const cloned = cloneWorkflowGraph(route.workflow);
+  if (state.activeWorkflow.review_mode) cloned.review_mode = state.activeWorkflow.review_mode;
   const src: WorkflowSourceKind =
     route.source === "on_demand_generated" ? "generated" : "auto_route";
   return {

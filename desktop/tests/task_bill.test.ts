@@ -73,13 +73,22 @@ test("explicit rework evidence is separate from plain retries, an unexecuted fix
   assert.deepEqual(buildTaskBill(mission, exact).rework[0].files, ["not-the-fix.py"]);
 });
 
-test("the real desktop run view auto-displays its bill only on terminal DAGs, offline", async () => {
+test("desktop shows the live ledger for new tasks and terminal bills for legacy tasks", async () => {
   // Node-side React render: no browser, provider, Electron permission or external quota call.
   const { createServer } = require("vite");
   const vite = await createServer({ root: path.resolve(__dirname, "../.."), server: {
     middlewareMode: true, hmr: false, watch: null }, optimizeDeps: { noDiscovery: true }, logLevel: "silent" });
   try {
     const { WorkflowRunView } = await vite.ssrLoadModule("/src/components/studio/WorkflowRunView.tsx");
+    const running = { ...run, status: "running", rework: {
+      limits: { review: 2, test: 2, total: 3, candidate: 2 }, review: 1, test: 1, manual: 1,
+      total: 2, bootstrap: 1, timeout: 1, entries: [],
+    }};
+    const live = renderToStaticMarkup(createElement(WorkflowRunView, {
+      baseId: "live-bill", activeMission: mission, workflowRun: running, liveEvents: [], isBusy: false,
+    }));
+    assert.match(live, /自动返工 2\/3 次/);
+    assert.match(live, /手动追加 1 次 · 补测 1 次 · 超时重试 1 次/);
     for (const status of ["running", "paused_for_human", "completed", "failed", "cancelled"]) {
       const detail = { ...mission, summary: { ...mission.summary, status }, workflow_run: { ...run, status },
         telemetry_summary: telemetry };

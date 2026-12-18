@@ -6,19 +6,24 @@ import type {
   StageId,
   StageModelSelection,
   WorkflowGraphDto,
+  WishFile,
 } from "../shared/types";
-import { isWorkflowRunnable, validateWorkflowGraph } from "../shared/workflowGraph";
+import { isStandardFourStageGraph, isWorkflowRunnable, validateWorkflowGraph } from "../shared/workflowGraph";
 import { modelOptions, type MissionStudioState } from "../state/missionState";
 import { collectMissionAttention, matchingAttentionDetail, resolveAttentionTarget, type AttentionItem, type AttentionTarget } from "../state/missionAttention";
 import { StudioNotice } from "./ui/StudioNotice";
 import { AttentionInbox } from "./studio/AttentionInbox";
 import { StudioSidebar } from "./studio/StudioSidebar";
+import { ModelCenter } from "./studio/ModelCenter";
 import { StudioComposer } from "./studio/StudioComposer";
 import { WorkflowEditor } from "./studio/WorkflowEditor";
 import { WorkflowRunView } from "./studio/WorkflowRunView";
 
 interface MissionStudioProps {
   studio: MissionStudioState;
+  modelPage: StageId | "providers" | null;
+  setModelPage: (page: StageId | "providers" | null) => void;
+  onRefreshModels: () => void;
   draftOpen: boolean;
   setDraftOpen: (open: boolean) => void;
   onCheckModels: () => void;
@@ -36,10 +41,12 @@ interface MissionStudioProps {
   onStageModelChange: (stageId: StageId, selection: StageModelSelection) => void;
   onGoalChange: (goal: string) => void;
   onPauseAfterPlanChange: (checked: boolean) => void;
+  onReviewModeChange: (mode: MissionStudioState["activeWorkflow"]["review_mode"]) => void;
   onStrictGatesChange: (strict: boolean) => void;
   onGateCommandsChange: (commands: string[][]) => void;
   onPreviewWorkflowRoute?: () => Promise<void>;
   onGenerateWorkflowDag?: () => Promise<void>;
+  onFilesChange: (handle: string, files: WishFile[]) => void;
   onLaunchMission: () => Promise<void>;
   onSelectMission: (missionHandle: string) => Promise<void>;
   onRecoverMission: (req: MissionRecoveryRequest) => Promise<void>;
@@ -51,6 +58,9 @@ interface MissionStudioProps {
 export function MissionStudio({
   studio,
   draftOpen,
+  modelPage,
+  setModelPage,
+  onRefreshModels,
   setDraftOpen,
   onCheckModels,
   onBindWorkspace,
@@ -62,11 +72,13 @@ export function MissionStudio({
   onStageModelChange,
   onGoalChange,
   onPauseAfterPlanChange,
+  onReviewModeChange,
   onStrictGatesChange,
   onGateCommandsChange,
   onPreviewWorkflowRoute,
   onGenerateWorkflowDag,
   onLaunchMission,
+  onFilesChange,
   onSelectMission,
   onRecoverMission,
   onOpenPendingDialog,
@@ -102,6 +114,8 @@ export function MissionStudio({
   const attention = useMemo(() => collectMissionAttention(studio), [
     studio.workspace, studio.missions, studio.activeMissionDetail, studio.selectedMissionHandle,
   ]);
+
+  const attentionHandles = useMemo(() => new Set(attention.map(item => item.handle)), [attention]);
 
   function clearInboxNavigation() {
     setRequested(null);
@@ -161,9 +175,18 @@ export function MissionStudio({
     workflowValidation.runnable &&
     runnableStatus.runnable;
 
+  const modelCenter = modelPage && (
+    <ModelCenter key={studio.workspace?.workspace_handle ?? "preview"} studio={studio} catalog={catalog}
+      initialPage={modelPage} onCheckModels={onCheckModels} onRefresh={onRefreshModels}
+      onChangeStage={composing && !isEditingWorkflow && isStandardFourStageGraph(studio.activeWorkflow)
+        ? onStageModelChange : undefined}
+      onClose={() => setModelPage(null)} />
+  );
+
   if (isEditingWorkflow) {
     return (
       <section className="studio-workspace is-editor" aria-label="协作工坊">
+        {modelCenter}
         <WorkflowEditor
           activePreset={activePreset}
           initialGraph={studio.activeWorkflow}
@@ -182,6 +205,7 @@ export function MissionStudio({
 
   return (
     <section className="studio-workspace" aria-label="协作工坊">
+      {modelCenter}
       <StudioSidebar
         baseId={baseId}
         studio={studio}
@@ -202,6 +226,7 @@ export function MissionStudio({
           setDraftOpen(false);
           return onSelectMission(handle);
         }}
+        attentionHandles={attentionHandles}
         attentionInbox={studio.workspace && <AttentionInbox items={attention} disabled={controlsBusy || localRunBusy} onOpen={openAttention} />}
       />
 
@@ -219,14 +244,16 @@ export function MissionStudio({
               phaseBRunnable={runnableStatus.runnable}
               phaseBReason={runnableStatus.reason}
               onApplySuggestedModels={onApplySuggestedModels}
-              onStageModelChange={onStageModelChange}
+              onConfigureModels={setModelPage}
               onOpenWorkflowEditor={openEditor}
               onGoalChange={onGoalChange}
               onPauseAfterPlanChange={onPauseAfterPlanChange}
+              onReviewModeChange={onReviewModeChange}
               onStrictGatesChange={onStrictGatesChange}
               onGateCommandsChange={onGateCommandsChange}
               onPreviewWorkflowRoute={onPreviewWorkflowRoute}
               onGenerateWorkflowDag={onGenerateWorkflowDag}
+              onFilesChange={onFilesChange}
               onLaunchMission={onLaunchMission}
             />
           ) : !activeMission ? (
@@ -256,6 +283,7 @@ export function MissionStudio({
                   workflowRun={activeMission.workflow_run}
                   attentionTarget={currentTarget}
                   onLocalBusyChange={setLocalRunBusy}
+                  onSuggestion={onGoalChange}
                   catalog={catalog}
                   liveEvents={studio.liveEvents}
                   isBusy={controlsBusy}

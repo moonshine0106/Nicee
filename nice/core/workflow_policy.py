@@ -17,6 +17,7 @@ from nice.config import (
     Provider,
 )
 from nice.core.approval import _matches_protected_pattern, _strip_dot_slash
+from nice.core.rework import review_fields, valid_blockers
 from nice.core.models import CommitDiffBundle, MissionRecord, StagePolicySpec
 
 _VALID_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,80}$")
@@ -389,6 +390,11 @@ def parse_plan_review_verdict(
             if sev in ("p0", "p1", "critical", "blocker"):
                 has_p0_or_p1 = True
 
+    reason = None
+    if obj.get("unverified"):
+        verdict, reason = "BLOCKED", "REVIEW_UNVERIFIED"
+    elif verdict == "NEEDS_REVISION" and not valid_blockers(raw_issues):
+        verdict, reason = "BLOCKED", "REVIEW_REASON_CONFLICT"
     if verdict == "APPROVED" and (raw_issues or has_p0_or_p1):
         raise MissionError(
             "PLAN_REVIEW_CONFLICT",
@@ -397,6 +403,8 @@ def parse_plan_review_verdict(
 
     return {
         "verdict": verdict,
+        **review_fields(obj),
+        **({"reason": reason} if reason else {}),
         "canonical_plan_sha256": reviewed_sha,
         "blocking_issues": list(raw_issues),
         "p0_count": raw_p0,
@@ -452,13 +460,18 @@ def _parse_final_review_json(
     reviewed_base = reviewed_base.strip()
     reviewed_head = reviewed_head.strip()
 
+    reason = None
+    if obj.get("unverified") or (verdict == "REVIEW_FAIL" and not raw_full):
+        verdict, reason = "REVIEW_BLOCK", "REVIEW_UNVERIFIED"
+    elif verdict == "REVIEW_FAIL" and (raw_approved or not valid_blockers(blocking)):
+        verdict, reason = "REVIEW_BLOCK", "REVIEW_REASON_CONFLICT"
     is_approved = (raw_approved is True) and (verdict == "REVIEW_PASS") and (len(blocking) == 0)
     if verdict == "REVIEW_PASS" and not is_approved:
         raise MissionError(
             "FINAL_REVIEW_CONFLICT",
             "Final review `REVIEW_PASS` requires `approved=true` and empty `blocking_issues`.",
         )
-    if verdict == "REVIEW_PASS":
+    if verdict in ("REVIEW_PASS", "REVIEW_FAIL"):
         if expected_base_sha is not None and reviewed_base != expected_base_sha:
             raise MissionError(
                 "FINAL_REVIEW_SHA_MISMATCH",
@@ -471,6 +484,8 @@ def _parse_final_review_json(
             )
     return {
         "verdict": verdict,
+        **review_fields(obj),
+        **({"reason": reason} if reason else {}),
         "approved": is_approved,
         "blocking_issues": list(blocking),
         "reviewed_base_sha": reviewed_base,

@@ -36,6 +36,12 @@ async function check() {
       candidate_id: candidate.candidate_id, candidate_head_sha: candidate.candidate_head_sha }],
     candidates: [candidate], gate_commands: [{ gate_index: 0, gate_name: "test", argv: ["node", "--test", "test with spaces.cjs", ""] }] } };
 
+  let notes = {}, attached;
+  ipcMain.handle("nice:project-notes", (_, handle, update) => {
+    assert.equal(handle, workspace.workspace_handle);
+    if (update) notes = update;
+    return { ok: true, notes };
+  });
   let release; const launches = [], retries = [], checkpoints = [];
   ipcMain.handle("nice:get-app-meta", () => ({ theme: nativeTheme.themeSource }));
   ipcMain.handle("nice:set-theme", (_, value) => { nativeTheme.themeSource = value; return true; });
@@ -59,11 +65,12 @@ async function check() {
     return { ok: true, discovery: { models_catalog: [dsh], providers_status: [{ ...dsStatus, cli_version: "fixture-v2" }, opStatus] } };
   });
   ipcMain.handle("nice:get-workflow-candidate-diff", (_, req) => {
-    assert.equal(req.candidate_id, candidate.candidate_id);
+    const version = detail.workflow_run.candidates.find(c => c.candidate_id === req.candidate_id);
+    assert.ok(version);
     diffOffsets.push(req.offset_chars);
     const txt = req.offset_chars === 0 ? patch.slice(0, split) : patch.slice(split);
-    return { ok: true, page: { candidate_id: candidate.candidate_id, candidate_head_sha: candidate.candidate_head_sha,
-      target_base_commit_sha: candidate.target_base_commit_sha, diff_sha256: staleDiff ? "0".repeat(64) : candidate.diff_sha256,
+    return { ok: true, page: { candidate_id: version.candidate_id, candidate_head_sha: version.candidate_head_sha,
+      target_base_commit_sha: version.target_base_commit_sha, diff_sha256: staleDiff ? "0".repeat(64) : version.diff_sha256,
       offset_chars: req.offset_chars, limit_chars: 60000, total_chars: Array.from(patch).length, has_more: req.offset_chars === 0,
       next_offset: req.offset_chars === 0 ? split : null, diff_chunk: txt, diff_stat: "", files_changed: [], protected_paths_touched: [] } };
   });
@@ -79,12 +86,15 @@ async function check() {
   ];
   ipcMain.handle("nice:get-model-speech", (_, mission, cursor) => {
     const index = Number(cursor);
-    const chunks = index < speech.length ? [{ node_id: "write", native_model: "fixture", attempt_no: 1,
-      ts: "2026-12-12T01:02:03Z", seq: String(index + 1), text: speech[index] }] : [];
+    const chunks = speech.slice(index, index + 1).map(value => typeof value === "string"
+      ? { node_id: "write", native_model: "fixture", attempt_no: 1, ts: "2026-12-12T01:02:03Z",
+          seq: String(index + 1), text: value } : value);
     return { ok: true, page: { chunks, cursor: String(index + chunks.length), has_more: index + 1 < speech.length } };
   });
   ipcMain.handle("nice:launch-mission", (_, req) => {
     const valid = validateLaunchMissionRequest(req, reg);
+    attached = valid.attachments;
+    assert.equal(validateLaunchMissionRequest({ ...req, attachments: [{ name: "../other" }] }, reg).ok, false);
     assert.ok(valid.ok); launches.push(valid.gate_mode);
     return valid.gate_mode === "strict_offline"
       ? { ok: false, error: { code: "GATE_ENVIRONMENT_NOT_READY", message: "当前网络防火墙未启用" } } : { ok: true, mission: detail };
@@ -127,25 +137,88 @@ async function check() {
     t.dispatchEvent(new Event('input', { bubbles: true }));
   }`);
   await openDraft();
-  assert.equal(await js(`document.querySelector('select[id$="-plan-provider"]').value`), "deepseek_harness");
-  await js("document.querySelector('.provider-status summary').click()");
-  await wait(() => js("document.querySelector('.provider-status-panel').innerText.includes('auto-fixture')"), "automatic refresh");
+  const modelClick = selector => js(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  const closeModels = async () => {
+    await modelClick('.mc-header form button');
+    await wait(() => js("!document.querySelector('.model-center')"), "model center closed");
+  };
+  const searchModels = text => js(`{
+    const input = document.querySelector('.mc-search input');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(text)});
+    input.dispatchEvent(new Event('input', {bubbles:true}));
+  }`);
+  await modelClick('.model-center-trigger');
+  await wait(() => js("document.querySelector('.mc-detail')?.innerText.includes('auto-fixture')"), "automatic refresh");
   assert.equal(autoScans, 1);
-  assert.match(await js("document.querySelector('.provider-status-panel').innerText"), /可用模型：2/);
-  assert.equal(await js(`document.querySelector('select[id$="-plan-model"] option[value="deepseek-official/extra"]')?.disabled`), false);
-  assert.equal(await js(`document.querySelector('select[id$="-plan-model"]').value`), dsh.native_model);
+  assert.match(await js("document.querySelector('.mc-facts').innerText"), /2 个可用模型/);
+  await searchModels("extra HIGH");
+  assert.equal(await js("document.querySelectorAll('.mc-catalog li').length"), 1);
+  await searchModels("no-such-model");
+  assert.ok(await js("!!document.querySelector('.mc-empty')"));
+  await js("document.querySelector('.mc-search input').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,isComposing:true}))");
+  assert.equal(await js("document.querySelector('.mc-search input').value"), "no-such-model");
+  await modelClick('[aria-label=清空搜索]');
+  assert.equal(await js("document.querySelectorAll('.mc-catalog li').length"), 2);
+  await modelClick('[data-provider=opencode]');
+  assert.match(await js("document.querySelector('.mc-detail').innerText"), /未登录[\s\S]*\/connect/);
+  assert.equal(await js("!!document.querySelector('.mc-assign')"), false);
+  await modelClick('.mc-stages-link');
+  assert.equal(await js(`document.querySelector('#mc-plan-model option[value="deepseek-official/extra"]')?.disabled`), false);
+  assert.equal(await js("document.querySelector('#mc-plan-model').value"), dsh.native_model);
   assert.equal(scans, 0);
-  assert.match(await js("document.querySelector('.provider-status-panel').innerText"), /OpenCode[\s\S]*登录：否/);
-  await js("document.querySelector('.provider-status button').click()");
-  await wait(() => js("document.querySelector('.provider-status-panel').innerText.includes('fixture-v2')"), "updated CLI status");
+  await modelClick('[data-provider=deepseek_harness]');
+  await modelClick('.mc-catalog li:last-child .mc-assign');
+  await wait(() => js("!!document.querySelector(':popover-open [data-menu-item]')"), "assign model to stage");
+  await modelClick(':popover-open [data-menu-item]');
+  await wait(() => js("document.querySelector('#mc-plan-model')?.value==='deepseek-official/extra'"), "pending selection");
+  await modelClick('.mc-footer form button');
+  await wait(() => js("!document.querySelector('.model-center')"), "discard changes");
+  await modelClick('.draft-stage');
+  await wait(() => js("document.querySelector('#mc-plan-model')?.value==='deepseek-official/fixture'"), "draft unchanged");
+  await js(`{const s=document.querySelector('#mc-plan-model');s.value='__custom__';s.dispatchEvent(new Event('change',{bubbles:true}))}`);
+  assert.equal(await js("document.querySelector('.mc-footer .btn-primary-pill').disabled"), true);
+  await closeModels();
+  await modelClick('.model-center-trigger');
+  await modelClick('.mc-rescan');
+  await wait(() => js("document.querySelector('.mc-detail')?.innerText.includes('fixture-v2')"), "updated CLI status");
   assert.equal(scans, 1);
-  await js("document.querySelector('.provider-status summary').click()");
+  await closeModels();
   await js("document.querySelector('.gate-disclosure > summary').click()");
   assert.equal(await js("document.querySelector('.gate-toolbar input').checked"), false);
+  assert.equal(await js("Array.from(document.querySelectorAll('.field-error-text[hidden]')).some(e => e.checkVisibility())"), false);
+  assert.equal(await js("document.documentElement.scrollHeight"), await js("window.innerHeight"));
   assert.equal(await js("document.querySelector('.gate-body [role=status]')"), null);
+  await js("document.querySelector('.project-notes summary').click()");
+  await wait(() => js("!!document.querySelector('.project-notes textarea:enabled')"), "load notes");
+  await js(`{
+    const t = document.querySelector('.project-notes textarea');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(t, '只用中文');
+    t.dispatchEvent(new Event('input', { bubbles: true }));
+  }`);
+  await js("document.querySelector('.project-notes button').click()");
+  await wait(() => notes.preferences === "只用中文", "save project notes");
+  await js("document.querySelector('.project-notes summary').click()");
+  await js(`(async () => {
+    const dt = new DataTransfer(), canvas = document.createElement('canvas');
+    const blob = await new Promise(resolve => canvas.toBlob(resolve));
+    dt.items.add(new File([blob], '截图.png', {type:'image/png'}));
+    document.querySelector('.goal-textarea').dispatchEvent(new ClipboardEvent('paste',
+      {clipboardData:dt, bubbles:true, cancelable:true}));
+  })()`);
+  await wait(() => js("!!document.querySelector('.wish-files img')?.naturalWidth"), "paste screenshot");
+  await js(`{
+    const dt = new DataTransfer();
+    dt.items.add(new File(['中文内容'], '说明.txt', {type:'text/plain'}));
+    document.querySelector('.goal-textarea').dispatchEvent(new DragEvent('drop',
+      {dataTransfer:dt, bubbles:true, cancelable:true}));
+  }`);
+  await wait(() => js("document.querySelectorAll('.wish-files button').length === 2"), "drop text file");
   await fillGoal();
   const launch = () => js("document.querySelector('.goal-composer .btn-primary-pill').click()");
-  await js("document.querySelector('.provider-status summary').click(); document.querySelector('.provider-status button').click()");
+  await modelClick('.model-center-trigger');
+  await modelClick('.mc-rescan');
+  await wait(() => js("document.querySelector('.mc-rescan').disabled"), "manual scan isolated");
+  await closeModels();
   await wait(() => !!finishRefresh && js("document.querySelector('.goal-composer .btn-primary-pill').innerText.includes('扫描后启动')"), "scan pending");
   await launch();
   await wait(() => js("document.querySelector('.goal-composer .btn-primary-pill').innerText.includes('取消等待')"), "launch queued");
@@ -157,8 +230,11 @@ async function check() {
   assert.deepEqual(launches, []);
   finishRefresh();
   await wait(() => launches.length === 1 && js("!!document.querySelector('.wf-run-inspector')?.checkVisibility()"), "local launch completed");
+  assert.equal(attached[0].mime, "image/jpeg");
+  assert.equal(Buffer.from(attached[1].data, "base64").toString(), "中文内容");
   await openDraft();
   assert.equal(await js("document.querySelector('.goal-textarea').value"), "");
+  assert.equal(await js("document.querySelectorAll('.wish-files button').length"), 0);
   await fillGoal();
   await js("document.querySelector('.gate-disclosure > summary').click()");
   await js("document.querySelector('.gate-toolbar input').click()");
@@ -298,7 +374,7 @@ async function check() {
     candidate_id: current.candidate_id, candidate_head_sha: current.candidate_head_sha });
   pushDetail();
   const panelHas = text => js(`document.querySelector('.wf-candidate-detail')?.innerText.includes('${text}')`);
-  const rework = "按审阅意见打回修改";
+  const rework = "再修一次";
   const switchVersion = index => js(`{
     const select = document.querySelector('[aria-label=切换候选版本]');
     select.selectedIndex = ${index};
@@ -325,7 +401,7 @@ async function check() {
     opened.push(reg.getWorkspaceRoot(handle));
     return { ok: true };
   });
-  const hasFolder = () => js("document.querySelector('.wf-run-actions').innerText.includes('打开工作目录')");
+  const hasFolder = () => js("document.body.innerText.includes('打开工作目录')");
   assert.equal(await hasFolder(), false);
   Object.assign(run.nodes.at(-1), { error_code: "REVIEW_TIMEOUT", error_message: "审阅连续两次超时" });
   run.candidates.at(-1).reviews = [];
@@ -341,18 +417,408 @@ async function check() {
   await wait(() => checkpoints.length === 3, "retry just the review node");
   assert.deepEqual(checkpoints[2], { mission_handle: summary.mission_handle, node_id: "review", attempt_no: 2,
     owner_generation: 1, action: "continue" });
-  current.status = "merged";
   run.nodes.at(-1).status = "completed";
   run.status = detail.summary.status = "completed";
+  run.target_branch = "main";
   detail.summary.pause_reason = "";
+  const deliveryHas = text => js("document.querySelector('.delivery-summary')?.innerText.includes(" + JSON.stringify(text) + ")");
+  Object.assign(current, { status: "ready_to_merge", ready_to_merge: true,
+    reviews: [{ ...receipt(current), verdict: "approved" }] });
+  pushDetail();
+  await wait(() => deliveryHas("等待确认合并到 main"), "completed does not mean merged");
+  assert.equal(await hasFolder(), false);
+  current.has_inflight_merge = true;
+  pushDetail();
+  await wait(() => deliveryHas("合并结果待核对"), "inflight before ready");
+  assert.equal(await js("!!document.querySelector('.delivery-actions')"), false);
+  Object.assign(current, { status: "merged", ready_to_merge: false, has_inflight_merge: false, merge_authorizations: [{
+    status: "merged", candidate_id: current.candidate_id, reviewed_candidate_sha: current.candidate_head_sha,
+    merged_commit_sha: "b".repeat(40), worktree_sync_status: "needs_human_sync",
+  }] });
   pushDetail();
   await wait(hasFolder, "open workspace in overview");
-  await openTab("candidates");
+  assert.ok(await deliveryHas("已合并到 main"));
+  assert.ok(await deliveryHas("合并提交 bbbbbbbb"));
+  assert.ok(await deliveryHas("工作目录需要手动同步"));
+  const beforeDiff = diffOffsets.length;
+  await js("document.querySelector('.delivery-actions button:last-child').click()");
+  await wait(() => js("document.querySelector('.wf-code-details')?.open && document.querySelector('.wf-diff-box')?.innerText.includes('first')"), "inspect delivery diff");
+  assert.equal(diffOffsets.length, beforeDiff + 1);
+  assert.equal(await js("document.querySelector('[aria-label=切换候选版本]').value"), current.candidate_id);
   await wait(() => panelHas("代码变更"), "merged candidate");
   assert.equal(await js("!!document.querySelector('.wf-test-details, .wf-review-details')"), false);
   await js("[...document.querySelectorAll('.wf-run-actions button')].find(b=>b.innerText.includes('打开工作目录')).click()");
   await wait(() => opened.length === 1, "open bound project directory");
   assert.deepEqual(opened, [scratch]);
+
+  // The finished page must expose the preview and both actions without opening a candidate tab.
+  const webActions = [];
+  ipcMain.handle("nice:web-result", (_, handle, id, action) => {
+    webActions.push([handle, id, action]);
+    if (action === "image") {
+      if (id === "missing_b") return { ok: false };
+      const width = id === "cand_variant_b" ? 6 : 4;
+      return { ok: true, image: require("electron").nativeImage
+        .createFromBitmap(Buffer.alloc(width * 16, 255), { width, height: 4 }).toJPEG(80).toString("base64") };
+    }
+    return { ok: true };
+  });
+  current.web = { status: "passed", method: "loopback", entry: "index.html", errors: [],
+    screenshot: true, verified: ["两帧有变化"], unverified: ["头盔"] };
+  await switchVersion(0);
+  await openTab("node");
+  pushDetail();
+  await wait(() => js("document.querySelector('.web-result img')?.naturalWidth === 4"), "finished web preview");
+  assert.match(await js("document.querySelector('.web-result').innerText"), /两帧有变化[\s\S]*未验证[\s\S]*头盔/);
+  const openShot = async index => {
+    await js("document.querySelectorAll('.web-thumbnail')[" + index + "].focus(); document.activeElement.click()");
+    await wait(() => js("!!document.querySelector('.screenshot-dialog[open] img')"), "open screenshot");
+  };
+  const closeShot = async () => {
+    await js("document.querySelector('.screenshot-dialog[open] [aria-label=关闭截图]').click()");
+    await wait(() => js("!document.querySelector('.screenshot-dialog[open]')"), "close screenshot");
+  };
+  await openShot(0);
+  assert.equal(await js("!!document.querySelector('.screenshot-switch')"), false);
+  await js("document.querySelector('.screenshot-stage img').click()");
+  await wait(() => js("document.querySelector('.screenshot-stage').dataset.zoom === 'true'"), "zoom in");
+  await closeShot();
+  assert.ok(await js("document.activeElement.matches('.web-thumbnail')"));
+  for (const label of ["运行作品", "打开目录"]) {
+    await js(`[...document.querySelectorAll('.web-result button')].find(b=>b.innerText.includes('${label}')).click()`);
+    await wait(() => js("!!document.querySelector('.web-result button:enabled')"), label);
+  }
+  assert.deepEqual(webActions, ["image", "open", "folder"].map(action => [summary.mission_handle, current.candidate_id, action]));
+  const wishes = [];
+  ipcMain.handle("nice:submit-wish", (_, ...args) => {
+    wishes.push(args);
+    return { ok: false, error: { message: "回显测试" } };
+  });
+  async function sendWish(label) {
+    await wait(() => js("document.querySelector('.wish-form button')?.innerText === '" + label + "'"), label);
+    await js("(() => {const input = document.querySelector('.wish-form input');" +
+      "Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'增加夜景');" +
+      "input.dispatchEvent(new Event('input',{bubbles:true}));})()");
+    await wait(() => js("!!document.querySelector('.wish-form button:enabled')"), "submit enabled");
+    await js("document.querySelector('.wish-form button').click()");
+    await wait(() => js("document.querySelector('.wish-form')?.innerText.includes('回显测试')"), "wish submitted");
+  }
+  await sendWish("继续许愿");
+  run.status = detail.summary.status = "running";
+  run.change_targets = ["write"];
+  run.requirements = [{ seq: 1, node_id: "write", attempt_no: 4, request: "保留速度" }];
+  pushDetail();
+  await sendWish("追加要求");
+  assert.deepEqual(wishes, [[summary.mission_handle, 1, "增加夜景", null], [summary.mission_handle, 1, "增加夜景", "write"]]);
+  assert.ok(await js("document.body.innerText.includes('保留速度')"));
+  const { missionNotice } = require("../dist-electron/electron/missionNotice");
+  assert.equal(missionNotice(detail), null);
+  run.status = summary.status = "completed";
+  run.candidates = [];
+  assert.equal(missionNotice(detail).key, "completed");
+  const prevGraph = run.snapshot;
+  run.snapshot = { format_version: 2, nodes: [spec], edges: [] };
+  run.nodes = [{ ...write, status: "completed", output_text: "最终**答复**", output_truncated: false }];
+  pushDetail();
+  await wait(() => js("document.querySelector('.delivery-answer strong')?.textContent === '答复'"), "render answer without candidates");
+  assert.equal(await js("!!document.querySelector('.delivery-actions')"), false);
+  run.snapshot = prevGraph;
+  run.status = summary.status = "queued";
+  run.dependency = { mission_id: "parent", title: "上一项", status: "running" };
+  assert.equal(missionNotice(detail), null);
+  run.dependency.status = "failed";
+  assert.equal(missionNotice(detail).key, "blocked:parent");
+  pushDetail();
+  await wait(() => js("document.body.innerText.includes('从当前版本继续')"), "queue decision");
+  // Use the real template and require an explicit selection before showing a merge action.
+  const { createWorkflowFromTemplate } = require("../dist-electron/src/shared/workflowGraph");
+  run.snapshot = createWorkflowFromTemplate("competition", DEFAULT_BUILT_IN_PRESET.stage_models);
+  run.status = summary.status = "completed";
+  delete run.dependency;
+  run.nodes = run.snapshot.nodes.map(n => ({ ...n, id: n.node_id, mission_id: summary.mission_id,
+    attempt_no: 1, status: "completed", output_text: "", output_json: {}, input_sources: [] }));
+  run.candidates = ["variant_a", "variant_b"].map(id => ({ ...current, node_id: id, candidate_id: "cand_" + id,
+    ready_to_merge: true, status: "ready_to_merge", reviews: [{ ...receipt(current), verdict: "approved" }] }));
+  pushDetail();
+  await wait(() => js("document.querySelectorAll('.variant-card img').length === 2"), "both variant previews");
+  assert.deepEqual(webActions.slice(-2).map(row => row[1]).sort(), ["cand_variant_a", "cand_variant_b"]);
+  // Browsing both screenshots must not select a candidate, fetch again, or run either version.
+  const beforeGallery = webActions.length;
+  await openShot(1);
+  const shotWidth = width => js("document.querySelector('.screenshot-stage img')?.naturalWidth === " + width);
+  await wait(() => shotWidth(6), "preview B");
+  await js("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowLeft', bubbles:true}))");
+  await wait(() => shotWidth(4), "preview A");
+  await js("document.querySelectorAll('.screenshot-switch button')[1].click()");
+  await wait(() => shotWidth(6), "back to B");
+  await closeShot();
+  // Reopen the same thumbnail before the native dialog's queued close event arrives.
+  await openShot(1);
+  await wait(() => shotWidth(6), "reopen B");
+  await js("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true, cancelable:true}))");
+  await wait(() => js("!document.querySelector('.screenshot-dialog[open]')"), "escape screenshot");
+  assert.equal(webActions.length, beforeGallery);
+  assert.equal(await js("!!document.querySelector('.variant-card[data-selected=true], .wf-candidate-detail')"), false);
+  await js("document.querySelectorAll('.variant-card > button')[1].click()");
+  await wait(() => panelHas("确认合并方案 B"), "select B");
+  await js("document.querySelectorAll('.variant-card > button')[0].click()");
+  await wait(() => panelHas("确认合并方案 A"), "switch to A");
+  // A retry may restart version numbering. Inspecting B must not change the recorded winner.
+  Object.assign(run.candidates[0], { status: "merged", ready_to_merge: false });
+  Object.assign(run.candidates[1], { status: "superseded", ready_to_merge: false });
+  run.candidates.push({ ...run.candidates[1], candidate_id: "old_b", attempt_no: 1, version_no: 99,
+    candidate_head_sha: "f".repeat(40) });
+  pushDetail();
+  await wait(() => js("document.body.innerText.includes('查看方案 B')"), "merged variants");
+  assert.equal(await js("document.querySelectorAll('.variant-card > p > code')[1].textContent"), "dddddddd");
+  await js("document.querySelectorAll('.variant-card > button')[1].click()");
+  await wait(() => js("document.querySelectorAll('.variant-card > button')[1].getAttribute('aria-pressed') === 'true'"), "inspect B");
+  assert.equal(await js("document.querySelector('.variant-card[data-selected=true] h3').innerText"), "方案 B · 未选用");
+  assert.equal(await js("document.querySelector('.variant-card h3').innerText"), "方案 A · 已合并");
+  assert.equal(await panelHas("确认合并"), false);
+  await openTab("node");
+  await wait(() => deliveryHas("方案 A 已合并到 main"), "winner independent from inspected B");
+  // Drop the previous screenshot immediately when the active revision changes.
+  await openShot(1);
+  run.candidates[1] = { ...run.candidates[1], candidate_id: "missing_b", candidate_head_sha: "e".repeat(40) };
+  pushDetail();
+  await wait(() => js("document.body.innerText.includes('截图不可用')"), "missing screenshot");
+  assert.equal(await js("document.querySelectorAll('.web-thumbnail').length"), 1);
+  assert.equal(await js("!!document.querySelector('.screenshot-dialog[open]')"), false);
+  await openShot(0);
+  assert.equal(await js("!!document.querySelector('.screenshot-switch')"), false);
+  await closeShot();
+
+  // Follow live work without replacing a pinned inspection or counting an old attempt twice.
+  run.status = summary.status = "running";
+  run.snapshot = { format_version: 2, nodes: [spec, second], edges: [] };
+  run.candidates = [];
+  run.requirements = [];
+  run.change_targets = [];
+  const approvalsBeforeInspection = checkpoints.length;
+  const active = { ...write, status: "running", output_truncated: false, candidate_id: null, id: "live",
+    started_at: "2026-01-01T10:01:00Z", ended_at: null, attempt_no: 2 };
+  run.nodes = [active, { ...active, ...second, id: "parallel" }, write,
+    { ...write, id: "obsolete", node_id: "removed", output_truncated: false }];
+  pushDetail();
+  await openTab("node");
+  await wait(() => js("document.querySelector('.run-parallel')?.textContent.includes('2')"), "parallel progress");
+  assert.equal(await js("document.querySelector('.wf-run-meta progress').value"), 0);
+  const selectedStep = () => js("document.querySelector('.run-step[aria-pressed=true]')?.dataset.workflowNodeId");
+  await js("document.querySelector('.run-step[data-workflow-node-id=write]').click()");
+  Object.assign(active, { status: "completed", ended_at: "2026-01-01T10:02:03Z" });
+  pushDetail();
+  await wait(() => js("document.querySelector('.wf-run-meta progress').value === 1"), "count latest attempt");
+  assert.equal(await selectedStep(), "write");
+  assert.equal(await js("document.querySelector('.run-step .run-duration').innerText"), "01:03");
+  await js("document.querySelector('.run-map-toggle').click()");
+  await wait(() => js("!!document.querySelector('.wf-run-canvas-wrap [data-workflow-node-id=write]')"), "show dependencies");
+  await js("document.querySelector('.run-map-toggle').click()");
+  await wait(async () => (await selectedStep()) === "write", "keep pinned node");
+  await js("document.querySelector('.run-follow').click()");
+  await wait(async () => (await selectedStep()) === "second", "resume following");
+  await wait(() => js("!!document.querySelector('.wf-speech-row[data-node=write]')"), "show all speech");
+  await js("document.querySelector('.speech-filter').click()");
+  await wait(() => js("document.querySelector('.wf-run-events').innerText.includes('此节点暂无发言')"), "filter speech");
+  Object.assign(active, { status: "awaiting_human" });
+  pushDetail();
+  await wait(async () => (await selectedStep()) === "write", "prioritize pending decision");
+  await wait(() => js("!!document.querySelector('.wf-speech-row[data-node=write]')"), "follow selected speaker");
+  assert.equal(checkpoints.length, approvalsBeforeInspection, "selecting a paused node must not approve it");
+
+  // Copy only rendered prose. Stub clipboard writes inside the isolated smoke renderer.
+  await js(`Object.defineProperty(navigator, "clipboard", {configurable: true,
+    value: {writeText: async text => {window.copiedSpeech = text;}}}); true`);
+  await wait(() => js("!!document.querySelector('.speech-expand[aria-expanded=false]')"), "long turn folded");
+  await js("document.querySelector('.speech-copy').click()");
+  await wait(() => js("window.copiedSpeech?.includes('测试通过')"), "copy folded tail");
+  assert.equal(await js("/hidden-protocol-field|file:|example.invalid|\\*\\*/.test(window.copiedSpeech)"), false);
+  await js("document.querySelector('.speech-expand').click()");
+  await wait(() => js("!!document.querySelector('.speech-expand[aria-expanded=true]')"), "expand turn");
+  await js("navigator.clipboard.writeText = async () => {throw Error('denied')}; document.querySelector('.speech-copy').click()");
+  await wait(() => js("document.querySelector('.speech-copy').innerText.includes('复制失败')"), "copy denial");
+  await js("document.querySelector('.speech-filter').click()");
+
+  // Interleave two attempts and verify that following jumps to the turn receiving text, even above the tail.
+  const appendSpeech = (node, text) => {
+    speech.push({ node_id: node, native_model: "fixture", attempt_no: 2,
+      ts: new Date().toISOString(), seq: String(speech.length + 1), text });
+    run.updated_at = new Date(1767200000000 + speech.length * 1000).toISOString();
+    pushDetail();
+  };
+  Object.assign(active, { status: "running", ended_at: null, native_model: "fixture" });
+  run.nodes[1].native_model = "fixture";
+  await openTab("events");
+  appendSpeech("write", "第二轮写入");
+  appendSpeech("second", "并行记录。\n\n".repeat(36));
+  await wait(() => js("document.querySelectorAll('.speech-live').length === 2"), "two running speakers");
+  const showingLatest = () => js(`(() => {
+    const rail = document.querySelector('.wf-run-events');
+    const turn = rail.querySelector('[data-latest=true]');
+    const end = turn.offsetTop + turn.offsetHeight - rail.scrollTop;
+    return end > 0 && end <= rail.clientHeight + 1;
+  })()`);
+  await wait(showingLatest, "follow second speaker");
+  appendSpeech("write", "，补充检查。");
+  await wait(() => js("document.querySelector('[data-latest=true] .wf-speech-text')?.innerText.includes('补充检查')"), "update earlier turn");
+  await wait(showingLatest, "follow earlier turn");
+  assert.equal(await js("!!document.querySelector('.activity-head button')"), false);
+  await js("document.querySelector('.wf-run-events').scrollTop = 100");
+  await wait(() => js("!!document.querySelector('.activity-head button')"), "read history");
+  appendSpeech("second", "新增记录");
+  await wait(() => js("document.querySelector('.activity-head button')?.innerText.includes('有新发言')"), "update notice");
+  assert.equal(await js("document.querySelector('.wf-run-events').scrollTop"), 100);
+  await js("document.querySelector('.activity-head button').click()");
+  await wait(showingLatest, "return to current speaker");
+  await js(`{ const select = document.querySelector('.speech-speakers'); select.value = 'write';
+    select.dispatchEvent(new Event('change',{bubbles:true})); }`);
+  await wait(() => js("document.querySelectorAll('.wf-speech-row').length === 2"), "filter preserves retries");
+  assert.equal(await js("document.querySelectorAll('.speech-live').length"), 1);
+  assert.equal(await js("!!document.querySelector('.speech-expand')"), false);
+  // History is a view of the bound workspace. Searching and pinning never switch the task.
+  const other = { ...summary, mission_id: "msn_other", mission_handle: "m_other", goal: "夜间阅读修复",
+    target_branch: "book/ui", status: "paused_for_human", pause_reason: "CHECKPOINT_AWAITING_HUMAN" };
+  win.webContents.send("nice:workflow-event", { type: "mission_state_changed",
+    detail: { summary: other, events: [], pending_approval: null } });
+  await wait(() => js("document.querySelectorAll('.history-entry').length === 2"), "history updated");
+  const searchHistory = text => js(`{
+    const input = document.querySelector('.history-search input');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(text)});
+    input.dispatchEvent(new Event('input', {bubbles:true}));
+  }`);
+  await js("window.dispatchEvent(new KeyboardEvent('keydown',{key:'k',ctrlKey:true}))");
+  assert.equal(await js("document.activeElement.matches('.history-search input')"), true);
+  await searchHistory("夜间 book/UI");
+  await wait(() => js("document.querySelectorAll('.history-entry').length===1 && !!document.querySelector('.history-return')"), "query scoped to history");
+  await js("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,isComposing:true}))");
+  assert.equal(await js("document.activeElement.value"), "夜间 book/UI");
+  await js("document.querySelector('.history-pin').click()");
+  await wait(() => js("document.querySelector('.history-group').innerText==='已置顶'"), "pin history");
+  const pinKey = "nice.history.pins.v1." + workspace.repo_common_dir_sha256;
+  assert.deepEqual(await js("JSON.parse(localStorage.getItem(" + JSON.stringify(pinKey) + "))"), ["msn_other"]);
+  await searchHistory("none-match");
+  await wait(() => js("!!document.querySelector('.history-no-results')"), "empty results");
+  assert.ok(await js("document.querySelector('.attention-inbox').innerText.includes('夜间阅读修复')"));
+  await js("document.querySelector('.history-return').click()");
+  await wait(async () => (await js("document.querySelector('.mission-list-item[aria-current=page] .mission-list-goal')?.textContent")) === summary.goal, "original selection kept");
+  assert.ok(await js("document.querySelector('.mission-list-item').innerText.includes('夜间阅读修复')"));
+  await js(`{ const select = document.querySelector('.history-filter select'); select.value = 'attention';
+    select.dispatchEvent(new Event('change',{bubbles:true})); }`);
+  await wait(() => js("document.querySelectorAll('.history-entry').length===1"), "only pending decisions");
+  await js("document.querySelector('.history-search input').focus();document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}))");
+  assert.ok(await js("document.activeElement.matches('.mission-list-item')"));
+  await js("document.querySelector('.workspace-toggle').click()");
+  await wait(() => js("!!document.querySelector('.sidebar-actions button')"), "workspace actions");
+  const originalWorkspace = { ...workspace };
+  Object.assign(workspace, { workspace_handle: 'w_history', repo_common_dir_sha256: 'b'.repeat(64), repo_label: 'Second' });
+  await js("document.querySelector('.sidebar-actions button:last-child').click()");
+  await wait(() => js("document.querySelector('.repo-name')?.innerText==='Second' && !!document.querySelector('.history-empty')"), "other workspace has no matching tasks");
+  Object.assign(workspace, originalWorkspace);
+  await js("document.querySelector('.workspace-toggle').click()");
+  await wait(() => js("!!document.querySelector('.sidebar-actions button')"), "reopen workspace actions");
+  await js("document.querySelector('.sidebar-actions button:last-child').click()");
+  await wait(() => js("document.querySelector('.history-filter select')?.value==='all'"), "reset filters on workspace switch");
+  win.webContents.send("nice:workflow-event", { type: "mission_state_changed",
+    detail: { summary: other, events: [], pending_approval: null } });
+  await wait(() => js("document.querySelector('.history-group')?.innerText==='已置顶'"), "restore repo pins");
+  await js("document.querySelector('.history-pin').click()");
+  await wait(() => js("!document.querySelector('.history-pin[aria-pressed=true]')"), "unpin history");
+  assert.equal(await js("localStorage.getItem(" + JSON.stringify(pinKey) + ")"), null);
+  // Workflow edits stay in the renderer until an explicit save.
+  const savedWorkflows = [];
+  ipcMain.handle("nice:save-preset", (_, req) => {
+    savedWorkflows.push(req);
+    return { ok: true, preset: { ...req, preset_id: "editor-copy" } };
+  });
+  const editorClick = selector => js(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  const editorCount = (nodes, edges) => wait(() => js(`document.querySelectorAll('.wf-node').length===${nodes} &&
+    document.querySelectorAll('.wf-edge-group').length===${edges}`), "editor graph " + nodes + "/" + edges);
+  const editorKey = key => js(`window.dispatchEvent(new KeyboardEvent('keydown',{key:'${key}',ctrlKey:true}))`);
+  await editorClick('[data-workflow-action=edit]');
+  await editorCount(4, 3);
+  await modelClick('.model-center-trigger');
+  await wait(() => js("!!document.querySelector('.model-center:modal')"), "inspect providers from workflow");
+  assert.equal(await js("!!document.querySelector('.mc-stages-link,.mc-assign')"), false);
+  await closeModels();
+  await editorClick('.wf-node[data-kind=plan] .is-output');
+  await editorClick('.wf-node[data-kind=execute] .is-input');
+  await editorCount(4, 4);
+  await editorKey("z");
+  await editorCount(4, 3);
+  await js(`{
+    const field = document.querySelector('.wf-inspector [id$=-title]');
+    field.focus();
+    for (const value of ["测试", "测试名称"]) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "z", ctrlKey: true, bubbles: true }));
+  }`);
+  assert.equal(await js("document.querySelector('.wf-node.is-selected .wf-node-title').textContent"), "测试名称");
+  await editorClick('.wf-undo button:first-child');
+  await wait(() => js("!document.querySelector('.wf-dirty')"), "one undo per typing session");
+  await editorClick('.wf-neighbor');
+  await wait(() => js("!!document.querySelector('.wf-inspector[data-kind=review]')"), "jump to downstream");
+  await editorClick('[aria-label="删除节点"]');
+  await editorCount(3, 1);
+  await editorKey("z");
+  await editorCount(4, 3);
+  assert.equal(await js("document.querySelector('.wf-inspector [id$=-rework-target]').value"), "node_plan");
+  await editorKey("y");
+  await editorCount(3, 1);
+  await editorClick('.wf-undo button:first-child');
+  await editorCount(4, 3);
+  await editorClick('[aria-label="复制节点"]');
+  await editorCount(5, 3);
+  assert.ok(await js("document.querySelector('.wf-node.is-selected .wf-node-title').textContent.endsWith('副本')"));
+  assert.ok(await js("document.querySelector('.wf-undo button:last-child').disabled"));
+  await editorClick('.wf-toggle');
+  assert.equal(await js("document.querySelector('.wf-inspector').checkVisibility()"), false);
+  await editorClick('.wf-toggle');
+  await editorClick('.wf-editor-bar-right [aria-haspopup=menu]');
+  await wait(() => js("!!document.querySelector(':popover-open [data-menu-item]')"), "templates");
+  await editorClick(':popover-open [data-menu-item]');
+  await editorCount(0, 0);
+  await editorClick('.wf-palette-item[data-kind=execute]');
+  await editorCount(1, 0);
+  await editorClick('[aria-label="返回工坊"]');
+  await wait(() => js("!!document.querySelector('.wf-leave-dialog:modal')"), "unsaved warning");
+  await editorClick('.wf-leave-dialog [type=submit]');
+  await wait(() => js("!document.querySelector('dialog:modal')"), "continue editing");
+  assert.equal(savedWorkflows.length, 0);
+  await editorKey("z");
+  await editorCount(0, 0);
+  await editorKey("z");
+  await editorCount(5, 3);
+  await editorKey("z");
+  await editorCount(4, 3);
+  assert.equal(await js("!!document.querySelector('.wf-dirty')"), false);
+  await editorClick('.wf-inspector .wf-checkpoint input');
+  await editorClick('.wf-editor-bar-right .btn-primary-pill');
+  await wait(() => js("!document.querySelector('.wf-editor-shell')"), "workflow saved");
+  assert.equal(savedWorkflows.length, 1);
+  assert.equal(savedWorkflows[0].preset_id, undefined);
+  assert.equal(savedWorkflows[0].workflow.nodes[1].pause_after_complete, true);
+  assert.equal(savedWorkflows[0].workflow.edges.length, 3);
+  await openDraft();
+  await modelClick('.draft-stage');
+  await wait(() => js("!!document.querySelector('#mc-plan-model:enabled')"), "saved workflow models");
+  await js(`{
+    for (const id of ["plan", "plan_review"]) {
+      const s = document.querySelector('#mc-'+id+'-model');
+      s.value = "__custom__"; s.dispatchEvent(new Event("change", {bubbles:true}));
+    }
+  }`);
+  await wait(() => js("document.querySelectorAll('.mc-custom').length===2"), "two custom stages");
+  await js(`document.querySelectorAll('.mc-custom').forEach((input, i) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'local/demo-'+i);
+    input.dispatchEvent(new Event("input", {bubbles:true}));
+  })`);
+  await modelClick('.mc-footer .btn-primary-pill');
+  await wait(() => js("!document.querySelector('.model-center')"), "apply to current draft");
+  assert.deepEqual(await js("[...document.querySelectorAll('.draft-stage small')].slice(0,2).map(s => s.textContent)"),
+    ["local/demo-0", "local/demo-1"]);
+  assert.equal(savedWorkflows.length, 1);
   win.destroy();
 }
 

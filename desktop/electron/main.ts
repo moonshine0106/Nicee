@@ -1,5 +1,7 @@
-import { app, BrowserWindow, dialog, ipcMain, nativeTheme, protocol, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, nativeTheme, Notification, protocol, shell } from "electron";
 import fs from "node:fs";
+import { missionNotice } from "./missionNotice";
+import { checkWebPreview, openWebPreview, type WebAccess } from "./webPreview";
 import path from "node:path";
 import type {
   AppMeta,
@@ -152,12 +154,34 @@ function requireAuthorizedSender(event: Electron.IpcMainInvokeEvent): void {
   }
 }
 
+const lastNotice = new Map<string, string>();
+function notifyMission(detail: MissionDetailDto) {
+  const id = detail.summary.mission_handle;
+  const notice = missionNotice(detail);
+  if (!notice) { lastNotice.delete(id); return; }
+  if (lastNotice.get(id) === notice.key) return;
+  lastNotice.set(id, notice.key);
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isFocused() ||
+      process.env.NICE_DESKTOP_SMOKE_TEST === "1" || !Notification.isSupported()) return;
+  const notification = new Notification({ title: "Nice Studio · " + notice.title,
+    body: detail.summary.goal.split("\n")[0].slice(0, 80) });
+  notification.on("click", () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    mainWindow.webContents.send("nice:notice-open", detail.summary.workspace_handle, id);
+  });
+  notification.show();
+}
+
 function sendWorkflowEventToRenderer(ev: WorkflowEvent): void {
   let normalized: WorkflowEvent = ev;
   if (ev.type === "mission_state_changed") {
     const detail = workflowRegistry.registerMissionDetail(ev.detail);
     if (!detail) return;
     normalized = { type: "mission_state_changed", detail };
+    notifyMission(detail);
   } else if (ev.type === "approval_requested") {
     const approval = workflowRegistry.registerApprovalPrompt(ev.approval);
     if (!approval) return;
@@ -286,6 +310,7 @@ function ensureWorkflowClient(): WorkflowClientLike | null {
       smokeMockMode,
       argv: process.argv.slice(1),
       onWorkflowEvent: sendWorkflowEventToRenderer,
+      checkWeb: checkWebPreview,
     });
     return workflowClient;
   }
@@ -354,8 +379,8 @@ function isThemePreference(value: unknown): value is ThemePreference {
 
 function windowColors() {
   return nativeTheme.shouldUseDarkColors
-    ? { color: "#191A22", symbolColor: "#F1F1F8" }
-    : { color: "#FFFFFF", symbolColor: "#20202B" };
+    ? { color: "#19191B", symbolColor: "#F3F3F5" }
+    : { color: "#FFFFFF", symbolColor: "#181818" };
 }
 
 function registerIpcHandlers(themeFile: string): void {
@@ -447,6 +472,77 @@ function registerIpcHandlers(themeFile: string): void {
     return { cancelled: false, workspace };
   });
 
+  ipcMain.handle("nice:project-notes", async (event, handle: unknown, notes: unknown) => {
+    requireAuthorizedSender(event);
+    const root = workflowRegistry.getWorkspaceRoot(handle);
+    const client = ensureWorkflowClient();
+    if (!root || !client) return { ok: false };
+    const rpc = await client.request("project_notes", { repo_path: root, workspace_handle: handle, notes });
+    return rpc.ok ? { ok: true, ...(rpc.result as object) } : { ok: false, error: rpc.error };
+  });
+  ipcMain.handle("nice:advance-queue", async (event, handle: unknown) => {
+    requireAuthorizedSender(event);
+    const mission = workflowRegistry.getMissionByHandle(handle);
+    const client = ensureWorkflowClient();
+    if (!mission || !client || mission.detail?.workflow_run?.status !== "queued") return { ok: false };
+    const rpc = await client.request<MissionDetailDto>("advance_queue", {
+      workspace_handle: mission.workspaceHandle, mission_id: mission.missionId,
+    });
+    return rpc.ok && rpc.result ? { ok: true, mission: workflowRegistry.registerRpcMissionDetail(rpc.result) }
+      : { ok: false, error: rpc.error };
+  });
+  ipcMain.handle("nice:submit-wish", async (event, handle: unknown, generation: unknown, request: unknown,
+                                             node: unknown): Promise<MissionActionResult> => {
+    requireAuthorizedSender(event);
+    const mission = workflowRegistry.getMissionByHandle(handle);
+    const run = mission?.detail?.workflow_run;
+    const root = mission && workflowRegistry.getWorkspaceRoot(mission.workspaceHandle);
+    const validTarget = node === null ? run?.status === "completed"
+      : typeof node === "string" && run?.status === "running" && run.change_targets?.includes(node);
+    if (!root || !mission || mission.ownerGeneration !== generation || !validTarget ||
+        typeof request !== "string" || !request.trim() || request.length > 2000) {
+      return { ok: false, error: { code: "INVALID_WISH", message: "任务状态已变化，请刷新后重新提交。" } };
+    }
+    const client = ensureWorkflowClient();
+    if (!client) return { ok: false, error: { code: "WORKER_UNAVAILABLE", message: "无法连接工作区。" } };
+    const rpc = await client.request<MissionDetailDto>(node === null ? "continue_wish" : "add_requirement", {
+      repo_path: root, mission_id: mission.missionId, owner_generation: generation, request, node_id: node,
+    });
+    if (!rpc.ok || !rpc.result) return { ok: false, error: rpc.error };
+    return { ok: true, mission: workflowRegistry.registerRpcMissionDetail(rpc.result) };
+  });
+
+  ipcMain.handle("nice:web-result", async (event, handle: unknown, id: unknown, action: unknown) => {
+    requireAuthorizedSender(event);
+    const mission = workflowRegistry.getMissionByHandle(handle);
+    const candidate = mission?.detail?.workflow_run?.candidates?.find(c => c.candidate_id === id);
+    const unavailable = { ok: false, error: { code: "WEB_PREVIEW_UNAVAILABLE", message: "无法打开该版本，请刷新任务后重试。" } };
+    if (!mission || !candidate || candidate.mission_id !== mission.missionId) return unavailable;
+    try {
+      if (action === "folder") {
+        const root = candidate.status === "merged" ? workflowRegistry.getWorkspaceRoot(mission.workspaceHandle)
+          : candidate.worktree_path;
+        if (!root || !path.isAbsolute(root) || !(await fs.promises.stat(root)).isDirectory()) return unavailable;
+        return (await shell.openPath(root)) ? unavailable : { ok: true };
+      }
+      const client = ensureWorkflowClient();
+      if (!client || !candidate.web) return unavailable;
+      const params = { mission_id: mission.missionId, candidate_id: candidate.candidate_id };
+      if (action === "image") {
+        const rpc = await client.request<{ image: string }>("web_screenshot", params);
+        return rpc.ok && rpc.result ? { ok: true, image: rpc.result.image } : unavailable;
+      }
+      if (action !== "open") return unavailable;
+      const rpc = await client.request<WebAccess>("open_web_preview", params);
+      const access = rpc.result;
+      if (!rpc.ok || !access) return unavailable;
+      await openWebPreview(access, () => { void client.request("close_web_preview", { token: access.token }); });
+      return { ok: true };
+    } catch {
+      return unavailable;
+    }
+  });
+
   ipcMain.handle("nice:open-workspace", async (event, handle: unknown) => {
     requireAuthorizedSender(event);
     const root = workflowRegistry.getWorkspaceRoot(handle);
@@ -516,10 +612,12 @@ function registerIpcHandlers(themeFile: string): void {
       repo_path: validated.repoRoot,
       workspace_handle: (req as LaunchMissionRequest).workspace_handle,
       goal: validated.goal,
+      attachments: validated.attachments,
       stage_models: validated.stage_models,
       pause_after_plan_approved: validated.pause_after_plan_approved,
       gate_mode: validated.gate_mode,
       ...(validated.gate_source !== undefined ? { gate_source: validated.gate_source } : {}),
+      ...(validated.review_mode ? { review_mode: validated.review_mode } : {}),
       ...(validated.auto_route_mode !== undefined ? { auto_route_mode: validated.auto_route_mode } : {}),
       gate_commands: validated.gate_commands,
       ...(validated.workflow ? { workflow: validated.workflow } : {}),
@@ -1412,6 +1510,7 @@ function createMainWindow(): BrowserWindow {
 }
 
 app.whenReady().then(async () => {
+  if (process.platform === "win32") app.setAppUserModelId("Nice.Studio");
   // Hard reject --unsafe-test-db in packaged builds!
   const hasUnsafeArg = process.argv.some(
     (a) => a === "--unsafe-test-db" || a.startsWith("--unsafe-test-db="),
@@ -1517,17 +1616,26 @@ async function runEmbeddedSmokeCheck(win: BrowserWindow): Promise<void> {
       const m2Report = await win.webContents.executeJavaScript(`
         (async () => {
           const presets = await window.niceDesktop.listPresets();
+          const waitFor = async (read, label) => {
+            const deadline = Date.now() + 2500;
+            while (Date.now() < deadline) {
+              const value = read();
+              if (value) return value;
+              await new Promise((resolve) => setTimeout(resolve, 30));
+            }
+            throw new Error("Timed out waiting for " + label);
+          };
+          const closeModels = async () => {
+            document.querySelector('.model-center .mc-header form button').click();
+            await waitFor(() => !document.querySelector('.model-center'), "model center dismissal");
+          };
           if (${JSON.stringify(!app.isPackaged && Boolean(process.env.NICE_DESKTOP_SMOKE_PRESET_DIR))}) {
-            const waitFor = async (read, label) => {
-              const deadline = Date.now() + 2500;
-              while (Date.now() < deadline) {
-                const value = read();
-                if (value) return value;
-                await new Promise((resolve) => setTimeout(resolve, 30));
-              }
-              throw new Error("Timed out waiting for " + label);
+            const openPlan = async () => {
+              document.querySelector('.draft-stage').click();
+              return waitFor(() => document.querySelector('.model-center:modal [data-stage="plan"] select:last-of-type:enabled'),
+                "editable planning model");
             };
-            const reasoning = document.querySelector('select[id$="-plan-reasoning"]');
+            const reasoning = await openPlan();
             const presetSelect = document.querySelector('.studio-preset-group select');
             const newPreset = [...document.querySelectorAll('.studio-preset-group button')]
               .find((button) => button.textContent.trim() === "新建预设");
@@ -1537,6 +1645,9 @@ async function runEmbeddedSmokeCheck(win: BrowserWindow): Promise<void> {
               element.dispatchEvent(new Event("change", { bubbles: true }));
             };
             choose(reasoning, "medium");
+            const apply = await waitFor(() => document.querySelector('.mc-footer .btn-primary-pill:enabled'), "model edits");
+            apply.click();
+            await waitFor(() => !document.querySelector('.model-center'), "models applied");
             newPreset.click();
             const name = await waitFor(() => document.querySelector('.preset-inline-form input'), "preset name input");
             if (document.activeElement !== name) throw new Error("Preset name input did not receive focus.");
@@ -1547,9 +1658,13 @@ async function runEmbeddedSmokeCheck(win: BrowserWindow): Promise<void> {
             const savedId = await waitFor(() => presetSelect.selectedOptions[0]?.textContent === "新建预设冒烟测试"
               && presetSelect.value, "new selection");
             choose(presetSelect, presets[0].preset_id);
-            await waitFor(() => reasoning.value === presets[0].stage_models.plan.reasoning_level, "default reasoning");
+            const original = await openPlan();
+            await waitFor(() => original.value === presets[0].stage_models.plan.reasoning_level, "default reasoning");
+            await closeModels();
             choose(presetSelect, savedId);
-            await waitFor(() => reasoning.value === "medium", "saved reasoning");
+            const restored = await openPlan();
+            await waitFor(() => restored.value === "medium", "saved reasoning");
+            await closeModels();
           }
           const createButton = document.querySelector('[data-workspace-action="create"]');
           if (!createButton) throw new Error("The New Project button is missing.");
@@ -1562,13 +1677,13 @@ async function runEmbeddedSmokeCheck(win: BrowserWindow): Promise<void> {
             }
             await new Promise((resolve) => setTimeout(resolve, 40));
           }
-          const cliPanel = document.querySelector(".provider-status");
-          if (!cliPanel || !["DeepSeek Harness", "OpenCode", "Claude Code"].every(p => cliPanel.textContent.includes(p)))
+          document.querySelector(".model-center-trigger").click();
+          const cliPanel = await waitFor(() => document.querySelector(".model-center:modal"), "provider browser");
+          if (!["DeepSeek Harness", "OpenCode", "Claude Code"].every(p => cliPanel.textContent.includes(p)))
             throw new Error("Provider status panel does not render all additional providers.");
-          cliPanel.querySelector("summary").click();
-          if (!cliPanel.open || !cliPanel.querySelector("button")?.textContent.includes("重新扫描"))
+          if (!cliPanel.querySelector(".mc-rescan")?.textContent.includes("扫描"))
             throw new Error("Provider status controls unavailable.");
-          cliPanel.querySelector("summary").click();
+          await closeModels();
           let speechRendered = false;
           if (${JSON.stringify(!app.isPackaged && process.env.NICE_DESKTOP_SMOKE_MODEL_SPEECH === "1")}) {
             const wait = async read => {
@@ -1589,7 +1704,8 @@ async function runEmbeddedSmokeCheck(win: BrowserWindow): Promise<void> {
             });
             speechRendered = row.querySelector("strong")?.textContent === "fixture-model"
               && row.querySelector("p")?.textContent === "真实发言：已检查。"
-              && time?.textContent === expected && document.querySelectorAll(".wf-speech-row").length === 1;
+              && time?.title === expected && !!time.textContent && expected.includes(time.textContent)
+              && document.querySelectorAll(".wf-speech-row").length === 1;
           }
           const repeated = await window.niceDesktop.selectWorkspaceDialog("create");
           const ws = await window.niceDesktop.selectWorkspaceDialog();

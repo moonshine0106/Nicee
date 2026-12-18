@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -41,6 +42,8 @@ from nice.core.models import (
     WorkflowRunRecord,
     utc_now_iso,
 )
+from nice.core.rework import ReworkLimitReached, available, ledger, limits
+from nice.adapters.base import MissionError
 from nice.core.scrubbing import scrub_secret_text
 
 # Schema version 12: Phase 4E human-signed project pre-authorization policies + merge policy binding.
@@ -473,6 +476,29 @@ CREATE INDEX IF NOT EXISTS idx_workflow_candidates_mission
 CREATE INDEX IF NOT EXISTS idx_workflow_candidates_status
     ON workflow_candidates(mission_id, status);
 
+CREATE TABLE IF NOT EXISTS project_notes (
+    common_dir TEXT PRIMARY KEY,
+    notes_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workflow_inputs (
+    mission_id TEXT PRIMARY KEY REFERENCES workflow_runs(mission_id) ON DELETE CASCADE,
+    files_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workflow_requirements (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    mission_id TEXT NOT NULL REFERENCES workflow_runs(mission_id) ON DELETE CASCADE,
+    node_id TEXT NOT NULL,
+    attempt_no INTEGER NOT NULL,
+    request TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_requirements ON workflow_requirements(mission_id, seq);
+
+CREATE TABLE IF NOT EXISTS workflow_web_checks (
+    candidate_id TEXT PRIMARY KEY REFERENCES workflow_candidates(candidate_id) ON DELETE CASCADE,
+    head_sha TEXT NOT NULL,
+    gates_sha TEXT NOT NULL,
+    report_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS workflow_candidate_gates (
     gate_evidence_id TEXT PRIMARY KEY,
     mission_id TEXT NOT NULL REFERENCES workflow_runs(mission_id) ON DELETE CASCADE,
@@ -760,6 +786,10 @@ class NiceStore:
             "workflow_node_runs",
             "workflow_candidates",
             "workflow_candidate_gates",
+            "workflow_web_checks",
+            "workflow_requirements",
+            "project_notes",
+            "workflow_inputs",
             "workflow_candidate_reviews",
             "workflow_merge_authorizations",
             "node_telemetry",
@@ -1282,7 +1312,7 @@ class NiceStore:
                         int(rec.full_diff_reviewed),
                         rec.reviewer_profile.value,
                         rec.verdict,
-                        rec.verdict_raw[:4000],
+                        rec.verdict_raw[:32_000],
                         json.dumps(list(rec.gate_ids), ensure_ascii=False),
                         rec.status,
                         rec.invalidation_reason,
@@ -2183,16 +2213,120 @@ class NiceStore:
             updated_at=r["updated_at"],
         )
 
+    def project_notes(self, common_dir, notes=None) -> dict:
+        with self._lock:
+            key = os.path.normcase(str(common_dir))
+            if notes is not None:
+                self._conn.execute("INSERT OR REPLACE INTO project_notes VALUES(?,?)",
+                                   (key, json.dumps(notes, ensure_ascii=False)))
+            row = self._conn.execute("SELECT notes_json FROM project_notes WHERE common_dir=?", (key,)).fetchone()
+            return json.loads(row[0]) if row else {}
+
+    def workflow_inputs(self, mid: str) -> list:
+        with self._lock:
+            row = self._conn.execute("SELECT files_json FROM workflow_inputs WHERE mission_id=?", (mid,)).fetchone()
+            return json.loads(row[0]) if row else []
+
+    def _queue_tail_locked(self, common_dir: str):
+        row = self._conn.execute("""
+            SELECT w.mission_id FROM workflow_runs w JOIN missions m USING(mission_id)
+            WHERE m.repo_common_dir=? AND (w.status NOT IN ('completed','failed','cancelled')
+                OR (w.status='completed' AND json_extract(w.snapshot_json,'$.workflow.delivery_mode') IN ('confirm','competition')
+                    AND EXISTS (SELECT 1 FROM workflow_candidates c WHERE c.mission_id=w.mission_id
+                                AND c.status='ready_to_merge')))
+            ORDER BY w.rowid DESC LIMIT 1""", (common_dir,)).fetchone()
+        return row[0] if row else None
+
+    def queue_front(self, common_dir) -> str | None:
+        with self._lock:
+            first = self._conn.execute("""
+                SELECT w.mission_id FROM workflow_runs w JOIN missions m USING(mission_id)
+                WHERE m.repo_common_dir=? AND w.status='queued' ORDER BY w.rowid LIMIT 1""",
+                (str(common_dir),)).fetchone()
+            return first[0] if first else None
+
+    def dependency(self, mid: str) -> dict:
+        with self._lock:
+            run = self.get_workflow_run(mid)
+            if not run or run.status != "queued":
+                return {}
+            parent = json.loads(run.snapshot_json)["after"]
+            row = self._conn.execute("""
+                SELECT m.title,w.status,json_extract(w.snapshot_json,'$.workflow.delivery_mode') AS delivery,
+                    EXISTS(SELECT 1 FROM workflow_candidates c WHERE c.mission_id=w.mission_id
+                           AND c.status='ready_to_merge') AS review_ready
+                FROM workflow_runs w JOIN missions m USING(mission_id) WHERE w.mission_id=?""", (parent,)).fetchone()
+            status = row["status"] if row else "missing"
+            if status == "completed" and row["delivery"] in ("confirm", "competition") and row["review_ready"]:
+                status = "awaiting_merge"
+            return {"mission_id": parent, "title": row["title"] if row else parent, "status": status}
+
+    def fail_queued(self, mid, reason):
+        with self._lock:
+            self._begin_immediate()
+            try:
+                updated = self._conn.execute(
+                    "UPDATE workflow_runs SET status='failed' WHERE mission_id=? AND status='queued'", (mid,))
+                if updated.rowcount:
+                    self._conn.execute("UPDATE missions SET status='failed',pause_reason=? WHERE mission_id=?",
+                                       (reason, mid))
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def claim_queued(self, mid, sha, *, proceed=False, owner: dict) -> bool:
+        """Recheck the dependency and bind the branch tip exactly once, before the first dispatch."""
+        with self._lock:
+            self._begin_immediate()
+            try:
+                m = self.get_mission(mid)
+                dep = self.dependency(mid)
+                allowed = ("completed", "cancelled", "failed", "missing") if proceed else ("completed",)
+                if (not m or dep.get("status") not in allowed or self.queue_front(m.repo_common_dir) != mid
+                        or self._conn.execute("""SELECT 1 FROM workflow_runs w JOIN missions m USING(mission_id)
+                            WHERE m.repo_common_dir=? AND w.status NOT IN ('completed','failed','cancelled','queued')""",
+                            (m.repo_common_dir,)).fetchone()):
+                    self._conn.execute("ROLLBACK")
+                    return False
+                snap = json.loads(self.get_workflow_run(mid).snapshot_json)
+                snap["base_commit_sha"] = sha
+                snap["project_notes"] = self.project_notes(m.repo_common_dir)
+                encoded = json.dumps(snap, ensure_ascii=False, sort_keys=True)
+                now = utc_now_iso()
+                self._conn.execute("""UPDATE workflow_runs SET status='running',snapshot_json=?,snapshot_sha256=?,
+                                      updated_at=? WHERE mission_id=?""",
+                                   (encoded, hashlib.sha256(encoded.encode()).hexdigest(), now, mid))
+                self._conn.execute("""UPDATE missions SET status='running',base_commit_sha=?,pause_reason='',
+                                      owner_generation=owner_generation+1, supervisor_pid=?,supervisor_create_time_ns=?,
+                                      worker_pid=?,worker_create_time_ns=?,job_tree_cleaned=0,updated_at=? WHERE mission_id=?""",
+                                   (sha, owner["supervisor_pid"], owner["supervisor_create_time_ns"],
+                                    owner["worker_pid"], owner["worker_create_time_ns"], now, mid))
+                self._conn.execute("COMMIT")
+                return True
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
     def create_workflow_run(
         self,
         mission: MissionRecord,
         wf_run: WorkflowRunRecord,
         initial_nodes: list[WorkflowNodeRunRecord],
+        *, serial: bool = False, inputs: list | None = None,
     ) -> WorkflowRunRecord:
         """Atomically create a mission, frozen DAG snapshot, and initial pending node records."""
         with self._lock:
             self._begin_immediate()
             try:
+                parent = self._queue_tail_locked(mission.repo_common_dir) if serial else None
+                if parent:
+                    data = json.loads(wf_run.snapshot_json)
+                    data.update(after=parent, base_commit_sha="")
+                    encoded = json.dumps(data, ensure_ascii=False, sort_keys=True)
+                    mission = replace(mission, status="queued", base_commit_sha="")
+                    wf_run = replace(wf_run, status="queued", base_commit_sha="", snapshot_json=encoded,
+                                     snapshot_sha256=hashlib.sha256(encoded.encode()).hexdigest())
                 self._insert_mission_locked(mission)
                 self._conn.execute(
                     """
@@ -2215,6 +2349,9 @@ class NiceStore:
                         wf_run.updated_at,
                     ),
                 )
+                if inputs:
+                    self._conn.execute("INSERT INTO workflow_inputs VALUES(?,?)",
+                                       (mission.mission_id, json.dumps(inputs, ensure_ascii=False)))
                 for node in initial_nodes:
                     self._insert_workflow_node_run_locked(node)
                 self._conn.execute("COMMIT")
@@ -2291,6 +2428,104 @@ class NiceStore:
                 raise
         return node
 
+    def _check_rework_slot_locked(self, mission_id: str, kind: str) -> None:
+        # Called inside the same BEGIN IMMEDIATE that inserts the ready attempt.
+        run = self.get_workflow_run(mission_id)
+        caps = json.loads(run.snapshot_json).get("rework_limits") or limits()
+        book = ledger(self.list_workflow_node_runs(mission_id), caps, include_pending=True)
+        if not available(book, kind):
+            raise ReworkLimitReached(kind)
+
+    def previous_review_timed_out(self, provider: str, model: str, current_id: str) -> bool:
+        with self._lock:
+            last = self._conn.execute(
+                """SELECT error_code FROM workflow_node_runs WHERE kind='review' AND provider=?
+                   AND native_model=? AND id<>? AND ended_at IS NOT NULL AND started_at IS NOT NULL
+                   ORDER BY ended_at DESC, rowid DESC LIMIT 1""", (provider, model, current_id),
+            ).fetchone()
+            return bool(last and last["error_code"] == "REVIEW_TIMEOUT")
+
+    def workflow_requirements(self, mission_id: str) -> list[dict]:
+        with self._lock:
+            return [dict(row) for row in self._conn.execute(
+                "SELECT seq, node_id, attempt_no, request FROM workflow_requirements WHERE mission_id=? ORDER BY seq",
+                (mission_id,),
+            )]
+
+    def queue_requirement(self, mid: str, node_id: str, generation: int, request: str) -> int:
+        """Bind to a dispatch that has not yet started. Never edit an in-flight prompt."""
+        with self._lock:
+            self._begin_immediate()
+            try:
+                if not self._workflow_action_allowed_locked(mid, generation):
+                    raise MissionError("STALE_MISSION_GENERATION", "任务已结束或已由其他实例接管。")
+                row = self._conn.execute(
+                    "SELECT attempt_no,status,candidate_id FROM workflow_node_runs WHERE mission_id=? AND node_id=? "
+                    "ORDER BY attempt_no DESC LIMIT 1", (mid, node_id),
+                ).fetchone()
+                if not row or row["status"] not in ("pending", "ready", "running", "completed"):
+                    raise MissionError("WORKFLOW_NOT_RUNNING", "该节点已暂停，请先处理暂停原因。")
+                if self._conn.execute(
+                    "SELECT 1 FROM workflow_merge_authorizations WHERE mission_id=? AND status IN "
+                    "('authorized','executing_git','ref_landed','merged')", (mid,),
+                ).fetchone():
+                    raise MissionError("MERGE_STARTED", "已进入合并阶段，请在完成后继续许愿。")
+                if sum(len(r["request"]) for r in self.workflow_requirements(mid)) + len(request) > 12000:
+                    raise MissionError("INVALID_ARGS", "本任务追加要求过长，请在完成后继续许愿。")
+                attempt = row["attempt_no"] + int(row["status"] in ("running", "completed") or bool(row["candidate_id"]))
+                self._conn.execute(
+                    "INSERT INTO workflow_requirements(mission_id,node_id,attempt_no,request) VALUES(?,?,?,?)",
+                    (mid, node_id, attempt, request),
+                )
+                self._conn.execute("COMMIT")
+                return attempt
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def schedule_requirement(self, mid: str, generation: int, rows: list[WorkflowNodeRunRecord]) -> bool:
+        """Publish a new implementation and invalidate only its descendants in one transaction."""
+        with self._lock:
+            self._begin_immediate()
+            try:
+                if not self._workflow_action_allowed_locked(mid, generation):
+                    self._conn.execute("ROLLBACK")
+                    return False
+                current = {r.node_id: r for r in self.list_latest_workflow_node_runs(mid)}
+                for row in rows:
+                    prev = current[row.node_id]
+                    if (prev.attempt_no + 1 != row.attempt_no or prev.status == "running"
+                            or (row is rows[0] and prev.status != "completed")):
+                        self._conn.execute("ROLLBACK")
+                        return False
+                    self._insert_workflow_node_run_locked(row)
+                self._conn.execute("COMMIT")
+                return True
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def mark_rework_dispatched(self, mission_id: str, node_id: str, attempt: int, generation: int) -> bool:
+        """Mark the reserved attempt without reserializing or truncating its handoff."""
+        with self._lock:
+            self._begin_immediate()
+            try:
+                if not self._workflow_action_allowed_locked(mission_id, generation):
+                    self._conn.execute("ROLLBACK")
+                    return False
+                result = self._conn.execute(
+                    """UPDATE workflow_node_runs
+                       SET input_sources_json=json_set(input_sources_json, '$[#-1].dispatched', 1)
+                       WHERE mission_id=? AND node_id=? AND attempt_no=? AND status='running'
+                         AND json_extract(input_sources_json, '$[#-1].dispatch_attempt')=attempt_no""",
+                    (mission_id, node_id, attempt),
+                )
+                self._conn.execute("COMMIT")
+                return result.rowcount == 1
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
     def complete_review_and_schedule_rework_atomic(
         self,
         mission_id: str,
@@ -2306,6 +2541,8 @@ class NiceStore:
         ended_at: str,
         target_next_run: WorkflowNodeRunRecord,
         review_next_run: WorkflowNodeRunRecord,
+        automatic: bool = False,
+        invalidate_candidate: str | None = None,
     ) -> bool:
         """Atomically complete the current review attempt and enqueue next attempts for target + review."""
         statuses = tuple(str(s) for s in expected_statuses)
@@ -2370,6 +2607,19 @@ class NiceStore:
                 if cur.rowcount == 0:
                     self._conn.execute("ROLLBACK")
                     return False
+                if automatic:
+                    self._check_rework_slot_locked(mission_id, "review")
+                if invalidate_candidate:
+                    self._conn.execute(
+                        """UPDATE workflow_candidate_gates SET status='invalidated', invalidation_reason=?
+                           WHERE candidate_id=? AND status='valid'""",
+                        ("L3_REVIEW_REWORK_REQUESTED", invalidate_candidate),
+                    )
+                    self._conn.execute(
+                        """UPDATE workflow_candidate_reviews SET status='invalidated', invalidation_reason=?, updated_at=?
+                           WHERE candidate_id=? AND status='valid'""",
+                        ("L3_REVIEW_REWORK_REQUESTED", ended_at, invalidate_candidate),
+                    )
                 self._insert_workflow_node_run_locked(target_next_run)
                 self._insert_workflow_node_run_locked(review_next_run)
                 self._conn.execute("COMMIT")
@@ -2558,6 +2808,9 @@ class NiceStore:
             return json.dumps({"summary": "output truncated", "truncated": True}, separators=(",", ":"), ensure_ascii=False)
 
         mapping = {
+            "provider": lambda v: ("provider = ?", str(v)),
+            "native_model": lambda v: ("native_model = ?", str(v)),
+            "reasoning_level": lambda v: ("reasoning_level = ?", str(v)),
             "status": lambda v: ("status = ?", str(v)),
             "review_verdict": lambda v: ("review_verdict = ?", str(v) if v is not None else None),
             "input_sources_json": lambda v: (
@@ -2645,6 +2898,11 @@ class NiceStore:
                         mission_id, node_id, attempt_no + 1,
                     ):
                         raise ValueError("Retry must be the next attempt of the same workflow node.")
+                    code = updates.get("error_code")
+                    if code == "QUALITY_GATE_FAILED_SELF_HEALING":
+                        self._check_rework_slot_locked(mission_id, "test")
+                    elif code == "AUTO_GATE_NO_TESTS_SELF_HEALING":
+                        self._check_rework_slot_locked(mission_id, "bootstrap")
                     self._insert_workflow_node_run_locked(retry_node)
                 self._conn.execute("COMMIT")
                 return cur.rowcount
@@ -3073,14 +3331,20 @@ class NiceStore:
         with self._lock:
             self._begin_immediate()
             try:
-                self._insert_workflow_candidate_locked(record)
+                record = self._insert_workflow_candidate_locked(record)
                 self._conn.execute("COMMIT")
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
         return record
 
-    def _insert_workflow_candidate_locked(self, record: WorkflowCandidateRecord) -> None:
+    def _insert_workflow_candidate_locked(self, record: WorkflowCandidateRecord) -> WorkflowCandidateRecord:
+        # A parallel writer may have registered the shared tests during Git inspection.
+        if record.gate_commands_json == "[]":
+            run = self.get_workflow_run(record.mission_id)
+            if run and run.gate_commands_json != "[]":
+                record = replace(record, gate_commands_json=run.gate_commands_json,
+                                 gate_commands_sha256=run.gate_commands_sha256)
         self._conn.execute(
             """
             INSERT INTO workflow_candidates (
@@ -3120,6 +3384,8 @@ class NiceStore:
                 record.updated_at,
             ),
         )
+
+        return record
 
     def create_superseding_workflow_candidate(
         self,
@@ -3165,7 +3431,7 @@ class NiceStore:
                     """,
                     (invalidation_reason, now, old_candidate_id),
                 )
-                self._insert_workflow_candidate_locked(new_record)
+                new_record = self._insert_workflow_candidate_locked(new_record)
                 self._conn.execute(
                     """
                     UPDATE workflow_node_runs
@@ -3332,6 +3598,33 @@ class NiceStore:
                 (mission_id,),
             ).fetchone()
             return dict(row)
+
+    def record_web_check(self, candidate: WorkflowCandidateRecord, gates_sha: str, report: dict) -> None:
+        with self._lock:
+            self._conn.execute(
+                """INSERT OR REPLACE INTO workflow_web_checks(candidate_id,head_sha,gates_sha,report_json)
+                   VALUES(?,?,?,?)""",
+                (candidate.candidate_id, candidate.candidate_head_sha, gates_sha, json.dumps(report, ensure_ascii=False)),
+            )
+
+    def mission_web_checks(self, mission_id: str) -> dict[tuple[str, str], dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT w.candidate_id, w.head_sha, w.report_json FROM workflow_web_checks w
+                   JOIN workflow_candidates c ON c.candidate_id = w.candidate_id WHERE c.mission_id = ?""",
+                (mission_id,),
+            ).fetchall()
+        return {(row["candidate_id"], row["head_sha"]): json.loads(row["report_json"]) for row in rows}
+
+    def web_check(self, candidate: WorkflowCandidateRecord, gates_sha: str | None = None) -> dict:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT gates_sha, report_json FROM workflow_web_checks WHERE candidate_id=? AND head_sha=?",
+                (candidate.candidate_id, candidate.candidate_head_sha),
+            ).fetchone()
+        if row and (gates_sha is None or row["gates_sha"] == gates_sha):
+            return json.loads(row["report_json"])
+        return {}
 
     def invalidate_workflow_candidate_gates(self, candidate_id: str, *, reason: str) -> int:
         with self._lock:
@@ -3721,6 +4014,14 @@ class NiceStore:
                     """,
                     (now, candidate_id),
                 )
+                # Finalize the choice in the same transaction, including recovered merges.
+                self._conn.execute("""
+                    UPDATE workflow_candidates SET status='superseded', updated_at=?
+                    WHERE status IN ('active','ready_to_merge') AND mission_id=(
+                        SELECT w.mission_id FROM workflow_runs w JOIN workflow_candidates c USING(mission_id)
+                        WHERE c.candidate_id=? AND json_extract(w.snapshot_json,'$.workflow.delivery_mode')='competition'
+                    )
+                """, (now, candidate_id))
                 self._complete_merged_review_locked(approval_id)
                 self._conn.execute("COMMIT")
             except Exception:

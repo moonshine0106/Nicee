@@ -489,7 +489,34 @@ class TestAutoGateEndToEndWorkflow(unittest.TestCase):
     def test_manual_rework_keeps_test_progress(self) -> None:
         self._exercise_delivery("manual_rework")
 
-    def _exercise_delivery(self, scenario: str) -> None:
+    def test_manual_test_fix_adds_only_one_dispatch_after_exhaustion(self):
+        self._exercise_delivery("manual_test")
+
+    def test_pelican_suggestions_pass_and_conflicting_verdict_stops(self):
+        self._exercise_delivery("suggestions")
+        self._exercise_delivery("conflict")
+
+    def test_strict_review_can_use_third_round_and_deliver(self):
+        self._exercise_delivery("strict")
+
+    def test_custom_delivery_uses_web_evidence_and_respects_merge_choice(self):
+        for mode in ("auto_merge", "confirm", "candidate"):
+            with self.subTest(mode=mode):
+                self._exercise_delivery(mode)
+
+    def test_competition_rejects_graph_without_separate_reviews(self):
+        from nice.core.workflow_graph import build_default_four_stage_workflow, parse_and_validate_workflow_graph
+        graph = build_default_four_stage_workflow().to_dict()
+        with self.assertRaisesRegex(MissionError, "双方案"):
+            parse_and_validate_workflow_graph(dict(graph, delivery_mode="competition"))
+
+    def test_competition_requires_selection_and_merges_only_one_version(self):
+        for winner in ("variant_a", "variant_b"):
+            with self.subTest(winner=winner):
+                self._exercise_delivery("competition", winner)
+
+    def _exercise_delivery(self, scenario: str, winner=None) -> None:
+        from nice.core.rework import ledger
         from nice.desktop_workflow_worker import _serialize_workflow_candidates_dto
 
         with tempfile.TemporaryDirectory(prefix="nice_l3_rework_") as td:
@@ -522,21 +549,56 @@ class TestAutoGateEndToEndWorkflow(unittest.TestCase):
                     models_catalog=catalog, allow_write=True,
                 )
                 graph = decision.graph.to_dict()
+                custom = scenario in ("auto_merge", "confirm", "candidate", "competition")
+                checks = []
+                if custom:
+                    from nice.core.web_preview import WebPreviews
+
+                    def respond(event):
+                        checks.append(event["payload"])
+                        fail = scenario == "auto_merge" and len(checks) == 1
+                        sched.web_previews.complete({
+                            "request": checks[-1]["request"], "status": "failed" if fail else "passed",
+                            "image": "/9j/2Q==", "errors": ["画布空白"] if fail else [],
+                            "unverified": ["头盔样式"],
+                        })
+
+                    sched.web_previews = WebPreviews(respond)
+                    if winner:
+                        from nice.core.workflow_graph import build_default_four_stage_workflow
+                        graph = build_default_four_stage_workflow().to_dict()
+                        plan, review, writer, final = graph["nodes"]
+                        graph["nodes"] = [plan, review]
+                        graph["edges"] = graph["edges"][:1]
+                        for key in ("variant_a", "variant_b"):
+                            graph["nodes"].extend([dict(writer, node_id=key), dict(final, node_id=key+"_review")])
+                            graph["edges"].extend([
+                                dict(edge_id=key+"_in", source_node_id="node_plan_review", target_node_id=key),
+                                dict(edge_id=key+"_out", source_node_id=key, target_node_id=key+"_review"),
+                            ])
+                    graph["delivery_mode"] = scenario
+                if scenario == "strict":
+                    graph["review_mode"] = "strict"
                 if scenario == "manual_rework":
                     for spec in graph["nodes"]:
                         if spec.get("review_target") == "candidate_diff":
                             spec["pause_after_complete"] = True
                 mission, _ = sched.create_workflow_mission(
-                    repo_root=repo, title="做个小游戏", prompt="做个小游戏",
+                    repo_root=repo, title="做个小游戏", prompt="画一个鹈鹕骑自行车，要求能自由调节速度，鹈鹕头顶上有个头盔",
                     workflow=graph, gate_commands=gates, gate_source=source,
-                    workflow_source="auto_route", enforce_generated_policy=True, models_catalog=catalog,
+                    workflow_source="manual" if custom else "auto_route", enforce_generated_policy=not custom,
+                    models_catalog=catalog,
                 )
 
                 impl_round = 0
                 rev_round = 0
+                concurrent = asyncio.Event()
 
                 async def _exec(m, node: WorkflowNodeSpec, sources, cwd: Path):
                     nonlocal impl_round, rev_round
+                    if winner and node.review_target == "plan":
+                        from nice.core.workflow_scheduler import _default_mock_node_executor
+                        return await _default_mock_node_executor(scenario="standard")(m, node, sources, cwd)
                     if node.kind == "plan":
                         return WorkflowNodeExecutionResult(output_text='{"summary":"snake"}')
                     if node.kind == "execute" and node.execution_mode == "modify_code":
@@ -546,6 +608,21 @@ class TestAutoGateEndToEndWorkflow(unittest.TestCase):
                             (cwd / "game.py").write_text("def ok(): return False\n", encoding="utf-8")
                             return WorkflowNodeExecutionResult(output_text="no tests yet")
                         passes = scenario == "original" or impl_round >= (4 if scenario == "bootstrap" else 3)
+                        if scenario in ("strict", "suggestions", "conflict"):
+                            passes = True
+                        if custom:
+                            passes = True
+                            (cwd / "index.html").write_text(f"<canvas></canvas><!--{impl_round}-->", encoding="utf8")
+                            if winner:
+                                (cwd / "index.html").write_text(f"<canvas></canvas><!--{node.node_id}-->")
+                                if impl_round == 2:
+                                    concurrent.set()
+                                await asyncio.wait_for(concurrent.wait(), timeout=10)
+                            elif impl_round > 1:
+                                self.assertIn("画布空白", str(sources))
+                                self.assertIn("index.html", str(sources))
+                        if scenario == "manual_test":
+                            passes = impl_round >= 4
                         if scenario in ("regression", "manual_rework") and rev_round:
                             passes = False
                         (cwd / "game.py").write_text(
@@ -566,12 +643,36 @@ class TestAutoGateEndToEndWorkflow(unittest.TestCase):
                         lines = str(diff_src.get("output_text") or "").splitlines()
                         base_sha = next(ln.split(":", 1)[1].strip() for ln in lines if ln.startswith("Base SHA:"))
                         head_sha = next(ln.split(":", 1)[1].strip() for ln in lines if ln.startswith("Head SHA:"))
-                        if rev_round == 1 and scenario != "manual_rework":
+                        if scenario in ("strict", "suggestions", "conflict", "manual_test"):
+                            defects = [
+                                ("S", "拖动滑块后速度不变"), ("H", "鹈鹕缺少头盔"), ("A", "画面空白"),
+                            ]
+                            blockers = [
+                                {"id": key, "title": issue, "requirement": m.goal, "impact": issue,
+                                 "verification": "重放骑行动画并拖动滑块", "evidence": "模拟复现：" + issue}
+                                for key, issue in defects[:max(0, 4 - rev_round)]
+                            ] if scenario == "strict" else []
+                            passed = not blockers and scenario != "conflict"
+                            payload = {
+                                "verdict": "REVIEW_PASS" if passed else "REVIEW_FAIL", "approved": passed,
+                                "blocking_issues": blockers, "suggestions": ["脚掌偏离几像素", "更换配色"],
+                                "reviewed_base_sha": base_sha, "reviewed_head_sha": head_sha, "full_diff_reviewed": True,
+                            }
+                            return WorkflowNodeExecutionResult(output_text=json.dumps(payload))
+                        if custom:
+                            self.assertIn("头盔样式", str(sources))
+                            self.assertIn(".jpg", str(sources))
+                        if rev_round == 1 and scenario != "manual_rework" and not custom:
                             payload = {
                                 "verdict": "REVIEW_FAIL",
                                 "approved": False,
-                                "blocking_issues": ["暂停快捷键应忽略 event.repeat",
-                                                    {"issue": "长按会反复暂停", "recommended_fix": "忽略重复按键"}],
+                                "blocking_issues": [
+                                    {"id": "B1", "title": "暂停快捷键应忽略 event.repeat", "requirement": "单次暂停",
+                                     "impact": "状态反复切换", "evidence": "长按空格键", "verification": "长按测试"},
+                                    {"id": "B2", "issue": "长按会反复暂停", "recommended_fix": "忽略重复按键",
+                                     "requirement": "键盘操作", "impact": "无法继续", "evidence": "长按回车键",
+                                     "verification": "检查回车处理器"},
+                                ],
                                 "reviewed_base_sha": base_sha,
                                 "reviewed_head_sha": head_sha,
                                 "full_diff_reviewed": True,
@@ -598,6 +699,66 @@ class TestAutoGateEndToEndWorkflow(unittest.TestCase):
 
                 done = asyncio.run(sched.run_workflow(mission.mission_id, node_executor=_exec))
                 latest = store.list_latest_workflow_node_runs(mission.mission_id)
+                if custom:
+                    self.assertEqual(done.status, "completed", [(n.node_id, n.error_code, n.error_message) for n in latest])
+                    if winner:
+                        mid = mission.mission_id
+                        self.assertEqual((len(checks), rev_round), (2, 2))
+                        self.assertFalse((repo / "index.html").exists())
+                        dtos = _serialize_workflow_candidates_dto(
+                            store, mission, done, node_runs=store.list_workflow_node_runs(mid))
+                        self.assertEqual(len(dtos), 2)
+                        self.assertTrue(all(c["ready_to_merge"] and c["web"]["status"] == "passed" for c in dtos))
+                        ids = {c["node_id"]: c["candidate_id"] for c in dtos}
+                        queued, _ = sched.create_workflow_mission(
+                            repo_root=repo, title="next", prompt="next", workflow=graph, gate_source="auto",
+                            models_catalog=catalog, serial=True)
+                        self.assertEqual(store.dependency(queued.mission_id)["status"], "awaiting_merge")
+                        with self.assertRaisesRegex(MissionError, "手动选择"):
+                            sched.merge_service.execute_policy_auto_merge(
+                                mid, ids[winner], policy_id="auto", policy_version_sha256="0"*64,
+                                owner_generation=mission.owner_generation)
+                        sched.merge_service.execute_candidate_merge(mid, ids.pop(winner))
+                        self.assertEqual((repo / "index.html").read_text(), f"<canvas></canvas><!--{winner}-->")
+                        self.assertEqual(store.dependency(queued.mission_id)["status"], "completed")
+                        loser = next(iter(ids.values()))
+                        self.assertEqual(store.get_workflow_candidate(loser).status, "superseded")
+                        with self.assertRaisesRegex(MissionError, "已有合并版本"):
+                            sched.merge_service.execute_candidate_merge(mid, loser)
+                        return
+                    self.assertEqual(len(checks), 2 if scenario == "auto_merge" else 1)
+                    self.assertTrue(all(c["animation"] and c["visual"] for c in checks))
+                    self.assertEqual((impl_round, rev_round), (len(checks), 1))
+                    self.assertFalse(sched.web_previews.pending)
+                    self.assertEqual((repo / "index.html").exists(), scenario == "auto_merge")
+                    dto = _serialize_workflow_candidates_dto(
+                        store, mission, done, node_runs=store.list_workflow_node_runs(mission.mission_id),
+                    )[-1]
+                    self.assertEqual(dto["web"]["status"], "passed")
+                    self.assertEqual(dto["ready_to_merge"], scenario == "confirm")
+                    cand = store.get_workflow_candidate(dto["candidate_id"])
+                    self.assertEqual(store.web_check(cand, "different-gate-receipts"), {})
+                    return
+                if scenario in ("strict", "suggestions", "conflict", "manual_test"):
+                    if scenario == "manual_test":
+                        checkpoint, = [n for n in latest if n.status == "awaiting_human"]
+                        self.assertEqual(checkpoint.error_code, "L2_SELF_HEAL_EXHAUSTED")
+                        sched.confirm_node_checkpoint(mission.mission_id, checkpoint.node_id, action="rework",
+                            expected_generation=mission.owner_generation, expected_attempt_no=checkpoint.attempt_no)
+                        done = asyncio.run(sched.run_workflow(mission.mission_id, node_executor=_exec))
+                    book = ledger(store.list_workflow_node_runs(mission.mission_id), json.loads(done.snapshot_json)["rework_limits"])
+                    self.assertEqual((book["review"], book["test"], book["manual"]), {
+                        "strict": (3, 0, 0), "manual_test": (0, 2, 1),
+                        "suggestions": (0, 0, 0), "conflict": (0, 0, 0),
+                    }[scenario])
+                    if scenario == "conflict":
+                        self.assertEqual(done.status, "paused_for_human")
+                        self.assertIn("REVIEW_REASON_CONFLICT", [n.error_code for n in latest])
+                        self.assertFalse((repo / "game.py").exists())
+                    else:
+                        self.assertEqual(done.status, "completed")
+                        self.assertTrue((repo / "game.py").exists())
+                    return
                 if scenario == "manual_rework":
                     checkpoint, = [n for n in latest if n.status == "awaiting_human"]
                     result = sched.confirm_node_checkpoint(
@@ -627,7 +788,7 @@ class TestAutoGateEndToEndWorkflow(unittest.TestCase):
                 first_cand_dto = next(d for d in dtos if d["reviews"])
                 self.assertEqual(
                     first_cand_dto["reviews"][0].get("blocking_issues"),
-                    ["暂停快捷键应忽略 event.repeat", "长按会反复暂停 建议：忽略重复按键"],
+                    ["B1 · 暂停快捷键应忽略 event.repeat", "B2 · 长按会反复暂停 建议：忽略重复按键"],
                 )
                 latest_cand_dto = dtos[-1]
                 self.assertEqual(latest_cand_dto["status"], "merged")

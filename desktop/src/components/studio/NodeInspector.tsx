@@ -1,5 +1,5 @@
 import { useId, useState } from "react";
-import { AlertTriangle, Copy, Trash } from "reicon-react";
+import { AlertTriangle, ArrowLeft, ArrowRight, Copy, Trash, X } from "reicon-react";
 import type { ModelOption } from "../../state/missionState";
 import type {
   CandidateSourcePolicy,
@@ -94,7 +94,7 @@ export function NodeInspector({
             <button
               type="button"
               className="btn-icon-only"
-              aria-label="复制节点"
+              aria-label="复制节点" title="复制节点"
               onClick={() => onDuplicateNode(selectedNode.node_id)}
             >
               <NiceIcon icon={Copy} />
@@ -102,7 +102,7 @@ export function NodeInspector({
             <button
               type="button"
               className="btn-icon-only is-danger"
-              aria-label="删除节点"
+              aria-label="删除节点" title="删除节点"
               onClick={() => onDeleteNode(selectedNode.node_id)}
             >
               <NiceIcon icon={Trash} />
@@ -147,11 +147,9 @@ export function NodeInspector({
         </div>
 
         <div className="wf-inspector-field">
-          <span className="wf-field-label">{scanningModels ? "正在获取可用模型…" : "模型"}</span>
           <div className="field-pair">
-            <label htmlFor={`${baseId}-provider`} className="visually-hidden">
-              Provider
-            </label>
+            <label htmlFor={`${baseId}-provider`} className="wf-field-label">供应商</label>
+            <label htmlFor={`${baseId}-reasoning`} className="wf-field-label">推理档位</label>
             <select
               id={`${baseId}-provider`}
               className="nice-select"
@@ -176,9 +174,6 @@ export function NodeInspector({
               {ACTIVE_PROVIDERS.map(p => <option key={p} value={p}>{providerChoiceLabel(catalog, p)}</option>)}
             </select>
 
-            <label htmlFor={`${baseId}-reasoning`} className="visually-hidden">
-              推理档位
-            </label>
             <select
               id={`${baseId}-reasoning`}
               className="nice-select"
@@ -199,12 +194,15 @@ export function NodeInspector({
             </select>
           </div>
 
-          <label htmlFor={`${baseId}-model`} className="visually-hidden">
-            模型名称
+        </div>
+        <div className="wf-inspector-field">
+          <label htmlFor={`${baseId}-model`} className="wf-field-label">
+            {scanningModels ? "正在获取可用模型…" : "模型"}
           </label>
           <select
             id={`${baseId}-model`}
             className="nice-select"
+            title={selectedNode.model.native_model}
             value={isCustom ? "__custom__" : selectedNode.model.native_model}
             onChange={(e) => {
               const val = e.target.value;
@@ -246,7 +244,7 @@ export function NodeInspector({
               <input
                 type="text"
                 className="nice-input mono"
-                placeholder="输入模型 ID"
+                placeholder="输入模型 ID" aria-label="自定义模型 ID"
                 spellCheck={false}
                 value={selectedNode.model.native_model}
                 aria-invalid={customInvalid ? "true" : "false"}
@@ -426,17 +424,20 @@ export function NodeInspector({
                 <select
                   id={`${baseId}-rework-target`}
                   className="nice-select"
-                  value={selectedNode.rework_target_node_id ?? ""}
+                  value={selectedNode.auto_rework === false ? ":off" : selectedNode.rework_target_node_id ?? ""}
                   onChange={(e) => {
-                    const targetId = e.target.value;
+                    const disabled = e.target.value === ":off";
+                    const targetId = disabled ? "" : e.target.value;
                     onUpdateNode(selectedNode.node_id, (node) => ({
                       ...node,
+                      auto_rework: disabled ? false : undefined,
                       rework_target_node_id: targetId || undefined,
                       max_rework_rounds: targetId ? (node.max_rework_rounds ?? 2) : undefined,
                     }));
                   }}
                 >
-                  <option value="">不自动重做（直接向下游传递意见）</option>
+                  <option value="">沿用流程默认设置</option>
+                  <option value=":off">关闭自动重做</option>
                   {incomingEdges.map((edge) => {
                     const upTitle = nodeById.get(edge.source_node_id)?.title ?? edge.source_node_id;
                     return (
@@ -477,7 +478,7 @@ export function NodeInspector({
         )}
 
         <div className="wf-inspector-field">
-          <label htmlFor={`${baseId}-pause-complete`} className="checkbox-inline">
+          <label htmlFor={`${baseId}-pause-complete`} className="wf-checkpoint">
             <input
               id={`${baseId}-pause-complete`}
               type="checkbox"
@@ -490,7 +491,7 @@ export function NodeInspector({
                 }));
               }}
             />
-            <span>完成后暂停人工确认</span>
+            <span>完成后等待人工确认</span>
           </label>
         </div>
 
@@ -514,42 +515,24 @@ export function NodeInspector({
 
         <div className="wf-inspector-field">
           <span className="wf-field-label">上下游连线</span>
-          {incomingEdges.length > 0 && (
-            <div className="wf-edge-chips">
-              {incomingEdges.map((edge) => (
-                <div className="wf-edge-chip" key={edge.edge_id}>
-                  <span>来自 {nodeById.get(edge.source_node_id)?.title ?? edge.source_node_id}</span>
-                  <button
-                    type="button"
-                    className="btn-arg-remove"
-                    aria-label="断开上游连线"
-                    onClick={() => onDeleteEdge(edge.edge_id)}
-                  >
-                    ×
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {outgoingEdges.length > 0 && (
-            <div className="wf-edge-chips">
-              {outgoingEdges.map((edge) => (
-                <div className="wf-edge-chip" key={edge.edge_id}>
-                  <span>交给 {nodeById.get(edge.target_node_id)?.title ?? edge.target_node_id}</span>
-                  <button
-                    type="button"
-                    className="btn-arg-remove"
-                    aria-label="断开下游连线"
-                    onClick={() => onDeleteEdge(edge.edge_id)}
-                  >
-                    ×
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-
+          {[...incomingEdges, ...outgoingEdges].map(edge => {
+            const upstream = edge.target_node_id === selectedNode.node_id;
+            const id = upstream ? edge.source_node_id : edge.target_node_id;
+            const name = nodeById.get(id)?.title || id;
+            return (
+              <div className="wf-edge-chip" key={edge.edge_id}>
+                <button type="button" title={name} className="wf-neighbor" onClick={() => onSelectNode(id)}>
+                  <NiceIcon icon={upstream ? ArrowLeft : ArrowRight} />
+                  <span>{upstream ? "上游" : "下游"}</span>
+                  <strong>{name}</strong>
+                </button>
+                <button type="button" className="btn-icon-only is-danger" title="断开连线"
+                  aria-label={`断开与${name}的连线`} onClick={() => onDeleteEdge(edge.edge_id)}>
+                  <NiceIcon icon={X} />
+                </button>
+              </div>
+            );
+          })}
           {connectableTargets.length > 0 && (
             <div className="wf-connect-row">
               <label htmlFor={`${baseId}-connect`} className="visually-hidden">
@@ -621,7 +604,7 @@ export function NodeInspector({
         </span>
       </div>
 
-      {actionableIssues.length > 0 || advisories.length > 0 ? (
+      {(actionableIssues.length > 0 || advisories.length > 0) && (
         <div className="wf-issue-list">
           {actionableIssues.map((issue, idx) => (
             <button
@@ -660,9 +643,15 @@ export function NodeInspector({
             </button>
           ))}
         </div>
-      ) : (
-        <p className="text-muted">点选画布上的模块或连线可修改配置</p>
       )}
+      <div className="wf-outline">
+        {graph.nodes.map(node => (
+          <button key={node.node_id} type="button" title={node.title} onClick={() => onSelectNode(node.node_id)}>
+            <NiceIcon icon={NODE_KIND_ICON[node.kind]} />
+            <span>{node.title || NODE_KIND_LABEL[node.kind] + "节点"}</span>
+          </button>
+        ))}
+      </div>
     </aside>
   );
 }

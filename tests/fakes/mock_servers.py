@@ -935,7 +935,9 @@ def _run_codex_server(scenario: str, *, rework_once: bool = False) -> int:
                     {
                         "verdict": "NEEDS_REVISION",
                         "canonical_plan_sha256": plan_sha,
-                        "blocking_issues": ["补充边界校验并更新方案"],
+                        "blocking_issues": [{"id": "B1", "title": "补充边界校验并更新方案",
+                            "requirement": "边界条件", "evidence": "步骤中未覆盖空输入",
+                            "impact": "空输入可能失败", "verification": "核对验收步骤"}],
                         "p0_count": 0,
                         "p1_count": 1,
                         "summary": "Need one revision round",

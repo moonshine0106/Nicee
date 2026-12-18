@@ -62,7 +62,8 @@ export function ModalDialog({
       }}
       onClose={() => {
         const dlg = dialogRef.current;
-        if (!dlg) return;
+        // Native close is queued. A newer showModal() may have reopened the same element.
+        if (!dlg || dlg.open) return;
         const chosen = dlg.returnValue;
         dlg.returnValue = "";
         onResolve?.(chosen);

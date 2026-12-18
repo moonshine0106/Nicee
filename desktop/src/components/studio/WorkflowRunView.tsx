@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BranchUp, Clock, FolderOpen, Layers, Layout, Play, ShieldCheck, Sliders, StopCircle, TerminalSquare } from "reicon-react";
+import { BranchUp, FolderOpen, Layers, Layout, Nodes, Play, ShieldCheck, Sliders, StopCircle, TerminalSquare } from "reicon-react";
 import type {
   BridgeErrorPayload,
   GateFailureDto,
@@ -12,6 +12,10 @@ import type {
   WorkflowRunDetailDto,
 } from "../../shared/types";
 import { getTerminalWorkflowNodes, validateWorkflowGraph } from "../../shared/workflowGraph";
+import { gateFailureTitle } from "./gateFailureTitle";
+import { RunDuration } from "./RunDuration";
+import { RunSteps } from "./RunSteps";
+import { runProgress } from "../../shared/runProgress";
 import { isClosedRun } from "../../shared/taskBill";
 import { isL2GatePauseNode, isL2ReviewBlock, type AttentionTarget } from "../../state/missionAttention";
 import { nodeOutputKey, readNodeOutput } from "../../state/nodeOutput";
@@ -20,6 +24,11 @@ import { GateCommandEditor } from "./GateCommandEditor";
 import { ModelSpeechFeed } from "./ModelSpeechFeed";
 import { CandidateDiff, matchesCandidate, type DiffState } from "./CandidateDiff";
 import { StudioNotice } from "../ui/StudioNotice";
+import { VariantComparison } from "./VariantComparison";
+import { useWebScreenshot } from "./WebScreenshot";
+import { WebResult } from "./WebResult";
+import { DeliverySummary } from "./DeliverySummary";
+import { deliveryResult, reviewMatchesRevision } from "../../shared/delivery";
 import { TaskBill } from "./TaskBill";
 import { NiceIcon } from "../ui/NiceIcon";
 import {
@@ -32,6 +41,7 @@ import {
 
 interface WorkflowRunViewProps {
   attentionTarget?: AttentionTarget | null;
+  onSuggestion?: (goal: string) => void;
   onLocalBusyChange?: (busy: boolean) => void;
   baseId: string;
   activeMission: MissionDetailDto;
@@ -69,6 +79,8 @@ function runStatusDotClass(status: string): string {
 
 function overallRunLabel(status: string): string {
   switch (status) {
+    case "queued":
+      return "排队中";
     case "running":
       return "运行中";
     case "paused_for_human":
@@ -101,33 +113,6 @@ function candidateStatusLabel(status: string): string {
   }
 }
 
-function reviewMatchesCandidate(candidate: WorkflowCandidateDto, run: WorkflowRunDetailDto): boolean {
-  const review = candidate.reviews.at(-1);
-  return !!review && review.status === "valid" && !review.invalidation_reason &&
-    (candidate.status === "active" || candidate.status === "ready_to_merge") &&
-    candidate.mission_id === run.mission_id &&
-    (review.mission_id === undefined || review.mission_id === candidate.mission_id) &&
-    (review.candidate_id === undefined || review.candidate_id === candidate.candidate_id) &&
-    (review.gate_commands_sha256 === undefined || review.gate_commands_sha256 === run.gate_commands_sha256) &&
-    review.candidate_head_sha === candidate.candidate_head_sha &&
-    review.target_base_commit_sha === candidate.target_base_commit_sha &&
-    review.target_head_sha_at_review === candidate.target_base_commit_sha &&
-    review.diff_sha256 === candidate.diff_sha256;
-}
-
-function gateFailureTitle(code: GateFailureDto["error_code"]): string {
-  switch (code) {
-    case "QUALITY_GATE_INFRA_FAILURE":
-      return "门禁环境未就绪";
-    case "AUTO_GATE_ENV_UNSUPPORTED":
-      return "运行环境不支持自动验证（候选已保留）";
-    case "AUTO_GATE_NO_TESTS_FOUND":
-      return "未发现自动化测试（候选已保留）";
-    default:
-      return "测试未通过";
-  }
-}
-
 function GateFailureNotice({ failure, retry }: { failure: GateFailureDto; retry?: () => void }) {
   return <div className="wf-run-error-block" role="status">
     <strong className="wf-field-label">{gateFailureTitle(failure.error_code)}</strong>
@@ -136,23 +121,9 @@ function GateFailureNotice({ failure, retry }: { failure: GateFailureDto; retry?
   </div>;
 }
 
-function RunDuration({ start, end }: { start: string; end?: string }) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    if (end !== undefined) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [end]);
-  const seconds = Math.floor(((end === undefined ? now : Date.parse(end)) - Date.parse(start)) / 1000);
-  if (!Number.isFinite(seconds) || seconds < 0) return null;
-  const time = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60];
-  return <span className="run-duration" title="自创建起的耗时，含等待时间">
-    <NiceIcon icon={Clock} />{time.map(n => String(n).padStart(2, "0")).join(":")}
-  </span>;
-}
-
 export function WorkflowRunView({
   attentionTarget,
+  onSuggestion,
   onLocalBusyChange,
   baseId,
   activeMission,
@@ -165,6 +136,38 @@ export function WorkflowRunView({
   onWorkflowActionError,
 }: WorkflowRunViewProps) {
   const graph = workflowRun.snapshot;
+  const competition = graph.delivery_mode === "competition";
+  const [wish, setWish] = useState("");
+  const [target, setTarget] = useState("");
+  const [sendingWish, setSendingWish] = useState(false);
+  const [wishError, setWishError] = useState("");
+  const submitting = useRef(false);
+  const targets = workflowRun.change_targets ?? [];
+  const completed = workflowRun.status === "completed";
+  const selectedTarget = targets.includes(target) ? target : targets[0];
+  const wishInput = useRef<HTMLInputElement>(null);
+  async function submitWish() {
+    if (!wish.trim() || submitting.current) return;
+    submitting.current = true;
+    setSendingWish(true);
+    setWishError("");
+    try {
+      const { mission_handle, owner_generation } = activeMission.summary;
+      const res = await window.niceDesktop.submitWish(mission_handle, owner_generation, wish.trim(),
+        completed ? null : selectedTarget);
+      if (!res.ok || !res.mission) {
+        setWishError(res.error?.message || "提交失败，请刷新后重试。");
+        return;
+      }
+      setWish("");
+      onWorkflowDetailUpdated?.(res.mission);
+    } catch {
+      setWishError("工作区连接中断，请刷新后核对任务。");
+    } finally {
+      submitting.current = false;
+      setSendingWish(false);
+    }
+  }
   const validation = useMemo(() => validateWorkflowGraph(graph), [graph]);
   const terminalNodes = useMemo(() => getTerminalWorkflowNodes(graph), [graph]);
 
@@ -182,6 +185,7 @@ export function WorkflowRunView({
     return map;
   }, [workflowRun.nodes]);
 
+  const [showMap, setShowMap] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [inspectorView, setInspectorView] = useState<"node" | "candidates" | "terminals" | "events">("node");
   const [fullOutputsByKey, setFullOutputsByKey] = useState<
@@ -204,9 +208,10 @@ export function WorkflowRunView({
   const candidates = workflowRun.candidates ?? [];
   const selectedCandidate: WorkflowCandidateDto | null = useMemo(
     () => candidates.find((c) => c.candidate_id === selectedCandidateId)
-      ?? candidates.findLast((c) => ["active", "ready_to_merge", "merged"].includes(c.status))
-      ?? candidates.at(-1) ?? null,
-    [candidates, selectedCandidateId],
+      ?? (competition ? candidates.find(c => c.status === "merged")
+        : candidates.findLast(c => ["active", "ready_to_merge", "merged"].includes(c.status)) ?? candidates.at(-1))
+      ?? null,
+    [candidates, selectedCandidateId, competition],
   );
   const hasInflightMerge = useMemo(
     () =>
@@ -217,6 +222,10 @@ export function WorkflowRunView({
       ),
     [candidates],
   );
+
+  const delivery = completed && inspectorView === "node" ? deliveryResult(workflowRun, hasInflightMerge) : null;
+  const preview = delivery ? delivery.candidate : selectedCandidate;
+  const screenshot = useWebScreenshot(activeMission.summary.mission_handle, competition ? null : preview);
 
   const canEditCandidate = selectedCandidate?.status === "active" || selectedCandidate?.status === "ready_to_merge";
   const latestReview = selectedCandidate?.reviews.at(-1);
@@ -323,10 +332,12 @@ export function WorkflowRunView({
 
   // Follow the active node until the user selects a specific one.
   const latestNodeRuns = useMemo(() => Array.from(nodeRunById.values()), [nodeRunById]);
-  const currentNode = latestNodeRuns.find(n => ["awaiting_human", "awaiting_approval", "paused_conflict", "paused_unknown"].includes(n.status))
-    ?? latestNodeRuns.find(n => n.status === "running")
-    ?? latestNodeRuns.find(n => n.status === "failed")
-    ?? latestNodeRuns.findLast(n => n.status === "completed");
+  const progress = useMemo(() => runProgress(graph.nodes, nodeRunById), [graph.nodes, nodeRunById]);
+  const currentNode = progress.current;
+  function inspectNode(id: string | null) {
+    setSelectedNodeId(id);
+    setInspectorView("node");
+  }
 
   useEffect(() => {
     if (!attentionTarget) return;
@@ -345,7 +356,7 @@ export function WorkflowRunView({
   useEffect(() => () => onLocalBusyChange?.(false), [onLocalBusyChange]);
 
   const selectedSpec =
-    graph.nodes.find((n) => n.node_id === (selectedNodeId ?? currentNode?.node_id)) ?? graph.nodes[0] ?? null;
+    (selectedNodeId && nodeById.get(selectedNodeId)) || (currentNode && nodeById.get(currentNode.node_id)) || graph.nodes[0] || null;
   const selectedRun = selectedSpec ? nodeRunById.get(selectedSpec.node_id) ?? null : null;
 
   const nodeCandidate = candidates.find(c => c.candidate_id === selectedRun?.candidate_id);
@@ -408,8 +419,10 @@ export function WorkflowRunView({
 
   const candidateReview = selectedSpec?.kind === "review" && selectedSpec.review_target === "candidate_diff";
   const retryL2Review = candidateReview && isL2ReviewBlock(selectedRun?.error_code);
-  const retryTimedOutReview = candidateReview && selectedRun?.error_code === "REVIEW_TIMEOUT";
-  const blockedReview = candidateReview && !retryTimedOutReview && !retryL2Review && selectedRun?.review_verdict !== "approved";
+  const retryTimedOutReview = selectedSpec?.kind === "review" && selectedRun?.error_code === "REVIEW_TIMEOUT";
+  const blockedReview = !retryTimedOutReview && !retryL2Review && selectedRun?.review_verdict !== "approved" &&
+    (candidateReview || ["REVIEW_REASON_CONFLICT", "REVIEW_UNVERIFIED"].includes(selectedRun?.error_code ?? "") ||
+      (selectedSpec?.review_target === "plan" && graph.nodes.some(n => n.execution_mode === "modify_code")));
   const awaitingL2Decision = latestNodeRuns.some(n => n.status === "awaiting_human" && isL2GatePauseNode(n));
   const awaitingHumanNodes = useMemo(
     () => latestNodeRuns.filter((n) => n.status === "awaiting_human"),
@@ -423,12 +436,31 @@ export function WorkflowRunView({
     (!n.candidate_head_sha || n.candidate_head_sha === selectedCandidate?.candidate_head_sha),
   );
   const pausedDiffReview = selectedCandidate && pausedReviews.length === 1 && pausedReviews[0].error_code !== "REVIEW_TIMEOUT"
-    && reviewMatchesCandidate(selectedCandidate, workflowRun)
+    && canEditCandidate && reviewMatchesRevision(selectedCandidate, workflowRun)
     ? pausedReviews[0] : null;
-  const completedCount = latestNodeRuns.filter((n) => n.status === "completed").length;
+  const completedCount = progress.completed;
   const isRunning = workflowRun.status === "running" || activeMission.summary.status === "running";
+  const book = workflowRun.rework;
+  const activeFix = book?.entries.find(entry => latestNodeRuns.some(n => n.id === entry.id && n.status === "running"));
+  const suggestions = [...new Set([
+    ...latestNodeRuns.flatMap(n => n.kind === "review" && Array.isArray(n.output_json.suggestions)
+      ? n.output_json.suggestions.filter((value): value is string => typeof value === "string") : []),
+    ...(latestReview?.suggestions ?? []),
+  ])];
   const hasMultiTerminal = terminalNodes.length > 1;
 
+  async function advanceQueue() {
+    setSendingWish(true);
+    try {
+      const reply = await window.niceDesktop.advanceQueue(activeMission.summary.mission_handle);
+      if (reply.ok && reply.mission) onWorkflowDetailUpdated?.(reply.mission);
+      else setWishError(reply.error?.message ?? "队列状态有变化，请刷新任务。");
+    } catch { setWishError("无法连接队列，请刷新任务。"); }
+    finally { setSendingWish(false); }
+  }
+
+  const dependency = workflowRun.dependency;
+  const inputs = workflowRun.inputs;
   const handleAbort = () => {
     void onRecoverMission({
       mission_handle: activeMission.summary.mission_handle,
@@ -437,6 +469,42 @@ export function WorkflowRunView({
     });
   };
 
+  function showChanges(candidate: WorkflowCandidateDto) {
+    setSelectedCandidateId(candidate.candidate_id);
+    setInspectorView("candidates");
+    const cached = diffByCandidateId[candidate.candidate_id]?.page;
+    if (!cached || !matchesCandidate(cached, candidate)) void loadCandidateDiff(candidate, false);
+    requestAnimationFrame(() => {
+      const details = document.getElementById(baseId + "-candidate-panel")?.querySelector<HTMLDetailsElement>(".wf-code-details");
+      if (!details) return;
+      details.open = true;
+      details.querySelector("summary")?.focus({ preventScroll: true });
+      details.scrollIntoView({ block: "nearest" });
+    });
+  }
+
+  const wishForm = (completed || (workflowRun.status === "running" && selectedTarget)) && (
+    <form className="wish-form" onSubmit={event => { event.preventDefault(); void submitWish(); }}>
+      <div className="wish-line">
+        {!completed && targets.length > 1 && <select aria-label="处理节点" className="nice-select"
+          value={selectedTarget} onChange={e => setTarget(e.target.value)} disabled={sendingWish}>
+          {targets.map(id => <option value={id} key={id}>{nodeById.get(id)?.title ?? id}</option>)}
+        </select>}
+        <input className="nice-input" ref={wishInput} aria-label="修改要求" value={wish} maxLength={2000}
+          placeholder={completed ? "还想改哪里？" : "补充一条要求，在下次交接时处理"}
+          disabled={sendingWish} onChange={e => setWish(e.target.value)} />
+        <button type="submit" className="btn-primary" disabled={effectiveBusy || sendingWish || !wish.trim()}>
+          {completed ? "继续许愿" : "追加要求"}
+        </button>
+      </div>
+      <span className="text-muted">{completed
+        ? competition ? "继续许愿会沿用双方案流程，预计再调用 6 次，返工另计。"
+          : "从目标分支最新提交新建任务，沿用上次流程和测试。未合并的候选仅作参考。"
+        : "由「" + (nodeById.get(selectedTarget)?.title ?? selectedTarget) + "」处理，沿用剩余预算，单独记录新增要求。"}</span>
+      {wishError && <p className="text-err" role="alert">{wishError}</p>}
+    </form>
+  );
+
   return (
     <section className="wf-run-section" aria-label="工作流实时运行状态">
       <header className="run-heading">
@@ -444,25 +512,50 @@ export function WorkflowRunView({
         <div className="run-context">
           <span><NiceIcon icon={BranchUp} />{activeMission.summary.target_branch}</span>
           <RunDuration start={workflowRun.created_at} end={isClosedRun(workflowRun.status) ? workflowRun.updated_at : undefined} />
+          {inspectorView === "node" && <button className="btn-inline-link run-map-toggle" type="button"
+            aria-pressed={showMap} onClick={() => setShowMap(value => !value)}>
+            <NiceIcon icon={showMap ? Layout : Nodes} />{showMap ? "节点列表" : "流程图"}
+          </button>}
           <details>
             <summary>任务信息</summary>
             <div>任务 ID <code>{workflowRun.mission_id}</code> · 并发上限 {workflowRun.max_concurrency}</div>
           </details>
         </div>
       </header>
+      {dependency && <section className="run-bill" role="status">
+        <strong>排队中 · 前置任务「{dependency.title}」</strong>
+        <p>{dependency.status === "awaiting_merge" ? "等待确认合并。"
+          : ["failed", "cancelled", "missing"].includes(dependency.status)
+            ? "前置任务未交付。可以从目标分支当前版本继续，或移出队列。"
+            : "前置任务完成后，将从目标分支最新提交开始。"}</p>
+        {["failed", "cancelled", "missing"].includes(dependency.status) &&
+          <button type="button" disabled={sendingWish || effectiveBusy} className="btn-primary"
+            onClick={() => void advanceQueue()}>从当前版本继续</button>}
+        <button type="button" className="btn-secondary" disabled={sendingWish || effectiveBusy}
+          onClick={handleAbort}>移出队列</button>
+        {wishError && <p className="text-err">{wishError}</p>}
+      </section>}
+      {inputs && <section className="run-bill">
+        <strong>附件 · 由「{nodeById.get(inputs.reader)?.title ?? inputs.reader}」读取</strong>
+        <p>{inputs.files.map(file => file.name).join("、")}</p>
+        {inputs.error && <p role="alert" className="text-err">{inputs.error}</p>}
+        {inputs.summary && <details><summary>附件摘要</summary><p>{inputs.summary}</p></details>}
+      </section>}
       <div className="wf-run-header">
         <div className="wf-run-meta tabular-nums">
           <span className={runStatusDotClass(workflowRun.status)} aria-hidden="true" />
-          <span className="wf-run-status-label">{overallRunLabel(workflowRun.status)}</span>
+          <span className="wf-run-status-label">{completed ? "流程完成" : overallRunLabel(workflowRun.status)}</span>
           <progress aria-label="完成节点" max={Math.max(1, graph.nodes.length)} value={completedCount} />
           <span className="text-muted">
             {completedCount}/{graph.nodes.length} 节点
           </span>
-          {selectedNodeId && currentNode && (
-            <button type="button" className="btn-inline-link" onClick={() => {
-              setSelectedNodeId(null);
-              setInspectorView("node");
-            }}>跟随当前节点</button>
+          {isRunning && progress.running > 1 && <span className="run-parallel">{progress.running} 个并行</span>}
+          {!isClosedRun(workflowRun.status) && currentNode &&
+            (selectedNodeId || (progress.paused > 0 && inspectorView !== "node")) && (
+            <button type="button" className="btn-inline-link run-follow" onClick={() => inspectNode(null)}>
+              {progress.paused && (currentNode.node_id !== selectedSpec?.node_id || inspectorView !== "node")
+                ? "查看待处理节点" : "跟随当前节点"}
+            </button>
           )}
         </div>
 
@@ -482,7 +575,7 @@ export function WorkflowRunView({
               onClick={() => setInspectorView("node")}
               {...(inspectorView === "node" ? ({ focusgroupstart: "" } as Record<string, string>) : {})}
             >
-              运行概览
+              {completed ? "交付概览" : "运行概览"}
             </button>
             <button
               type="button"
@@ -524,7 +617,7 @@ export function WorkflowRunView({
             </button>
           </div>
 
-          {candidates.some(c => c.status === "merged") && (
+          {(!delivery || competition || !delivery.candidate) && !selectedCandidate?.web && candidates.some(c => c.status === "merged") && (
             <button type="button" className="btn-primary" onClick={() => void openWorkspace()}>
               <NiceIcon icon={FolderOpen} />
               <span>打开工作目录</span>
@@ -579,29 +672,77 @@ export function WorkflowRunView({
         </div>
       </div>
 
+      <div className={delivery ? "delivery-sheet" : "delivery-inline"}
+        hidden={completed && inspectorView !== "node" && inspectorView !== "candidates"}>
+        {delivery && <DeliverySummary run={workflowRun} result={delivery} busy={effectiveBusy}
+          onDiff={showChanges} onFolder={() => void openWorkspace()}
+          outputs={terminalNodes.flatMap(node => {
+            const result = nodeRunById.get(node.node_id);
+            return result?.status === "completed" ? [result] : [];
+          })}
+          onCompare={() => setInspectorView("terminals")}
+          onOutput={node => {
+            inspectNode(node.node_id);
+            requestAnimationFrame(() => document.getElementById(baseId + "-output")?.scrollIntoView({ block: "start" }));
+          }} />}
+        {competition && (candidates.length > 0 || !isRunning) && <VariantComparison candidates={candidates} mission={activeMission.summary.mission_handle}
+          busy={effectiveBusy} selectedId={selectedCandidate?.candidate_id ?? null} onSelect={id => {
+            setSelectedCandidateId(id);
+            setInspectorView("candidates");
+            requestAnimationFrame(() => document.getElementById(baseId + "-candidate-panel")?.scrollIntoView({ block: "nearest" }));
+          }} />}
+        {!competition && preview?.web && <WebResult
+          key={preview.candidate_id + preview.web.status}
+          candidate={preview} mission={activeMission.summary.mission_handle} shot={screenshot}
+          confirm={(preview.status === "active" || preview.status === "ready_to_merge") &&
+            graph.delivery_mode !== "candidate" && preview.ready_to_merge && !hasInflightMerge && !isRunning
+            ? () => void handleConfirmCandidateMerge(preview) : undefined}
+          busy={effectiveBusy} />}
+      </div>
+      {completed && wishForm}
+      {!!workflowRun.requirements?.length && <div className="run-bill">
+        <strong>新增要求 · {workflowRun.requirements.length} 条</strong>
+        {workflowRun.requirements.map(item => {
+          const row = workflowRun.nodes.find(n => n.node_id === item.node_id && n.attempt_no === item.attempt_no);
+          return <p key={item.seq}>{nodeById.get(item.node_id)?.title} · 第 {item.attempt_no} 次执行 · {
+            row?.started_at ? runNodeStatusLabel(row.status) : "等待交接"}　{item.request}</p>;
+        })}
+      </div>}
+      {workflowRun.nodes.map(row => {
+        const sub = row.conflict_info?.review_substitute as { from: string; reason: string } | undefined;
+        return sub && <p key={row.id} className="text-muted">{row.title} · {sub.from}
+          {sub.reason === "REPEATED_TIMEOUT" ? " 连续超时" : " 额度不足"}，由 {row.native_model} 替补审阅同一版本</p>;
+      })}
+      {book && activeFix && <p role="status" className="text-muted">
+        {activeFix.kind === "bootstrap" ? "正在补充测试" : activeFix.kind === "manual" ? "正在按要求再修一次" :
+          `正在修复${activeFix.kind === "test" ? "测试失败" : activeFix.reason.slice(0, 64)} · 已自动返工 ${book.total}/${book.limits.total} 次`}
+      </p>}
       {isClosedRun(workflowRun.status) && <TaskBill mission={activeMission} run={workflowRun} />}
+      {suggestions.length > 0 && <details className="run-bill">
+        <summary>可选建议 · {suggestions.length} 项</summary>
+        {suggestions.map(text => <p key={text}>{text} {onSuggestion && isClosedRun(workflowRun.status) &&
+          <button type="button" className="btn-inline-link" disabled={effectiveBusy}
+            onClick={() => {
+              if (completed) { setWish(text); wishInput.current?.focus(); }
+              else onSuggestion(activeMission.summary.goal + "\n追加要求：" + text);
+            }}>{completed ? "填入修改要求" : "用此建议新建任务"}</button>}</p>)}
+      </details>}
 
+      {delivery && <h2 className="delivery-history">运行记录</h2>}
       <div className="wf-run-split" data-view={inspectorView}>
-        <div className="wf-run-canvas-wrap" hidden={inspectorView === "candidates"}>
-          <WorkflowCanvas
-            graph={graph}
-            validation={validation}
-            selectedNodeId={selectedSpec?.node_id ?? null}
-            readOnly
-            nodeRunById={nodeRunById}
-            onSelectNode={(nid) => {
-              if (nid) {
-                setSelectedNodeId(nid);
-                setInspectorView("node");
-              }
-            }}
-          />
-        </div>
+        {inspectorView === "node" && (showMap ? (
+          <div className="wf-run-canvas-wrap">
+            <WorkflowCanvas graph={graph} validation={validation} selectedNodeId={selectedSpec?.node_id ?? null}
+              readOnly nodeRunById={nodeRunById} onSelectNode={id => { if (id) inspectNode(id); }} />
+          </div>
+        ) : (
+          <RunSteps nodes={graph.nodes} runs={nodeRunById} live={!isClosedRun(workflowRun.status)} selected={selectedSpec?.node_id} onSelect={inspectNode} />
+        ))}
 
         {(inspectorView === "node" || inspectorView === "events") && (
           <div className="run-activity">
-            <h2>协作动态</h2>
             <ModelSpeechFeed
+              selected={inspectorView === "node" ? selectedSpec?.node_id : undefined}
               key={`${activeMission.summary.mission_handle}:${activeMission.summary.owner_generation}`}
               mission={activeMission.summary.mission_handle}
               revision={`${workflowRun.updated_at}:${liveEvents.findLast(ev => ev.kind === "stream_delta")?.seq ?? ""}`}
@@ -633,7 +774,7 @@ export function WorkflowRunView({
                       <span className="wf-node-badge-defer">第 {selectedRun.attempt_no} 轮</span>
                     )}
                     <span className="mono">
-                      {selectedRun.provider} / {selectedRun.native_model}
+                      {[selectedRun.provider, selectedRun.native_model || selectedSpec.model.native_model].filter(Boolean).join(" / ")}
                     </span>
                     <span className="text-muted">{selectedRun.reasoning_level}</span>
                   </div>
@@ -646,7 +787,7 @@ export function WorkflowRunView({
                       <button type="button" className="btn-inline-link" onClick={() => {
                         setSelectedCandidateId(nodeCandidate.candidate_id);
                         setInspectorView("candidates");
-                      }}>查看 {nodeCandidate.files_changed.length} 个变更文件</button>
+                      }}>查看成果 · {nodeCandidate.files_changed.length} 个变更文件</button>
                       <span className={nodeCandidate.gates_passed ? "text-ok" : nodeCandidate.gate_failure ? "text-err" : "text-muted"}>
                         {nodeCandidate.gates_passed ? "门禁已通过" : nodeCandidate.gate_failure ? "门禁未通过" : "门禁待验证"}
                       </span>
@@ -689,7 +830,7 @@ export function WorkflowRunView({
                           disabled={effectiveBusy}
                           onClick={() => void handleConfirmCheckpoint(selectedSpec.node_id, selectedRun.attempt_no, "abort")}
                         >
-                          <span>中止任务</span>
+                          <span>结束并保留版本</span>
                         </button>
                       </div>
                     </div>
@@ -710,7 +851,8 @@ export function WorkflowRunView({
                         onChange={(e) => setCheckpointComment(e.target.value)}
                       />}
                       {retryL2Review && <p>请在「候选与合并」运行门禁。通过后若仍暂停，可在这里重新启动审阅。</p>}
-                      {blockedReview && <p>候选审阅尚未通过。请在「候选与合并」中检查门禁和正式审阅结果，不能手动确认完成。</p>}
+                      {blockedReview && candidateReview && <p>候选审阅尚未通过。请在「候选与合并」中检查门禁和正式审阅结果，不能手动确认完成。</p>}
+                      {blockedReview && !candidateReview && <p>审阅尚未通过，请核对阻断项和未验证项。</p>}
                       <div className="wf-checkpoint-actions">
                         {!blockedReview && (
                           <button
@@ -732,7 +874,7 @@ export function WorkflowRunView({
                             disabled={effectiveBusy}
                             onClick={() => void handleConfirmCheckpoint(selectedSpec.node_id, selectedRun.attempt_no, "rework")}
                           >
-                            <span>打回重做一轮</span>
+                            <span>再修一次</span>
                           </button>
                         )}
                         <button
@@ -741,7 +883,7 @@ export function WorkflowRunView({
                           disabled={effectiveBusy}
                           onClick={() => void handleConfirmCheckpoint(selectedSpec.node_id, selectedRun.attempt_no, "abort")}
                         >
-                          <span>中止任务</span>
+                          <span>结束并保留版本</span>
                         </button>
                       </div>
                     </div>
@@ -782,9 +924,14 @@ export function WorkflowRunView({
                       </button>
                     )}
                   </div>}
+                  {isNodeGateBlock && selectedRun.status === "awaiting_human" && !nodeCandidate?.gates_passed &&
+                    (nodeGateCode === "L2_SELF_HEAL_EXHAUSTED" || nodeGateCode === "QUALITY_GATE_CODE_FAILURE") && (
+                      <button type="button" className="btn-secondary" disabled={effectiveBusy}
+                        onClick={() => void handleConfirmCheckpoint(selectedSpec.node_id, selectedRun.attempt_no, "rework")}>再修一次</button>
+                    )}
                   {isNodeGateBlock && selectedRun.status === "awaiting_human" && (
                     <button type="button" className="btn-secondary is-danger-text" disabled={effectiveBusy}
-                      onClick={() => void handleConfirmCheckpoint(selectedSpec.node_id, selectedRun.attempt_no, "abort")}>中止任务</button>
+                      onClick={() => void handleConfirmCheckpoint(selectedSpec.node_id, selectedRun.attempt_no, "abort")}>结束并保留版本</button>
                   )}
                   {selectedRun.error_message && !retryTimedOutReview && !nodeGateFailure && !(isNodeGateBlock && nodeCandidate?.gates_passed) && (
                     <div className="wf-run-error-block" role="status">
@@ -991,7 +1138,7 @@ export function WorkflowRunView({
                   </details>
                 </div>
 
-                <div className="wf-run-block wf-run-inspector-output">
+                <div className="wf-run-block wf-run-inspector-output" id={baseId + "-output"}>
                   <div className="wf-source-head">
                     <span className="wf-field-label">输出结果</span>
                     {selectedRun.output_truncated && !selectedLoaded?.text && (
@@ -1029,15 +1176,18 @@ export function WorkflowRunView({
                 </div>
               </div>
             ) : (
-              <p className="text-muted">点击画布中的节点查看详情</p>
+              <p className="text-muted">{selectedSpec ? selectedSpec.title + " · 尚未开始" : "暂无节点"}</p>
             )}
           </aside>
         )}
       </div>
 
+      {!completed && wishForm}
+      {!isClosedRun(workflowRun.status) && book && <TaskBill mission={activeMission} run={workflowRun} />}
+
       {/* Phase 3C: Candidates, Gates, Reviews, Diff & CAS Merge Panel */}
       {inspectorView === "candidates" && (
-        <section className="wf-candidates-panel" aria-label="候选与合并管理">
+        <section id={baseId + "-candidate-panel"} className="wf-candidates-panel" aria-label="候选与合并管理">
           {hasInflightMerge && (
             <div className="wf-run-block wf-action-bar" role="status">
               <span className="wf-field-label">
@@ -1075,6 +1225,7 @@ export function WorkflowRunView({
             </StudioNotice>
           ) : (
             <>
+              {competition && !selectedCandidate && <p>请在上方对比两个版本，选择要检查的方案。确认前不会合并。</p>}
               {selectedCandidate && (
                 <div className="wf-candidate-detail" key={selectedCandidate.candidate_id}>
                   <div className="wf-candidate-detail-head">
@@ -1099,10 +1250,11 @@ export function WorkflowRunView({
                       <button
                         type="button"
                         className="btn-primary"
-                        disabled={effectiveBusy || !selectedCandidate.ready_to_merge || hasInflightMerge}
+                        disabled={effectiveBusy || !selectedCandidate.ready_to_merge || hasInflightMerge || isRunning}
                         onClick={() => void handleConfirmCandidateMerge(selectedCandidate)}
                       >
-                        {localBusy === `merge_${selectedCandidate.candidate_id}` ? "正在处理合并…" : "确认合并"}
+                        {localBusy === `merge_${selectedCandidate.candidate_id}` ? "正在处理合并…"
+                          : competition ? selectedCandidate.node_id === "variant_a" ? "确认合并方案 A" : "确认合并方案 B" : "确认合并"}
                       </button>
                     )}
                   </div>
@@ -1168,6 +1320,8 @@ export function WorkflowRunView({
                       仅可人工确认合并。请先展开「代码变更」查看完整差异。
                     </div>
                   )}
+                  {latestReview?.unverified?.length ? <p>未验证 {latestReview.unverified.join("、")}</p> : null}
+                  {latestReview?.resolved_ids?.length ? <p>已解决 {latestReview.resolved_ids.join("、")}</p> : null}
                   {latestReview && latestReview.verdict !== "approved" && (
                     <div className="wf-review-feedback" role="status">
                       <strong>{runNodeVerdictLabel(latestReview.verdict)} · {latestReview.reviewer_model}</strong>
@@ -1188,7 +1342,7 @@ export function WorkflowRunView({
                               pausedDiffReview.node_id, pausedDiffReview.attempt_no, "rework",
                               issues.length ? issues.join("\n") : (latestReview.verdict_summary ?? ""),
                             )}>
-                            按审阅意见打回修改
+                            再修一次
                           </button>
                         </div>
                       )}
@@ -1238,7 +1392,7 @@ export function WorkflowRunView({
                       open={!isRunning && !pausedDiffReview && selectedCandidate.gates_passed && !selectedCandidate.ready_to_merge}>
                       <summary>手动审阅与变基</summary>
                       {selectedCandidate.eligible_reviewer_providers.length === 0 && (
-                        <p className="wf-field-hint">暂无可选审阅模型，可在 CLI 状态中重新扫描。</p>
+                        <p className="wf-field-hint">暂无可选审阅模型，可在「模型与供应商」中重新扫描。</p>
                       )}
                       <div className="wf-action-buttons">
                         <select

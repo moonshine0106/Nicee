@@ -422,6 +422,10 @@ class TestPhase4CContextAndResume(unittest.IsolatedAsyncioTestCase):
         store = NiceStore(self.root / "state_conv" / "nice.db")
         self.addCleanup(store.close)
 
+        def blocker(key, title):
+            return {"id": key, "title": title, "requirement": "validate input", "impact": "bad result",
+                    "evidence": "validation missing from steps", "verification": "check plan"}
+
         # Case A: Same blocking issue repeats on attempt 2 (with whitespace/casing difference) -> early-stop!
         plan_calls_a = 0
         rev_sources_round2: list[dict] = []
@@ -442,7 +446,7 @@ class TestPhase4CContextAndResume(unittest.IsolatedAsyncioTestCase):
                 payload = {
                     "verdict": "NEEDS_REVISION",
                     "canonical_plan_sha256": plan_sha,
-                    "blocking_issues": [issue_txt],
+                    "blocking_issues": [blocker("B1", issue_txt)],
                     "p0_count": 0,
                     "p1_count": 1,
                     "summary": "Still missing error handling",
@@ -476,7 +480,7 @@ class TestPhase4CContextAndResume(unittest.IsolatedAsyncioTestCase):
         assert inc_entry is not None
         inc_ctx = inc_entry["incremental_plan_review"]
         self.assertEqual(inc_ctx["review_round"], 2)
-        self.assertEqual(inc_ctx["previous_blocking_issues"], ["Missing error handling"])
+        self.assertIn("Missing error handling", str(inc_ctx["previous_blocking_issues"]))
         self.assertNotEqual(inc_ctx["previous_plan_sha256"], inc_ctx["current_plan_sha256"])
 
         # Case B: Unchanged plan SHA across rework -> detected immediately
@@ -506,7 +510,7 @@ class TestPhase4CContextAndResume(unittest.IsolatedAsyncioTestCase):
                     payload = {
                         "verdict": "NEEDS_REVISION",
                         "canonical_plan_sha256": plan_sha,
-                        "blocking_issues": ["Issue A", "Issue B"],
+                        "blocking_issues": [blocker("A", "Issue A"), blocker("B", "Issue B")],
                         "p0_count": 0,
                         "p1_count": 2,
                         "summary": "Fix A and B",
@@ -515,7 +519,7 @@ class TestPhase4CContextAndResume(unittest.IsolatedAsyncioTestCase):
                     payload = {
                         "verdict": "NEEDS_REVISION",
                         "canonical_plan_sha256": plan_sha,
-                        "blocking_issues": ["Issue B"],
+                        "blocking_issues": [blocker("B", "Issue B")],
                         "p0_count": 0,
                         "p1_count": 1,
                         "summary": "A fixed, only B remains",

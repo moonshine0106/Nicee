@@ -1,5 +1,5 @@
 import { type ComponentType, type DragEvent, type PointerEvent as ReactPointerEvent, useLayoutEffect, useRef, useState } from "react";
-import { Add, Copy, Edit, Layers, Layout, Maximize, Minus, ShieldCheck, TerminalSquare, Trash } from "reicon-react";
+import { Add, Copy, Edit, Layers, Layout, Maximize, Minus, Nodes, ShieldCheck, TerminalSquare, Trash } from "reicon-react";
 import type {
   WorkflowAdvisory,
   WorkflowEdgeDto,
@@ -9,6 +9,7 @@ import type {
   WorkflowNodeRunDto,
   WorkflowValidationResult,
 } from "../../shared/types";
+import { providerLabel } from "../../shared/types";
 import { snapToWorkflowGrid } from "../../shared/workflowGraph";
 import { NiceIcon, type ReiconComponentProps } from "../ui/NiceIcon";
 
@@ -90,7 +91,7 @@ interface WorkflowCanvasProps {
   onSelectEdge?: (edgeId: string | null) => void;
   onDropNewNode?: (kind: WorkflowNodeKind, position: { x: number; y: number }) => void;
   onArrange?: () => void;
-  onMoveNode?: (nodeId: string, position: { x: number; y: number }) => void;
+  onMoveNode?: (nodeId: string, position: { x: number; y: number }, gesture: object) => void;
   onConnectNodes?: (sourceNodeId: string, targetNodeId: string) => void;
   onDuplicateNode?: (nodeId: string) => void;
   onDeleteNode?: (nodeId: string) => void;
@@ -131,12 +132,12 @@ export function WorkflowCanvas({
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const [dragState, setDragState] = useState<DragState | null>(null);
   const [wireDraft, setWireDraft] = useState<WireDraft | null>(null);
-  const [armedSourceId, setArmedSourceId] = useState<string | null>(null);
+  const [armedId, setArmedSourceId] = useState<string | null>(null);
   const [dropActive, setDropActive] = useState(false);
   const [viewport, setViewport] = useState({ width: 0, height: 0 });
   const [camera, setCamera] = useState<{ scale: number; x: number; y: number } | null>(null);
   const connectedByDrag = useRef(false);
-  const pan = useRef<{ x: number; y: number } | null>(null);
+  const pan = useRef<{ x: number; y: number; originX: number; originY: number; moved: boolean } | null>(null);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -158,7 +159,7 @@ export function WorkflowCanvas({
   const mapY = (y: number) => 23 + (y - (maxY + top) / 2) * mapScale;
   const fitScale = Math.max(0.05, Math.min(1,
     (viewport.width - 56) / (maxX - left),
-    (viewport.height - (readOnly ? 32 : 128)) / (maxY - top),
+    (viewport.height - (readOnly ? 32 : 208)) / (maxY - top),
   ));
   const view = camera ?? {
     scale: fitScale,
@@ -179,6 +180,11 @@ export function WorkflowCanvas({
   const errorEdgeSet = new Set(validation.errorEdgeIds);
   const warningNodeSet = new Set(advisories.flatMap((adv) => adv.node_ids));
   const nodeById = new Map(graph.nodes.map((n) => [n.node_id, n]));
+
+  const armedSourceId = armedId && nodeById.has(armedId) ? armedId : null;
+  useLayoutEffect(() => {
+    if (armedId && !armedSourceId) setArmedSourceId(null);
+  }, [armedId, armedSourceId]);
 
   const toCanvasCoords = (clientX: number, clientY: number) => {
     const rect = surfaceRef.current?.getBoundingClientRect();
@@ -223,7 +229,6 @@ export function WorkflowCanvas({
     onSelectNode(node.node_id);
     onSelectEdge?.(null);
     e.currentTarget.setPointerCapture(e.pointerId);
-    setCamera(view);
     setDragState({
       nodeId: node.node_id,
       startClientX: e.clientX,
@@ -237,7 +242,9 @@ export function WorkflowCanvas({
     if (readOnly || !dragState || !onMoveNode) return;
     const nextX = snapToWorkflowGrid(dragState.originX + (e.clientX - dragState.startClientX) / view.scale);
     const nextY = snapToWorkflowGrid(dragState.originY + (e.clientY - dragState.startClientY) / view.scale);
-    onMoveNode(dragState.nodeId, { x: nextX, y: nextY });
+    if (!camera && nextX === dragState.originX && nextY === dragState.originY) return;
+    if (!camera) setCamera(view);
+    onMoveNode(dragState.nodeId, { x: nextX, y: nextY }, dragState);
   };
 
   const endNodeDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -274,10 +281,12 @@ export function WorkflowCanvas({
     const under = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
     const targetNodeEl = under?.closest<HTMLElement>("[data-workflow-node-id]");
     const targetId = targetNodeEl?.dataset.workflowNodeId ?? null;
-    if (targetId && targetId !== srcId && onConnectNodes) {
+    if (targetId !== srcId) {
       connectedByDrag.current = true;
-      onConnectNodes(srcId, targetId);
       setArmedSourceId(null);
+    }
+    if (targetId && targetId !== srcId && onConnectNodes) {
+      onConnectNodes(srcId, targetId);
     }
   };
 
@@ -329,26 +338,38 @@ export function WorkflowCanvas({
     <div
       ref={scrollRef}
       className={`wf-canvas-scroll ${dropActive ? "is-drop-active" : ""} ${readOnly ? "is-readonly" : ""}`}
+      onKeyDown={event => {
+        if (event.key === "Escape") {
+          setArmedSourceId(null);
+          setWireDraft(null);
+        }
+      }}
       onPointerDown={event => {
         if (event.button !== 0 || (event.target as Element).closest(".wf-node, .wf-edge-hit, .canvas-map, .canvas-tools")) return;
         event.currentTarget.setPointerCapture(event.pointerId);
-        pan.current = { x: event.clientX - view.x, y: event.clientY - view.y };
+        pan.current = { x: event.clientX, y: event.clientY, originX: view.x, originY: view.y, moved: false };
       }}
       onPointerMove={event => {
-        if (pan.current) setCamera({ scale: view.scale, x: event.clientX - pan.current.x, y: event.clientY - pan.current.y });
+        const start = pan.current;
+        if (!start) return;
+        const dx = event.clientX - start.x;
+        const dy = event.clientY - start.y;
+        if (!start.moved && Math.hypot(dx, dy) < 4) return;
+        start.moved = true;
+        setCamera({ scale: view.scale, x: start.originX + dx, y: start.originY + dy });
       }}
-      onPointerUp={() => { pan.current = null; }}
+      onPointerUp={() => {
+        if (pan.current && !pan.current.moved && !readOnly) {
+          onSelectNode(null);
+          onSelectEdge?.(null);
+          setArmedSourceId(null);
+        }
+        pan.current = null;
+      }}
       onPointerCancel={() => { pan.current = null; setDragState(null); setWireDraft(null); }}
       onDragOver={handleDragOver}
       onDragLeave={() => setDropActive(false)}
       onDrop={handleDrop}
-      onClick={() => {
-        if (!readOnly) {
-          onSelectNode(null);
-        }
-        onSelectEdge?.(null);
-        setArmedSourceId(null);
-      }}
     >
       <div className="canvas-tools" onClick={e => e.stopPropagation()}>
         <button type="button" disabled={view.scale <= 0.05} aria-label="缩小" onClick={() => zoom(1 / 1.2)}><NiceIcon icon={Minus} /></button>
@@ -391,7 +412,11 @@ export function WorkflowCanvas({
           ))}
         </div>
       )}
-      {graph.nodes.length === 0 && <div className="wf-empty-prompt">从左侧拖入或点击模块开始搭建</div>}
+      {!readOnly && graph.nodes.length === 0 && <div className="wf-empty-prompt">
+        <NiceIcon icon={Nodes} />
+        <strong>添加第一个节点</strong>
+        <span>点击上方节点或拖入画布，也可以从模板开始</span>
+      </div>}
       <div
           ref={surfaceRef}
           className="wf-canvas-surface"
@@ -536,11 +561,11 @@ export function WorkflowCanvas({
                 <span className="wf-node-kind-icon">
                   <NiceIcon icon={IconComp} />
                 </span>
-                <span className="wf-node-title" title={node.title}>
-                  {node.title}
+                <span className="wf-node-title" data-long={!readOnly && node.title.length > 6} title={node.title}>
+                  {node.title || NODE_KIND_LABEL[node.kind] + "节点"}
                 </span>
                 {!readOnly && (
-                  <div className="wf-node-actions">
+                  <div className="wf-node-actions" data-below={view.y + node.position.y * view.scale < 44 * view.scale}>
                     <button
                       type="button"
                       className="wf-node-action-btn"
@@ -568,14 +593,16 @@ export function WorkflowCanvas({
               </div>
 
               <div className="wf-node-meta tabular-nums">
-                <span className="mono wf-node-model" title={node.model.native_model}>{node.model.native_model || "未配置模型"}</span>
-                <span>{node.model.provider} · {node.model.reasoning_level}</span>
+                <span className="mono wf-node-model" title={node.model.native_model}>
+                  {(readOnly ? node.model.native_model : node.model.native_model.split("/").at(-1)) || "未配置模型"}
+                </span>
+                <span>{readOnly ? node.model.provider : providerLabel(node.model.provider)} · {node.model.reasoning_level}</span>
               </div>
 
               {(isGatesDeferred || Boolean(node.rework_target_node_id) || Boolean(node.pause_after_complete)) && !nodeRun && (
                 <div className="wf-node-tags">
                   {isGatesDeferred && <span className="wf-node-badge-defer">暂缓门禁</span>}
-                  {node.rework_target_node_id && <span className="wf-node-badge-defer">打回重做</span>}
+                  {node.rework_target_node_id && <span className="wf-node-badge-defer wf-rework">打回重做</span>}
                   {node.pause_after_complete && <span className="wf-node-badge-defer">人工卡点</span>}
                 </div>
               )}

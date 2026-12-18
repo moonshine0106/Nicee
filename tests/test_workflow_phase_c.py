@@ -121,7 +121,9 @@ def _formal_plan_review(sources, verdict="APPROVED"):
     return WorkflowNodeExecutionResult(output_text=json.dumps({
         "verdict": verdict,
         "canonical_plan_sha256": hashlib.sha256(plan.encode("utf-8")).hexdigest(),
-        "blocking_issues": [] if verdict == "APPROVED" else ["完善边界条件"],
+        "blocking_issues": [] if verdict == "APPROVED" else [{"id": "B1", "title": "补充边界校验并更新方案",
+                            "requirement": "边界条件", "evidence": "步骤中未覆盖空输入",
+                            "impact": "空输入可能失败", "verification": "核对验收步骤"}],
         "p0_count": 0,
         "p1_count": int(verdict != "APPROVED"),
     }))
@@ -998,6 +1000,140 @@ class TestWorkflowPhaseC(unittest.TestCase):
                         pass
             proc.terminate()
             proc.wait(timeout=5)
+
+    def test_requirements_only_restart_affected_work_at_handoff(self):
+        from nice.core.rework import ledger, limits
+        from nice.core.workflow_changes import continuation
+        graph = {"format_version": 2, "nodes": [
+            _node("plan", "plan", "Plan"),
+            _node("write", "execute", "Write", execution_mode="modify_code"),
+            _node("review", "review", "Review", provider="antigravity", native_model="gemini-4-hydrogen",
+                  review_target="candidate_diff"),
+        ], "edges": [{"edge_id": a, "source_node_id": a, "target_node_id": b}
+                     for a, b in [("plan", "write"), ("write", "review")]]}
+        mission, _ = self.scheduler.create_workflow_mission(
+            repo_root=self.repo, title="Continue", prompt="Update app.py", workflow=graph,
+            gate_commands=[("test", [sys.executable, "-c", "assert 1"])],
+        )
+        mid = mission.mission_id
+        calls = []
+        def add(text):
+            return self.scheduler.add_requirement(mid, "write", mission.owner_generation, text)
+
+        async def execute(m, spec, sources, cwd):
+            calls.append(spec.kind)
+            if spec.kind == "plan":
+                self.assertEqual(add("保留原功能"), 1)
+                return WorkflowNodeExecutionResult(output_text="Plan")
+            self.assertIn("保留原功能", m.goal)
+            if spec.kind == "review":
+                self.assertIn("第二个要求", m.goal)
+                if calls.count("review") == 1:
+                    self.assertEqual(add("终审期间的新要求"), 3)
+                else:
+                    self.assertIn("终审期间的新要求", m.goal)
+                return _formal_code_review(self.store.list_workflow_candidates(mid)[-1])
+            attempt = calls.count("execute")
+            if attempt == 1:
+                self.assertEqual(add("第二个要求"), 2)
+                self.assertEqual(add("一并处理"), 2)
+                self.assertNotIn("第二个要求", m.goal)
+            else:
+                self.assertIn("一并处理", m.goal)
+                self.assertEqual((cwd / "app.py").read_text(), str(attempt - 1))
+            (cwd / "app.py").write_text(str(attempt))
+            return WorkflowNodeExecutionResult(output_text=f"done {attempt}")
+
+        run = asyncio.run(self.scheduler.run_workflow(mid, node_executor=execute))
+        rows = self.store.list_workflow_node_runs(mid)
+        self.assertEqual(run.status, "completed", [(n.title, n.error_message) for n in rows])
+        self.assertEqual(calls, ["plan", "execute", "execute", "review", "execute", "review"])
+        self.assertEqual(ledger(rows, limits())["total"], 0)
+        self.assertEqual(len(self.store.workflow_requirements(mid)), 4)
+        with self.assertRaises(MissionError):
+            add("太晚")
+        follow = continuation(self.store, self.repo, mid, mission.owner_generation, "调速")
+        self.assertEqual(follow["workflow"], json.loads(run.snapshot_json)["workflow"])
+        self.assertEqual(follow["gate_commands"][0]["argv"], [sys.executable, "-c", "assert 1"])
+        self.assertIn("done 3", follow["prompt"])
+        self.assertIn("终审期间的新要求", follow["prompt"])
+        self.assertEqual(self.store.get_mission(mid).goal, "Update app.py")
+
+        # Starting the child must resolve the current branch tip, not the parent's frozen SHA.
+        import io
+        from nice.desktop_workflow_worker import WorkflowWorkerServer
+        worker = WorkflowWorkerServer(state_root=self.tmp, in_stream=io.BytesIO(), out_stream=io.BytesIO(),
+                                      default_mock_mode=True, enable_live_discovery=False)
+        worker._store, worker._dag_scheduler, worker._bound_repo_root = self.store, self.scheduler, self.repo
+        (self.repo / "helper.py").write_text("v2")
+        _git_ok(self.repo, "commit", "-am", "new baseline")
+        args = dict(mission_id=mid, owner_generation=mission.owner_generation, request="继续改")
+        with patch.object(worker, "_spawn_dag_mission_task") as launch:
+            with self.assertRaises(MissionError):
+                worker._handle_request(1, "continue_wish", {**args, "owner_generation": -1})
+            result = worker._handle_request(2, "continue_wish", args)
+            launch.assert_called_once()
+        child = result["workflow_run"]
+        self.assertEqual(child["base_commit_sha"], get_branch_head_sha(self.repo, "main"))
+        self.assertNotEqual(child["base_commit_sha"], run.base_commit_sha)
+        self.assertEqual(child["parent_mission_id"], mid)
+        self.assertEqual(child["gate_commands_sha256"], run.gate_commands_sha256)
+        self.assertEqual(child["snapshot"], json.loads(run.snapshot_json)["workflow"])
+        self.assertEqual(self.store.get_workflow_run(mid).status, "completed")
+
+    def test_review_pool_excludes_unavailable_apis_and_transient_throttling(self):
+        from nice.core.workflow_changes import exhausted_quota, review_pool
+        self.assertFalse(exhausted_quota("serverOverloaded", "retry later"))
+        self.assertFalse(exhausted_quota("rate_limited_429", "429"))
+        self.assertTrue(exhausted_quota("usageLimitExceeded", ""))
+        self.assertEqual(review_pool([
+            {"provider": "codex", "native_model": "gpt-6.2-sol", "available": False},
+            {"provider": "opencode", "native_model": "external/paid", "available": True},
+        ]), [])
+
+    def test_substitute_is_independent_readonly_same_commit_and_one_retry(self):
+        from nice.core.budget import QuotaBlockedBeforeDispatchError
+        for failure in ("quota", "double", "timeout", "repeated", "verdict"):
+            graph = {"format_version": 2, "nodes": [
+                _node("write", "execute", "Write", provider="claude_code", native_model="sonnet",
+                      execution_mode="modify_code"),
+                _node("review", "review", "Review", provider="codex", native_model="gpt-6.2-sol",
+                      review_target="candidate_diff"),
+            ], "edges": [{"edge_id": "check", "source_node_id": "write", "target_node_id": "review"}]}
+            mission, _ = self.scheduler.create_workflow_mission(
+                repo_root=self.repo, title="Review recovery", prompt="Update app.py", workflow=graph,
+                models_catalog=[{"provider": "codex", "native_model": "gpt-6.2-sol", "available": True},
+                                {"provider": "antigravity", "native_model": "gemini-4-hydrogen", "available": True}],
+                gate_commands=[("test", [sys.executable, "-c", "assert 1"])],
+            )
+            mid = mission.mission_id
+            calls = []
+            async def execute(m, spec, sources, cwd):
+                if spec.kind == "execute":
+                    (cwd / "app.py").write_text("new")
+                    return WorkflowNodeExecutionResult(output_text="implementation")
+                cand, = self.store.list_workflow_candidates(mid)
+                calls.append((spec.model.provider, cand.candidate_head_sha))
+                if failure == "verdict":
+                    return WorkflowNodeExecutionResult(output_text='{"verdict":"REVIEW_FAIL","approved":false}')
+                if failure == "timeout" or (failure == "repeated" and len(calls) == 1) or (failure == "double" and len(calls) == 2):
+                    raise TimeoutError()
+                if len(calls) == 1:
+                    raise QuotaBlockedBeforeDispatchError(reason_code="CODEX_ORDINARY_USAGE_DISALLOWED",
+                                                          message="exhausted", provider="codex")
+                return _formal_code_review(cand)
+            run = asyncio.run(self.scheduler.run_workflow(mid, node_executor=execute))
+            rows = self.store.list_latest_workflow_node_runs(mid)
+            self.assertEqual([p for p, _ in calls], {"quota": ["codex", "antigravity"],
+                             "double": ["codex", "antigravity"], "timeout": ["codex", "codex"],
+                             "repeated": ["codex", "antigravity"], "verdict": ["codex"]}[failure], [(r.title, r.error_message) for r in rows])
+            self.assertEqual(len(set(sha for _, sha in calls)), 1)
+            if failure in ("quota", "repeated"):
+                self.assertEqual(run.status, "completed")
+                self.assertEqual(self.store.list_workflow_candidate_reviews(
+                    self.store.list_workflow_candidates(mid)[0].candidate_id)[0].reviewer_provider, "antigravity")
+            else:
+                self.assertEqual(run.status, "paused_for_human")
 
     def _start_timeout_workflow(self, timeouts):
         calls = []
@@ -2326,6 +2462,37 @@ class TestWorkflowPhaseC(unittest.TestCase):
         with self.assertRaises(MissionError) as ctx:
             self.scheduler.merge_service.validate_candidate_merge_preconditions(m.mission_id, candidate.candidate_id)
         self.assertEqual(ctx.exception.code, "L3_REVIEW_EVIDENCE_INVALID")
+
+    def test_parallel_reviews_share_one_light_rework_and_manual_resume_preserves_it(self):
+        from nice.core.rework import ledger
+
+        graph = {"format_version": 2, "review_mode": "light", "nodes": [], "edges": []}
+        for i in range(2):
+            graph["nodes"].extend([
+                _node(f"p{i}", "plan", "规划"),
+                _node(f"r{i}", "review", "审阅", review_target="plan",
+                      rework_target_node_id=f"p{i}", max_rework_rounds=5),
+            ])
+            graph["edges"].append({"edge_id": f"e{i}", "source_node_id": f"p{i}", "target_node_id": f"r{i}"})
+        mission, run = self.scheduler.create_workflow_mission(
+            repo_root=self.repo, title="Parallel", prompt="画一个戴头盔的鹈鹕骑自行车，可以自由调速",
+            workflow=graph, max_concurrency=2, mock_mode=True,
+        )
+        mid = mission.mission_id
+        caps = json.loads(run.snapshot_json)["rework_limits"]
+        self.assertEqual(caps, {"review": 1, "test": 0, "candidate": 1, "total": 1})
+        first = asyncio.run(self.scheduler.run_workflow(mid, mock_mode=True, mock_scenario="review_changes_requested"))
+        self.assertEqual(first.status, "paused_for_human")
+        rows = self.store.list_workflow_node_runs(mid)
+        self.assertEqual(ledger(rows, caps)["review"], 1)
+        self.assertEqual(sum(n.kind == "plan" for n in rows), 3)
+        paused = next(n for n in rows if n.status == "awaiting_human")
+        self.scheduler.confirm_node_checkpoint(mid, paused.node_id, action="rework",
+            expected_attempt_no=paused.attempt_no, expected_generation=mission.owner_generation)
+        restored = WorkflowDagScheduler(store=self.store, gate_runner=self.gate_runner, require_sandboxed_gates=False)
+        asyncio.run(restored.run_workflow(mid, mock_mode=True, mock_scenario="review_changes_requested"))
+        book = ledger(self.store.list_workflow_node_runs(mid), caps)
+        self.assertEqual((book["review"], book["manual"]), (1, 1))
 
     def test_c11_review_rework_exhausted_parallel_branch_guard_and_validation(self) -> None:
         # 1. Static validator rejects non-parent rework target, non-review rework target, and invalid max_rework_rounds

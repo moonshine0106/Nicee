@@ -37,6 +37,7 @@ import {
   isStandardFourStageGraph,
   isWorkflowRunnable,
   parseWorkflowGraphDetailed,
+  reviewLimitText,
   stageModelsToWorkflowGraph,
   validateWorkflowGraph,
 } from "../src/shared/workflowGraph";
@@ -57,6 +58,47 @@ import {
 import { nodeOutputKey, readNodeOutput } from "../src/state/nodeOutput";
 
 const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
+
+test("competition preset survives IPC with separate writers, reviews and no automatic delivery", () => {
+  const graph = createWorkflowFromTemplate("competition", DEFAULT_BUILT_IN_PRESET.stage_models);
+  const parsed = parseWorkflowGraphDetailed(graph);
+  assert.ok(parsed.ok);
+  assert.equal(parsed.graph.delivery_mode, "competition");
+  assert.equal(parsed.graph.nodes.length, 6);
+  assert.ok(isWorkflowRunnable(parsed.graph).runnable);
+  assert.notEqual(graph.nodes[2].model, graph.nodes[4].model);
+  graph.edges.at(-1)!.source_node_id = "variant_a";
+  assert.equal(parseWorkflowGraphDetailed(graph).ok, false);
+});
+
+test("review limits preserve preset overrides and respect modes and explicit opt-out", () => {
+  const legacy = stageModelsToWorkflowGraph(DEFAULT_BUILT_IN_PRESET.stage_models);
+  legacy.nodes[1].max_rework_rounds = 5;
+  const parsed = parseWorkflowGraphDetailed(legacy);
+  assert.ok(parsed.ok);
+  assert.equal(legacy.review_mode, undefined);
+  assert.equal(legacy.delivery_mode, undefined);
+  for (const delivery_mode of ["auto_merge", "confirm", "candidate"] as const) {
+    const parsed = parseWorkflowGraphDetailed({ ...legacy, delivery_mode });
+    assert.ok(parsed.ok);
+    assert.equal(parsed.graph.delivery_mode, delivery_mode);
+  }
+  assert.equal(parseWorkflowGraphDetailed({ ...legacy, delivery_mode: "unknown" }).ok, false);
+  assert.match(reviewLimitText(legacy, "auto"), /打回 2 次.*自动返工 3 次/);
+  assert.match(reviewLimitText({ ...legacy, review_mode: "light" }, "auto"), /打回 1 次.*自动返工 2 次/);
+  legacy.review_mode = "strict";
+  assert.match(reviewLimitText(legacy, "auto"), /打回 3 次.*自动返工 4 次/);
+  legacy.nodes[1].max_rework_rounds = 1;
+  assert.match(reviewLimitText(legacy, "custom"), /打回 1 次/);
+  legacy.nodes[1].auto_rework = false;
+  assert.match(reviewLimitText(legacy, "custom"), /打回 0 次/);
+  const saved = parseWorkflowGraphDetailed(legacy);
+  assert.ok(saved.ok);
+  assert.equal(saved.graph.review_mode, "strict");
+  assert.equal(saved.graph.nodes[1].auto_rework, false);
+  assert.equal(saved.graph.nodes[1].max_rework_rounds, 1);
+  assert.equal(parseWorkflowGraphDetailed({ ...legacy, review_mode: "wrong" }).ok, false);
+});
 
 function makeSampleDetail(overrides?: Partial<MissionDetailDto>): MissionDetailDto {
   const now = "2026-12-04T15:00:00Z";

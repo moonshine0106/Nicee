@@ -33,6 +33,7 @@ from nice.adapters.base import (
     ApprovalCallback,
     EventCallback,
     HealthReport,
+    MissionError,
     ModelPolicyViolationError,
     ProtocolEvidenceMissingError,
     SessionHandle,
@@ -762,6 +763,7 @@ class AntigravityAdapter:
         on_side_effect: SideEffectCallback | None = None,
         on_side_effect_sync: SyncSideEffectCallback | None = None,
         on_before_rpc_send: Callable[[], None] | None = None,
+        images: list[dict] | None = None,
         timeout_s: float | None = DEFAULT_TURN_TIMEOUT_S,
     ) -> TurnResult:
         self._verify_session_lock_before_turn(session)
@@ -772,6 +774,8 @@ class AntigravityAdapter:
         async with lock:
             self._verify_session_lock_before_turn(session)
             await self._reverify_worktree_before_prompt(session)
+            if images and (self._capabilities.get("promptCapabilities") or {}).get("image") is not True:
+                raise MissionError("ATTACHMENT_UNREADABLE", "当前 Antigravity 会话未提供看图能力，请切换模型或使用文字说明。")
             if on_before_rpc_send is not None:
                 on_before_rpc_send()
 
@@ -794,7 +798,10 @@ class AntigravityAdapter:
                         "session/prompt",
                         {
                             "sessionId": session.native_session_id,
-                            "prompt": [{"type": "text", "text": prompt}],
+                            "prompt": [{"type": "text", "text": prompt}, *[
+                                {"type": "image", "mimeType": img["mime"], "data": img["data"]}
+                                for img in images or ()
+                            ]],
                         },
                         timeout_s=rpc_timeout + 2.0,
                     )

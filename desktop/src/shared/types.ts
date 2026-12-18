@@ -72,6 +72,7 @@ export interface WorkflowNodeDto {
   selected_source_node_ids?: string[];
   gate_policy?: GatePolicy;
   pause_after_complete?: boolean;
+  auto_rework?: boolean;
   rework_target_node_id?: string;
   max_rework_rounds?: number;
   position: WorkflowNodePosition;
@@ -83,7 +84,11 @@ export interface WorkflowEdgeDto {
   target_node_id: string;
 }
 
+export type ReviewMode = "light" | "standard" | "strict";
+
 export interface WorkflowGraphDto {
+  delivery_mode?: "auto_merge" | "confirm" | "candidate" | "competition";
+  review_mode?: ReviewMode;
   format_version: 2;
   nodes: WorkflowNodeDto[];
   edges: WorkflowEdgeDto[];
@@ -91,6 +96,7 @@ export interface WorkflowGraphDto {
 
 export type WorkflowValidationCode =
   | "EMPTY_GRAPH"
+  | "INVALID_COMPETITION"
   | "DUPLICATE_NODE_ID"
   | "INVALID_NODE_TITLE"
   | "INVALID_NODE_MODEL"
@@ -264,7 +270,7 @@ export interface ApprovalPromptDto {
   created_at: string;
 }
 
-export type WorkflowRunStatus = "running" | "completed" | "failed" | "cancelled" | "paused_for_human";
+export type WorkflowRunStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | "paused_for_human";
 export type WorkflowNodeRunStatus =
   | "pending"
   | "ready"
@@ -346,6 +352,9 @@ export interface WorkflowCandidateReviewDto {
   gate_commands_sha256?: string;
   same_provider_review?: boolean;
   diff_truncated?: boolean;
+  suggestions?: string[];
+  unverified?: string[];
+  resolved_ids?: string[];
   blocking_issues?: string[];
   verdict_summary?: string;
   evidence_id: string;
@@ -419,6 +428,15 @@ export interface AutoGateDetectionDto {
 }
 
 export interface WorkflowCandidateDto {
+  web?: {
+    status: "passed" | "failed" | "unknown";
+    entry?: string;
+    method?: "loopback";
+    screenshot?: boolean;
+    verified?: string[];
+    unverified?: string[];
+    errors: string[];
+  };
   same_provider_review?: boolean;
   diff_truncated?: boolean;
   gate_failure?: GateFailureDto | null;
@@ -497,6 +515,16 @@ export interface WorkflowRunDetailDto {
   mission_id: string;
   format_version: number;
   snapshot: WorkflowGraphDto;
+  parent_mission_id?: string | null;
+  dependency?: { mission_id: string; title: string; status: string } | null;
+  inputs?: { reader: string; files: { name: string; mime: string }[]; summary?: string; error?: string };
+  change_targets?: string[];
+  requirements?: Array<{ seq: number; node_id: string; attempt_no: number; request: string }>;
+  rework?: {
+    limits: { review: number; test: number; candidate: number; total: number };
+    review: number; test: number; total: number; bootstrap: number; timeout: number; manual: number;
+    entries: Array<{ id: string; kind: "review" | "test" | "bootstrap" | "manual"; source: string; reason: string }>;
+  };
   snapshot_sha256: string;
   max_concurrency: number;
   status: WorkflowRunStatus | string;
@@ -632,7 +660,16 @@ export interface SavePresetRequest {
 
 export type WorkflowSourceKind = "manual" | "auto_route" | "generated";
 
+export type ProjectNotes = Record<"preferences" | "launch" | "tests" | "decisions", string>;
+export interface WishFile {
+  name: string;
+  mime: "image/png" | "image/jpeg" | "text/plain";
+  data: string;
+}
+
 export interface LaunchMissionRequest {
+  attachments?: WishFile[];
+  review_mode?: ReviewMode;
   gate_mode?: GateMode;
   gate_source?: GateSource;
   auto_route_mode?: AutoRouteMode;
@@ -850,6 +887,8 @@ export interface NiceDesktopApi {
 
   // Mission Studio APIs
   selectWorkspaceDialog: (mode?: "open" | "create") => Promise<SelectWorkspaceOutcome>;
+  webResult: (mission: string, candidate: string, action: "open" | "image" | "folder") =>
+    Promise<{ ok: boolean; image?: string; error?: BridgeErrorPayload }>;
   openWorkspace: (workspaceHandle: string) => Promise<{ ok: boolean; error?: BridgeErrorPayload }>;
   discoverModels: (workspaceHandle: string | null, background?: boolean) => Promise<{ ok: boolean; discovery?: ModelDiscoveryDto; error?: BridgeErrorPayload }>;
   listPresets: () => Promise<MissionPreset[]>;
@@ -857,6 +896,11 @@ export interface NiceDesktopApi {
   deletePreset: (presetId: string) => Promise<{ ok: boolean; error?: BridgeErrorPayload }>;
   previewWorkflowRoute: (req: PreviewWorkflowRouteRequest) => Promise<PreviewWorkflowRouteResult>;
   generateWorkflowDag: (req: PreviewWorkflowRouteRequest) => Promise<GenerateWorkflowDagResult>;
+  onNoticeOpen: (listener: (workspace: string, mission: string) => void) => () => void;
+  projectNotes: (handle: string, notes?: ProjectNotes) =>
+    Promise<{ ok: boolean; notes?: Partial<ProjectNotes>; error?: BridgeErrorPayload }>;
+  advanceQueue: (mission: string) => Promise<MissionActionResult>;
+  submitWish: (handle: string, generation: number, request: string, node: string | null) => Promise<MissionActionResult>;
   launchMission: (req: LaunchMissionRequest) => Promise<MissionActionResult>;
   listMissions: (workspaceHandle?: string) => Promise<{ ok: boolean; missions: MissionSummaryDto[]; error?: BridgeErrorPayload }>;
   getMissionDetail: (missionHandle: string) => Promise<MissionActionResult>;

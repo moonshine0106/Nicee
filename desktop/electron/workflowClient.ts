@@ -235,6 +235,7 @@ export interface WorkflowRpcResponse<T = unknown> {
 }
 
 export interface WorkflowClientConfig {
+  checkWeb?: (access: import("./webPreview").WebCheck) => Promise<Record<string, unknown>>;
   pythonExecutable: string;
   launcherScriptPath: string;
   repoRoot: string;
@@ -264,6 +265,7 @@ export class StdioWorkflowClient implements WorkflowClientLike {
 
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly shutdownTimeoutMs: number;
+  private readonly checkWeb: WorkflowClientConfig["checkWeb"];
   private readonly onWorkflowEvent: (event: WorkflowEvent) => void;
   private readonly batcher: WorkflowEventBatcher;
   private readonly pending = new Map<number, PendingRpc>();
@@ -281,6 +283,7 @@ export class StdioWorkflowClient implements WorkflowClientLike {
 
   constructor(cfg: WorkflowClientConfig) {
     this.shutdownTimeoutMs = cfg.shutdownTimeoutMs ?? CONTROL_SHUTDOWN_TIMEOUT_MS;
+    this.checkWeb = cfg.checkWeb;
     this.onWorkflowEvent = cfg.onWorkflowEvent;
     this.batcher = new WorkflowEventBatcher((ev) => this.onWorkflowEvent(ev), cfg.coalesceMs ?? EVENT_COALESCE_MS);
 
@@ -438,6 +441,12 @@ export class StdioWorkflowClient implements WorkflowClientLike {
     }
     const payload = (parsed.params ?? parsed.payload ?? parsed.data ?? parsed) as Record<string, unknown>;
 
+    if (eventName === "web_check" && this.checkWeb) {
+      void this.checkWeb(payload as unknown as import("./webPreview").WebCheck)
+        .catch(() => ({ status: "unknown", errors: ["无法启动网页验收或页面加载超时。"] }))
+        .then(result => this.request("web_check_result", { ...result, request: payload.request }));
+      return;
+    }
     if (eventName === "mission_event") {
       const ev = (payload.event ?? payload) as MissionEventDto;
       const missionHandle =

@@ -7,6 +7,8 @@ import { runNodeStatusLabel } from "./WorkflowCanvas";
 
 export function TaskBill({ mission, run }: { mission: MissionDetailDto; run: WorkflowRunDetailDto }) {
   const bill = useMemo(() => buildTaskBill(mission, run), [mission, run]);
+  const book = run.rework;
+  const calls = mission.telemetry_summary?.mission_id === run.mission_id ? mission.telemetry_summary.total_calls : null;
   const count = (n?: number) => n == null ? "未知" : `${n} 条`;
   return (
     <details className="run-bill">
@@ -14,10 +16,30 @@ export function TaskBill({ mission, run }: { mission: MissionDetailDto; run: Wor
         <strong><NiceIcon icon={Receipt} />任务账单</strong>
         <span>模型回合 {bill.modelTime}</span>
         <span>L2 门禁命令 {bill.gateTime}</span>
-        <span>返工 {bill.rework.length} 条</span>
+        {book ? <span>自动返工 {book.total}/{book.limits.total} 次</span> : <span>返工 {bill.rework.length} 条</span>}
         <NiceIcon icon={ChevronDown} />
       </summary>
       <div className="bill-body">
+        {book && <p>审阅打回 {book.review}/{book.limits.review} 次 · 测试修复 {book.test}/{book.limits.test} 次
+          · 手动追加 {book.manual} 次 · 补测 {book.bootstrap} 次 · 超时重试 {book.timeout} 次
+          · 模型调用 {calls == null ? "未知" : calls + " 次"}</p>}
+        {run.nodes.filter(n => n.status === "awaiting_human" && n.error_message).map(n =>
+          <p key={n.id}>{n.title} · {n.error_message}</p>)}
+        {run.nodes.filter(n => n.kind === "review").map(n => {
+          const data = n.output_json;
+          const issues = Array.isArray(data.blocking_issues) ? data.blocking_issues : [];
+          const resolved = Array.isArray(data.resolved_ids) ? data.resolved_ids : [];
+          const unchecked = Array.isArray(data.unverified) ? data.unverified : [];
+          if (!issues.length && !resolved.length && !unchecked.length) return null;
+          return <details className="bill-section" key={n.id}>
+            <summary>{n.title} · 第 {n.attempt_no} 轮 · 阻断 {issues.length} 项</summary>
+            {issues.map((item, index) => <p key={index}>{item && typeof item === "object"
+              ? [item.id, item.title, item.requirement, item.impact, item.evidence, item.verification].filter(Boolean).join(" · ")
+              : String(item)}</p>)}
+            {resolved.length > 0 && <p>已解决 {resolved.join("、")}</p>}
+            {unchecked.length > 0 && <p>未验证 {unchecked.join("、")}</p>}
+          </details>;
+        })}
         <dl className="bill-metrics">
           <div><dt><NiceIcon icon={Clock} />模型回合累计</dt><dd>{bill.modelTime}</dd></div>
           <div><dt><NiceIcon icon={ShieldCheck} />L2 门禁命令 · {count(bill.gateCount)}</dt><dd>{bill.gateTime}</dd></div>

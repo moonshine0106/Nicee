@@ -24,6 +24,16 @@ const api: NiceDesktopApi = {
 
   // Mission Studio APIs
   selectWorkspaceDialog: (mode) => ipcRenderer.invoke("nice:select-workspace-dialog", mode),
+  onNoticeOpen: listener => {
+    const open = (_event: Electron.IpcRendererEvent, workspace: string, mission: string) => listener(workspace, mission);
+    ipcRenderer.on("nice:notice-open", open);
+    return () => { ipcRenderer.removeListener("nice:notice-open", open); };
+  },
+  projectNotes: (handle, notes) => ipcRenderer.invoke("nice:project-notes", handle, notes),
+  advanceQueue: (mission) => ipcRenderer.invoke("nice:advance-queue", mission),
+  submitWish: (handle, generation, request, node) =>
+    ipcRenderer.invoke("nice:submit-wish", handle, generation, request, node),
+  webResult: (mission, candidate, action) => ipcRenderer.invoke("nice:web-result", mission, candidate, action),
   openWorkspace: (workspaceHandle) => ipcRenderer.invoke("nice:open-workspace", workspaceHandle),
   discoverModels: (workspaceHandle, background) => ipcRenderer.invoke("nice:discover-models", workspaceHandle, background),
   listPresets: () => ipcRenderer.invoke("nice:list-presets"),

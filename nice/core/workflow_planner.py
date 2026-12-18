@@ -704,7 +704,7 @@ def validate_generated_workflow_policy(
     3. No `gate_policy="defer"` island without a downstream `gate_policy="run"` integrator; every deliverable
        write path must have an eligible & available final reviewer (and Codex when truncated diff requires Codex).
     4. Multi-write candidate convergence: multiple `modify_code` branches must converge through an integrating
-       write node rather than fanning directly into `review(candidate_diff)` or ending split.
+       write node unless the validated competition template keeps two separate final reviews.
     5. L2/L3 delivery threshold: graphs missing full L2 gates or L3 `review(candidate_diff)` are marked
        `deliverable=False` (candidates stay `active`, never `ready_to_merge`), and rejected if `require_deliverable=True`.
     """
@@ -958,7 +958,7 @@ def validate_generated_workflow_policy(
 
     # --- Rule 4: Multi-write candidate convergence (exact candidate flow) ---
     if len(write_nodes) > 1:
-        if len(terminal_write_nodes) > 1:
+        if len(terminal_write_nodes) > 1 and parsed_graph.delivery_mode != "competition":
             violations.append(
                 WorkflowPolicyViolation(
                     code="POLICY_MULTI_WRITE_MISSING_INTEGRATOR",

@@ -1,6 +1,6 @@
 # Nice Studio v0.4.0 架构与工作流规范
 
-> 本文以 v0.4.0 桌面架构为基础，交付和运行页说明已同步至代码提交 `f75f362`。开发入口见[源码导航](../AGENTS.md)。当前项目策略的撤销何时生效，见 [Phase 4E 授权截止点](phase4e-authorization-cutoff.md)。
+> 本文说明当前源码的桌面架构。操作示例见[工作台图解](studio-guide.md)。开发入口见[源码导航](../AGENTS.md)。当前项目策略的撤销何时生效，见 [Phase 4E 授权截止点](phase4e-authorization-cutoff.md)。
 
 ---
 
@@ -46,15 +46,27 @@
 2. **受保护路径二次授权**：
    - 命中 `DEFAULT_PROTECTED_PATH_PATTERNS`（`auth/`、`security/`、`migrations/`、`payment/`、`billing/`、`crypto/` 和 `.github/`）或目标文本含高风险关键词时，强制高风险标记与人工原生确认；目标路径提取严格拒绝绝对路径与 `..` 父目录穿越。
 3. **本地或严格断网质量门禁（L2）**
-   - `gate_source` 只决定测试命令来源。新建任务时，空白命令行不计入有效命令。没有有效命令时，由 [auto_gates.py](../nice/core/auto_gates.py) 在候选上探测测试。未找到测试时最多补测一次，`tests_requested` 与代码修复计数 `l2_self_heal_round` 分开保存。代码测试失败最多修复两轮，环境故障保留候选。
+   - `gate_source` 只决定测试命令来源。新建任务时，空白命令行不计入有效命令。没有有效命令时，由 [auto_gates.py](../nice/core/auto_gates.py) 在候选上探测测试。未找到测试时最多补测一次，`tests_requested` 与代码修复计数 `l2_self_heal_round` 分开保存。代码测试失败时，自动修复次数受验收标准与剩余返工次数限制。环境故障会保留候选。
    - `QualityGateRunner` 对固定 `candidate_head_sha` 执行门禁命令，记录退出码、沙箱后端、网络隔离状态与执行后工作区洁净校验，持久化至 `quality_gates` 与 `workflow_candidate_gates`。
 4. **独立代码审查回执（L3）**：
    - 自动合并要求独立完整审阅。超出内联上限时，Codex 使用固定提交范围的只读 Git 命令并核对完整输出。其他独立审阅者逐段接收同一份完整差异，逐段计费，每次必须确认两个提交和当前段的 SHA-256。只有全部通过才会生成完整审阅回执。单提供方的部分审阅仍需人工确认。
    - 审查结果绑定 `binding_snapshot_sha256`、`gate_receipt_ids_sha256` 与双 SHA，写入 `review_receipts` 与 `workflow_candidate_reviews`。
 5. **显式 Rebase 与双 SHA CAS 原子合并（L4）**：
    - 若目标分支推进导致候选基线落后，支持显式 `rebase_workflow_candidate` 生成新版本候选并使旧门禁/审查回执失效。
-   - 新任务的 `auto_delivery` 根据工作流来源冻结。默认路线和按需生成的工作流自动返工并在条件满足时合并，自定义工作流保留人工合并。既有任务缺少此字段时沿用原规则。签署策略的严格门禁要求继续生效。
+   - 新任务优先按 `delivery_mode` 冻结交付方式。只有 `auto_merge` 请求验收后自动合并。`confirm` 等待人工确认，`candidate` 只生成候选，`competition` 要求手动选择方案并确认。未指定时，默认自动路线和按需生成的流程启用 `auto_delivery`。项目签署策略对严格门禁的要求继续生效。
    - 人工合并经由 Electron 主进程在原生弹窗前后校验 `owner_generation`、`receipt_id`、`binding_snapshot_sha256`、`reviewed_candidate_sha`、`old_target_sha`、`diff_sha256`、`gate_receipt_ids_sha256`，以双 ref / 双 SHA 原子事务落地，并对异常中断提供结果对账恢复。
+
+### 验收标准与双方案
+
+[返工规则](../nice/core/rework.py)按 `review_mode` 限制自动返工。下表为上限，实际次数还受节点配置和剩余总次数约束。选择严格验收不会自动打开严格断网，两者分别配置。
+
+| 验收标准 | 审阅打回 | 测试失败修复 | 合计上限 |
+| --- | --- | --- | --- |
+| 轻量 | 1 | 1 | 2 |
+| 标准 | 2 | 2 | 3 |
+| 严格 | 3 | 2 | 4 |
+
+双方案共用规划与方案审阅，再拆成两条实现和终审分支。每个候选各自关联测试、审阅和网页检查记录。选中方案只进入检查，合并仍须核验对应提交的证据。
 
 ### 候选审阅超时与恢复
 
@@ -82,6 +94,8 @@
 | 任务、运行代次、冻结图和各节点尝试 | `missions`、`workflow_runs`、`workflow_node_runs` |
 | 运行事件、工具审批、隔离工作区 | `mission_events`、`approvals`、`managed_worktrees` |
 | 候选提交及其门禁和审查证据 | `workflow_candidates`、`quality_gates`、`workflow_candidate_gates`、`review_receipts`、`workflow_candidate_reviews` |
+| 项目记录、任务附件和追加要求 | `project_notes`、`workflow_inputs`、`workflow_requirements` |
+| 候选的网页检查报告、提交与门禁摘要 | `workflow_web_checks` |
 | 项目策略与合并授权状态 | `project_policies`、`workflow_merge_authorizations` |
 | 用量观测、预算预留、提供方配额快照 | `node_telemetry`、`budget_reservations`、`provider_quota_snapshots` |
 

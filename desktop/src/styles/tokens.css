@@ -7,16 +7,16 @@
   /* Surfaces */
   --bg-canvas: #ffffff;
   --bg-raised: #ffffff;
-  --bg-grid: #f8f9fc;
-  --grid-dot: #dcddea;
-  --graph-edge: #999ab0;
-  --panel-border: #e1e2ea;
-  --text-detail: #515165;
+  --bg-grid: #fafafa;
+  --grid-dot: #dcdde1;
+  --graph-edge: #999aa1;
+  --panel-border: #e1e2e5;
+  --text-detail: #45464b;
   --status-idle: #b5b5c2;
-  --field-outline: #dcdbe8;
-  --bg-rail: #f6f6fa;
-  --bg-surface: #fafafd;
-  --bg-subtle: #f6f6fa;
+  --field-outline: #d8d9df;
+  --bg-rail: #f7f7f8;
+  --bg-surface: #fafafb;
+  --bg-subtle: #f7f7f8;
   --bg-hover: rgba(24, 24, 24, 0.045);
   --bg-active: rgba(24, 24, 24, 0.08);
   --bg-selected: rgba(99, 83, 215, 0.08);
@@ -27,14 +27,14 @@
   --border-strong: rgba(24, 24, 24, 0.2);
 
   /* High-Contrast Neutral Typography (DESIGN.md) */
-  --text-primary: #20202b;
-  --text-secondary: #696979;
+  --text-primary: #181818;
+  --text-secondary: #68696d;
   --text-on-accent: #ffffff;
 
   /* Brand and action colors */
-  --accent-primary: #6153d6;
-  --accent-primary-hover: #5042be;
-  --accent-primary-soft: rgba(99, 83, 215, 0.1);
+  --accent-primary: #514bb8;
+  --accent-primary-hover: #403a9f;
+  --accent-primary-soft: #5751bd12;
 
   /* Semantic Status Dots & Notices (minimal surface area only) */
   --status-ok: #067647;
@@ -97,13 +97,13 @@
 @media (prefers-color-scheme: dark) {
   :root {
     color-scheme: dark;
-    --bg-canvas: #191a22;
-    --bg-rail: #13141b;
-    --bg-surface: #21232e;
-    --bg-raised: #262834;
-    --bg-subtle: #222430;
-    --bg-grid: #15161e;
-    --grid-dot: #313342;
+    --bg-canvas: #19191b;
+    --bg-rail: #141416;
+    --bg-surface: #202023;
+    --bg-raised: #232327;
+    --bg-subtle: #242428;
+    --bg-grid: #171719;
+    --grid-dot: #313136;
     --graph-edge: #8286a2;
     --bg-hover: #ffffff0d;
     --bg-active: #ffffff1c;
@@ -111,15 +111,15 @@
     --border-hairline: #ffffff17;
     --border-control: #ffffff29;
     --border-strong: #ffffff44;
-    --panel-border: #393b4e;
-    --field-outline: #474962;
-    --text-primary: #f1f1f8;
-    --text-secondary: #adafc4;
-    --text-detail: #cccee1;
+    --panel-border: #38383e;
+    --field-outline: #424247;
+    --text-primary: #f3f3f5;
+    --text-secondary: #acadb4;
+    --text-detail: #cdced2;
     --text-on-accent: #17142e;
-    --accent-primary: #b1a4ff;
-    --accent-primary-hover: #c4bbff;
-    --accent-primary-soft: #a695ff26;
+    --accent-primary: #b4afff;
+    --accent-primary-hover: #ccc9ff;
+    --accent-primary-soft: #aba5ff1c;
     --status-idle: #686a80;
     --status-ok: #65dcb0;
     --status-ok-soft: #3ad49e1c;
@@ -153,6 +153,8 @@
 *::after {
   box-sizing: border-box;
 }
+
+*:not(html) { scrollbar-width: thin; }
 
 html,
 body,

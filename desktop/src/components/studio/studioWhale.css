@@ -1,0 +1,58 @@
+.studio-whale svg { display: block; width: 100%; }
+.nini-smile, .nini-heart { opacity: 0; }
+.studio-whale[data-happy="true"] .nini-eye { opacity: 0; }
+.studio-whale[data-happy="true"] :is(.nini-smile, .nini-heart) { opacity: 1; }
+
+/* SVG pivots are in the original 360 × 132 viewBox, independent of window size. */
+@media (prefers-reduced-motion: no-preference) {
+  .nini-eye {
+    transform-origin: 119px 55px;
+    animation: nini-blink 11s ease-in-out infinite;
+  }
+  .nini-tail {
+    transform-origin: 270px 72px;
+    animation: nini-swish 7.4s ease-in-out infinite;
+  }
+  .nini-body { transform-origin: 178px 69px; }
+  .nini-flipper { transform-origin: 167px 82px; }
+  .nini-heart { transform-origin: 83px 25px; }
+  .nini-eye, .nini-smile { transition: opacity 80ms; }
+
+  .studio-whale[data-happy="true"] .nini-body { animation: nini-nuzzle 850ms ease-in-out; }
+  .studio-whale[data-happy="true"] .nini-flipper { animation: nini-wave 700ms 90ms ease-in-out; }
+  .studio-whale[data-happy="true"] .nini-heart { animation: nini-love 1s 60ms ease-in-out both; }
+}
+
+/* A single blink, then a quick double blink several seconds later. */
+@keyframes nini-blink {
+  0%, 16%, 18%, 62%, 64%, 65.5%, 67.5%, 100% { transform: scaleY(1); }
+  16.9%, 17.2%, 62.9%, 63.2%, 66.4%, 66.7% { transform: scaleY(.07); }
+}
+
+@keyframes nini-swish {
+  0%, 39%, 61%, 100% { transform: rotate(0); }
+  44% { transform: rotate(-16deg); }
+  49% { transform: rotate(11deg); }
+  54% { transform: rotate(-8deg); }
+  58% { transform: rotate(3deg); }
+}
+
+@keyframes nini-nuzzle {
+  0%, 100% { transform: none; }
+  12% { transform: translateY(1px) rotate(-1.5deg); }
+  40% { transform: translateY(-4px) rotate(4deg); }
+  70% { transform: translateY(-1px) rotate(1.5deg); }
+}
+
+@keyframes nini-wave {
+  0%, 100% { transform: rotate(0); }
+  35% { transform: rotate(-22deg); }
+  65% { transform: rotate(4deg); }
+}
+
+@keyframes nini-love {
+  0% { opacity: 0; transform: translate(8px, 18px) scale(.25); }
+  32% { opacity: 1; transform: translateY(1px) rotate(-12deg) scale(1.1); }
+  65% { opacity: 1; transform: translate(-2px, -3px) rotate(-8deg); }
+  100% { opacity: 0; transform: translate(-4px, -11px) rotate(-5deg) scale(.75); }
+}

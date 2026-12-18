@@ -73,6 +73,7 @@ class WorkflowNodeSpec:
     rework_target_node_id: str | None = None
     max_rework_rounds: int | None = None
     position: WorkflowNodePosition = WorkflowNodePosition(x=0, y=0)
+    auto_rework: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -95,6 +96,8 @@ class WorkflowNodeSpec:
             out["gate_policy"] = self.gate_policy
         if self.pause_after_complete:
             out["pause_after_complete"] = True
+        if not self.auto_rework:
+            out["auto_rework"] = False
         if self.rework_target_node_id is not None:
             out["rework_target_node_id"] = self.rework_target_node_id
         if self.max_rework_rounds is not None:
@@ -121,10 +124,28 @@ class WorkflowGraphSnapshot:
     format_version: int
     nodes: tuple[WorkflowNodeSpec, ...]
     edges: tuple[WorkflowEdgeSpec, ...]
+    review_mode: str = "standard"
+    delivery_mode: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.delivery_mode != "competition":
+            return
+        # Both terminal reviews must have exactly one writer, with no path between writers.
+        expected = {("node_plan", "node_plan_review")}
+        roles = {"node_plan": ("plan", None), "node_plan_review": ("review", "plan")}
+        for key in ("variant_a", "variant_b"):
+            expected.update({("node_plan_review", key), (key, key + "_review")})
+            roles[key] = ("execute", "modify_code")
+            roles[key + "_review"] = ("review", "candidate_diff")
+        if ({n.node_id: (n.kind, n.execution_mode or n.review_target) for n in self.nodes} != roles
+                or {(e.source_node_id, e.target_node_id) for e in self.edges} != expected):
+            raise _invalid_graph("双方案需要共用规划和方案审阅，A、B 分别实现并单独终审。请恢复双方案模板。")
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "format_version": self.format_version,
+            **({"delivery_mode": self.delivery_mode} if self.delivery_mode else {}),
+            **({"review_mode": self.review_mode} if self.review_mode != "standard" else {}),
             "nodes": [n.to_dict() for n in self.nodes],
             "edges": [e.to_dict() for e in self.edges],
         }
@@ -152,6 +173,12 @@ def parse_and_validate_workflow_graph(raw: Any) -> WorkflowGraphSnapshot:
     if not isinstance(raw, dict):
         raise _invalid_graph("工作流对象格式无效。")
 
+    delivery = raw.get("delivery_mode")
+    if "delivery_mode" in raw and delivery not in ("auto_merge", "confirm", "candidate", "competition"):
+        raise _invalid_graph("交付方式无效。")
+    mode = raw.get("review_mode", "standard")
+    if mode not in ("light", "standard", "strict"):
+        raise _invalid_graph("验收模式无效。")
     fmt = raw.get("format_version")
     if isinstance(fmt, bool) or fmt != 2:
         raise _invalid_graph("工作流仅支持 format_version=2。")
@@ -235,6 +262,8 @@ def parse_and_validate_workflow_graph(raw: Any) -> WorkflowGraphSnapshot:
             "selected_source_node_ids" in item and item["selected_source_node_ids"] is not None
         )
         has_gate_policy = "gate_policy" in item and item["gate_policy"] is not None
+        if "auto_rework" in item and (kind != "review" or not isinstance(item["auto_rework"], bool)):
+            raise _invalid_graph("只有审阅节点可以设置自动重做开关。")
         has_rework_target = "rework_target_node_id" in item and item["rework_target_node_id"] != ""
         has_max_rework = "max_rework_rounds" in item
         raw_pause_after = item.get("pause_after_complete")
@@ -383,6 +412,7 @@ def parse_and_validate_workflow_graph(raw: Any) -> WorkflowGraphSnapshot:
             pause_after_complete=pause_after_complete,
             rework_target_node_id=rework_target_node_id,
             max_rework_rounds=max_rework_rounds,
+            auto_rework=item.get("auto_rework", True),
             position=WorkflowNodePosition(
                 x=min(4000, max(0, round(float(px)))),
                 y=min(4000, max(0, round(float(py)))),
@@ -499,6 +529,8 @@ def parse_and_validate_workflow_graph(raw: Any) -> WorkflowGraphSnapshot:
         format_version=2,
         nodes=tuple(nodes),
         edges=tuple(edges),
+        review_mode=mode,
+        delivery_mode=delivery,
     )
 
 
@@ -781,6 +813,7 @@ def apply_pause_after_plan_to_graph(
                     pause_after_complete=True,
                     rework_target_node_id=n.rework_target_node_id,
                     max_rework_rounds=n.max_rework_rounds,
+                    auto_rework=n.auto_rework,
                     position=n.position,
                 )
             )
@@ -790,4 +823,6 @@ def apply_pause_after_plan_to_graph(
         format_version=graph.format_version,
         nodes=tuple(updated_nodes),
         edges=graph.edges,
+        review_mode=graph.review_mode,
+        delivery_mode=graph.delivery_mode,
     )

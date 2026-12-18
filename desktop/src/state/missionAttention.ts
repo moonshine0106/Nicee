@@ -51,6 +51,10 @@ function pauseExplanation(reason: string | null): Explanation {
     return explain("gates", "候选尚未通过质量门禁", "缺少本次候选的有效门禁结果。", "在候选面板配置并运行门禁，通过后若仍暂停，再返回核验节点。", "重新核验会启动正式审阅，不代表任务已经完成。");
   }
   switch (reason) {
+    case "REVIEW_REASON_CONFLICT":
+      return explain("review", "打回依据不足", "审阅要求修改，但没有给出完整阻断证据。", "核对审阅意见和当前版本。", "已停止自动修改。");
+    case "REVIEW_UNVERIFIED":
+      return explain("review", "有要求尚未验证", "关键条件缺少证据。", "查看未验证项并补充检查。", "当前版本已保留。");
     case "REVIEW_TIMEOUT":
       return explain("review", "审阅超时", "自动重试后仍超时，代码和测试结果已保留。", "继续审阅，或在「候选与合并」换个模型。", "只重新运行审阅。");
     case "AUTO_GATE_ENV_UNSUPPORTED":

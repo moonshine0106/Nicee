@@ -1,24 +1,19 @@
 import { useMemo, useRef, useState } from "react";
-import { ArrowRight, ChevronDown, FolderOpen, Nodes, Play, ShieldCheck, Sliders } from "reicon-react";
-import type { ModelProvider, StageId, StageModelSelection } from "../../shared/types";
-import { firstModelForProvider, missingModel, suggestModel, modelChoices, providerChoiceLabel } from "../../shared/providerModels";
-import { MODEL_ID_RE, ACTIVE_PROVIDERS, providerLabel } from "../../shared/types";
-import { analyzeWorkflowAdvisories, isStandardFourStageGraph } from "../../shared/workflowGraph";
+import { Add, ArrowRight, ChevronDown, FolderOpen, Nodes, Play, ShieldCheck, Sliders } from "reicon-react";
+import { StudioWhale } from "./StudioWhale";
+import { ProjectNotes } from "./ProjectNotes";
+import { readWishFile } from "./wishFiles";
+import type { WishFile, StageId } from "../../shared/types";
+import { missingModel, suggestModel } from "../../shared/providerModels";
+import { providerLabel } from "../../shared/types";
+import { analyzeWorkflowAdvisories, isStandardFourStageGraph, reviewModes, reviewLimitText } from "../../shared/workflowGraph";
 import { draftTestSettings, type MissionStudioState, type ModelOption } from "../../state/missionState";
 import { NiceIcon } from "../ui/NiceIcon";
 import { NODE_KIND_ICON } from "./WorkflowCanvas";
 import { GateCommandEditor } from "./GateCommandEditor";
 import { RouteComparison } from "./RouteComparison";
 import { ROUTE_NAMES, routeReason } from "./routeLaneGuide";
-
-export const STAGE_META: Array<{ id: StageId; step: string; label: string }> = [
-  { id: "plan", step: "1", label: "需求规划" },
-  { id: "plan_review", step: "2", label: "方案审阅" },
-  { id: "implement", step: "3", label: "实现与门禁" },
-  { id: "code_review", step: "4", label: "核验与合并" },
-];
-
-const REASONING_FALLBACK = ["low", "medium", "high", "xhigh"];
+import { STAGE_META } from "./stageMeta";
 
 interface StudioComposerProps {
   baseId: string;
@@ -29,15 +24,17 @@ interface StudioComposerProps {
   phaseBRunnable: boolean;
   phaseBReason: string | null;
   onApplySuggestedModels: () => void;
-  onStageModelChange: (stageId: StageId, selection: StageModelSelection) => void;
+  onConfigureModels: (stageId: StageId) => void;
   onOpenWorkflowEditor: () => void;
   onCheckModels: () => void;
   onGoalChange: (goal: string) => void;
   onPauseAfterPlanChange: (checked: boolean) => void;
+  onReviewModeChange: (mode: MissionStudioState["activeWorkflow"]["review_mode"]) => void;
   onStrictGatesChange: (strict: boolean) => void;
   onGateCommandsChange: (commands: string[][]) => void;
   onPreviewWorkflowRoute?: () => Promise<void>;
   onGenerateWorkflowDag?: () => Promise<void>;
+  onFilesChange: (handle: string, files: WishFile[]) => void;
   onLaunchMission: () => Promise<void>;
   onBindWorkspace: (mode: "open" | "create") => Promise<void>;
 }
@@ -57,22 +54,42 @@ export function StudioComposer({
   phaseBRunnable,
   phaseBReason,
   onApplySuggestedModels,
-  onStageModelChange,
+  onConfigureModels,
   onOpenWorkflowEditor,
   onCheckModels,
   onGoalChange,
   onPauseAfterPlanChange,
+  onReviewModeChange,
   onStrictGatesChange,
   onGateCommandsChange,
   onPreviewWorkflowRoute,
   onGenerateWorkflowDag,
   onLaunchMission,
+  onFilesChange,
   onBindWorkspace,
 }: StudioComposerProps) {
-  const [customInvalidStages, setCustomInvalidStages] = useState<Partial<Record<StageId, boolean>>>({});
   const isStandardGraph = isStandardFourStageGraph(studio.activeWorkflow);
   const options = useRef<HTMLDetailsElement>(null);
   const autoRoute = studio.workflowSource === "manual" && !studio.hasCustomWorkflowConfig;
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [reading, setReading] = useState(false);
+  const [fileError, setFileError] = useState("");
+  const files = studio.attachments ?? [];
+  const handle = studio.workspace?.workspace_handle;
+  async function addFiles(incoming: FileList) {
+    if (!handle || !incoming.length || reading || isBusy) return;
+    setReading(true);
+    setFileError("");
+    try {
+      if (files.length + incoming.length > 4) throw new Error("每次最多添加 4 个附件。");
+      const next = [...files, ...await Promise.all(Array.from(incoming, readWishFile))];
+      if (next.reduce((bytes, f) => bytes + f.data.length, 0) > 640000) throw new Error("附件合计超过 480 KB，请缩小图片或减少文件。");
+      onFilesChange(handle, next);
+    } catch (e) {
+      setFileError(e instanceof Error && !(e instanceof TypeError || e instanceof DOMException) ? e.message
+        : "附件无法读取，请使用可打开的图片或 UTF-8 文本。");
+    } finally { setReading(false); }
+  }
   const commandCount = draftTestSettings(studio.gateCommands).gate_commands.length;
   const gateLabel = commandCount ? `手动测试 · ${commandCount} 条` : "自动测试";
   const revealOptions = (selector: string) => {
@@ -96,40 +113,6 @@ export function StudioComposer({
     studio.activeWorkflow.nodes.filter(n => missingModel(catalog, n.model)).map(n => ({
       node: n, suggested: suggestModel(catalog, n.model, n.kind === "review"),
     }));
-  const handleProviderChange = (stageId: StageId, provider: ModelProvider) => {
-    const firstMatch = firstModelForProvider(catalog, provider);
-    const nextModel = firstMatch?.native_model ?? "";
-    const nextReason = firstMatch?.supported_reasoning_levels[0] ?? "medium";
-    setCustomInvalidStages((prev) => ({ ...prev, [stageId]: false }));
-    onStageModelChange(stageId, {
-      provider,
-      native_model: nextModel,
-      reasoning_level: nextReason,
-      is_custom: !firstMatch,
-    });
-  };
-
-  const handleModelSelectChange = (stageId: StageId, current: StageModelSelection, value: string) => {
-    if (value === "__custom__") {
-      onStageModelChange(stageId, {
-        ...current,
-        native_model: current.is_custom ? current.native_model : "",
-        is_custom: true,
-      });
-      return;
-    }
-    const entry = catalog.find((item) => item.provider === current.provider && item.native_model === value);
-    const levels = entry?.supported_reasoning_levels ?? REASONING_FALLBACK;
-    const reasoning = levels.includes(current.reasoning_level) ? current.reasoning_level : levels[0];
-    setCustomInvalidStages((prev) => ({ ...prev, [stageId]: false }));
-    onStageModelChange(stageId, {
-      ...current,
-      native_model: value,
-      reasoning_level: reasoning,
-      is_custom: false,
-    });
-  };
-
   return (
     <section className="studio-launch-bar" aria-label="任务配置">
       {studio.workspace && studio.workspace.warnings.length > 0 && (
@@ -149,13 +132,15 @@ export function StudioComposer({
       )}
 
       <header className="launch-heading">
-        <div className="studio-emblem" aria-hidden="true">
-          <span className="orbit orbit-a" /><span className="orbit orbit-b" />
-          <span className="nice-mark" />
-        </div>
         <h1>今天想实现什么？</h1>
+        <StudioWhale />
       </header>
-      <div className="goal-composer">
+      <div className="goal-composer" onDragOver={e => e.preventDefault()} onDrop={e => {
+        e.preventDefault();
+        void addFiles(e.dataTransfer.files);
+      }} onPaste={e => {
+        if (e.clipboardData.files.length) { e.preventDefault(); void addFiles(e.clipboardData.files); }
+      }}>
         <label htmlFor={`${baseId}-goal`} className="visually-hidden">
           任务目标
         </label>
@@ -163,18 +148,38 @@ export function StudioComposer({
           id={`${baseId}-goal`}
           className="goal-textarea"
           rows={2}
-          placeholder="描述你的任务，让多个 AI 协作完成…"
+          placeholder={handle ? "描述任务，或拖入截图和文本文件…" : "写下想法，选择仓库后开始协作…"}
           value={studio.goal}
           onChange={(e) => onGoalChange(e.target.value)}
           onKeyDown={(e) => {
-            if (!e.nativeEvent.isComposing && (e.ctrlKey || e.metaKey) && e.key === "Enter" && canLaunch) {
+            if (!e.nativeEvent.isComposing && (e.ctrlKey || e.metaKey) && e.key === "Enter" && !reading && canLaunch) {
               e.preventDefault();
               void onLaunchMission();
             }
           }}
         />
+        {files.length > 0 && <div className="wish-files">
+          {files.map((file, i) => <button type="button" key={i} className="btn-secondary"
+            title={"移除 " + file.name} disabled={isBusy || reading}
+            onClick={() => onFilesChange(handle!, files.filter((_, j) => i !== j))}>
+            {file.mime.startsWith("image/") && <img src={"data:" + file.mime + ";base64," + file.data} alt="" />}
+            {file.name} ×
+          </button>)}
+          <span className="text-muted">附件将交给读取节点，后续节点复用摘要。</span>
+        </div>}
+        {fileError && <p role="alert" className="text-err">{fileError}</p>}
         <div className="goal-composer-bar">
           <div className="goal-composer-actions">
+            {handle && <>
+              <input type="file" hidden multiple ref={fileInput} onChange={e => {
+                if (e.target.files) void addFiles(e.target.files);
+                e.target.value = "";
+              }} />
+              <button type="button" disabled={reading || isBusy} className="composer-tool"
+                title="粘贴截图或拖入图片、UTF-8 文本" onClick={() => fileInput.current?.click()}>
+                <NiceIcon icon={Add} />{reading ? "读取中…" : "附件"}
+              </button>
+            </>}
             <button type="button" className="composer-tool" onClick={onOpenWorkflowEditor}>
               <NiceIcon icon={Nodes} />
               {autoRoute ? "自动编排" : "编辑工作流"}
@@ -186,7 +191,7 @@ export function StudioComposer({
             </button>
           </div>
           {studio.workspace ? (
-            <button type="button" className="btn-primary-pill" disabled={!canLaunch && studio.busyAction !== "wait_for_models"}
+            <button type="button" className="btn-primary-pill" disabled={reading || (!canLaunch && studio.busyAction !== "wait_for_models")}
               title="Ctrl / ⌘ + Enter" onClick={() => void onLaunchMission()}>
               <NiceIcon icon={Play} />
               {studio.busyAction === "wait_for_models" ? "取消等待" : studio.workspace.discovery_pending
@@ -203,10 +208,17 @@ export function StudioComposer({
       <div className="draft-flow">
         <div className="draft-flow-head">
           <h2>{autoRoute ? "默认协作流程" : "协作流程"}</h2>
-          <button type="button" className="btn-inline-link" onClick={onOpenWorkflowEditor}>
-            编辑画布<NiceIcon icon={ArrowRight} />
-          </button>
+          <div className="draft-flow-actions">
+            {isStandardGraph && <button type="button" className="btn-inline-link" aria-haspopup="dialog"
+              onClick={() => onConfigureModels("plan")}>配置模型</button>}
+            <button type="button" className="btn-inline-link" onClick={onOpenWorkflowEditor}>
+              编辑画布<NiceIcon icon={ArrowRight} />
+            </button>
+          </div>
         </div>
+        {!autoRoute && studio.activeWorkflow.delivery_mode === "competition" && (
+          <p className="text-muted">双方案竞选 · 预计 6 次模型调用，返工另计。两个版本分别测试、终审，由你选择一个合并。</p>
+        )}
         {isStandardGraph ? (
           <div className="draft-stages">
             {STAGE_META.map(({ id, label }) => {
@@ -214,7 +226,7 @@ export function StudioComposer({
               return (
                 <button key={id} className="draft-stage" type="button" data-kind={node.kind}
                   title={`配置 ${node.title} · ${node.model.native_model}`}
-                  onClick={() => revealOptions(`select[id$="-${id}-model"]`)}>
+                  aria-haspopup="dialog" onClick={() => onConfigureModels(id)}>
                   <NiceIcon icon={NODE_KIND_ICON[node.kind]} />
                   <span><strong>{node.title || label}</strong><small>{node.model.native_model || "选择模型"}</small></span>
                 </button>
@@ -279,264 +291,178 @@ export function StudioComposer({
         {replacements.some(r => r.suggested) && <button type="button" className="btn-inline-link"
           onClick={onApplySuggestedModels}>替换当前草稿中的缺失模型</button>}
       </div>}
-      {/* Progressive-Disclosure Advanced Options: Models, Workflow, and Manual Quality Gates */}
-      <details className="gate-disclosure" ref={options} onToggle={e => { if (e.currentTarget.open) onCheckModels(); }}>
-        <summary className="gate-summary">
-          <NiceIcon icon={Sliders} />
-          <span>高级选项</span>
-          <NiceIcon icon={ChevronDown} />
-          {(commandCount > 0 || studio.hasCustomWorkflowConfig || studio.pauseAfterPlanApproved) && (
-            <span className="text-muted tabular-nums">
-              ({[
-                studio.pauseAfterPlanApproved ? "方案确认" : "",
-                studio.hasCustomWorkflowConfig ? "已自定义流程" : "",
-                commandCount ? gateLabel : "",
-              ].filter(Boolean).join(" · ")})
-            </span>
-          )}
-        </summary>
+      <div className="launch-options">
+        {handle && <ProjectNotes key={handle} handle={handle} />}
+        <details className="gate-disclosure" ref={options} onToggle={e => {
+          if (!e.currentTarget.open) return;
+          onCheckModels();
+          if (!e.currentTarget.querySelector(".advanced-options-panel:focus-within")) {
+            e.currentTarget.scrollIntoView({ block: "nearest" });
+          }
+        }}>
+          <summary className="gate-summary">
+            <NiceIcon icon={Sliders} />
+            <span>高级选项</span>
+            <NiceIcon icon={ChevronDown} />
+            {(commandCount > 0 || studio.hasCustomWorkflowConfig || studio.pauseAfterPlanApproved) && (
+              <span className="text-muted tabular-nums">
+                ({[
+                  studio.pauseAfterPlanApproved ? "方案确认" : "",
+                  studio.hasCustomWorkflowConfig ? "已自定义流程" : "",
+                  commandCount ? gateLabel : "",
+                ].filter(Boolean).join(" · ")})
+              </span>
+            )}
+          </summary>
 
-        <div className="advanced-options-panel">
-          <div className="goal-composer-bar">
-            <label htmlFor={`${baseId}-pause-plan`} className="checkbox-inline">
-              <input
-                id={`${baseId}-pause-plan`}
-                type="checkbox"
-                checked={studio.pauseAfterPlanApproved}
-                onChange={(e) => onPauseAfterPlanChange(e.target.checked)}
-              />
-              <span>方案通过后暂停确认</span>
-            </label>
+          <div className="advanced-options-panel">
+            {!autoRoute && studio.activeWorkflow.delivery_mode && <p className="text-muted">
+              交付方式 · {({ auto_merge: "测试和独立审阅通过后自动合并", confirm: "审阅后确认合并", candidate: "仅生成候选", competition: "双方案 · 手动选一个合并" })[studio.activeWorkflow.delivery_mode]}
+            </p>}
+            <div className="goal-composer-bar">
+              <label htmlFor={baseId + "-review-mode"}>验收标准</label>
+              <select className="nice-select" id={baseId + "-review-mode"} disabled={isBusy}
+                value={studio.activeWorkflow.review_mode ?? "standard"}
+                onChange={e => onReviewModeChange(e.target.value as keyof typeof reviewModes)}>
+                {Object.entries(reviewModes).map(([key, value]) => <option key={key} value={key}>{value.title}</option>)}
+              </select>
+              <span className="text-muted">{reviewLimitText(studio.activeWorkflow,
+                autoRoute ? "auto" : studio.workflowSource === "manual" ? "custom" : "preview")}</span>
+            </div>
+            <div className="goal-composer-bar">
+              <label htmlFor={`${baseId}-pause-plan`} className="checkbox-inline">
+                <input
+                  id={`${baseId}-pause-plan`}
+                  type="checkbox"
+                  checked={studio.pauseAfterPlanApproved}
+                  onChange={(e) => onPauseAfterPlanChange(e.target.checked)}
+                />
+                <span>方案通过后暂停确认</span>
+              </label>
 
-            <div className="goal-composer-actions">
-              {onPreviewWorkflowRoute && (
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  disabled={isBusy || studio.workspace === null || studio.workspace.discovery_pending || studio.goal.trim().length === 0}
-                  onClick={() => void onPreviewWorkflowRoute()}
-                >
+              <div className="goal-composer-actions">
+                {onPreviewWorkflowRoute && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    disabled={isBusy || studio.workspace === null || studio.workspace.discovery_pending || studio.goal.trim().length === 0}
+                    onClick={() => void onPreviewWorkflowRoute()}
+                  >
+                    <NiceIcon icon={Sliders} />
+                    <span>{studio.busyAction === "preview_route" ? "匹配中…" : "智能匹配模板"}</span>
+                  </button>
+                )}
+                <button type="button" className="btn-ghost" onClick={onOpenWorkflowEditor}>
                   <NiceIcon icon={Sliders} />
-                  <span>{studio.busyAction === "preview_route" ? "匹配中…" : "智能匹配模板"}</span>
+                  <span>编辑画布</span>
                 </button>
-              )}
-              <button type="button" className="btn-ghost" onClick={onOpenWorkflowEditor}>
+              </div>
+            </div>
+
+        {isStandardGraph ? (
+          <>
+            <button type="button" className="btn-inline-link model-settings-link"
+              aria-haspopup="dialog" onClick={() => onConfigureModels("plan")}>
+              配置各阶段模型<NiceIcon icon={ArrowRight} />
+            </button>
+            {fourStageDeferredGates && (
+              <p className="wf-field-hint">
+                当前四阶段流程已开启「暂缓门禁」：实现提交候选时暂不跑全局门禁，需在运行视图的「候选与合并」标签页补跑门禁后才可完成正式审阅与双 SHA 合并。
+              </p>
+            )}
+            {workflowAdvisories.length > 0 && (
+              <div className="wf-preview-advisories">
+                {workflowAdvisories.map((adv, idx) => (
+                  <div className="warning-banner" role="status" key={`${adv.code}-${idx}`}>
+                    <strong>{adv.title}</strong>：{adv.message}
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
+        ) : (
+          <div className="workflow-preview-strip">
+            <div className="workflow-preview-head">
+              <span className="sidebar-heading">
+                自定义工作流（{studio.activeWorkflow.nodes.length} 节点 · {studio.activeWorkflow.edges.length} 连线）
+              </span>
+              <button type="button" className="btn-inline-link" onClick={onOpenWorkflowEditor}>
                 <NiceIcon icon={Sliders} />
                 <span>编辑画布</span>
               </button>
             </div>
-          </div>
-
-      {/* Frameless 4-Stage Model Row (standard linear template) OR Custom DAG Summary Strip */}
-      {isStandardGraph ? (
-        <div className="stage-selectors-container">
-          <div className="stage-selectors-grid">
-          {STAGE_META.map(({ id, step, label }) => {
-            const sel = studio.stageModels[id];
-            const providerCatalog = modelChoices(catalog, sel);
-            const matchedEntry = providerCatalog.find((entry) => entry.native_model === sel.native_model);
-            const reasoningOptions = matchedEntry?.supported_reasoning_levels ?? REASONING_FALLBACK;
-            const isCustom = Boolean(sel.is_custom) || (sel.native_model !== "" && !matchedEntry);
-            const customErrorId = `${baseId}-${id}-err`;
-            const isCustomInvalid = Boolean(customInvalidStages[id]);
-
-            return (
-              <div className="stage-column" key={id}>
-                <div className="stage-column-head">
-                  <span className="stage-step-num tabular-nums">{step}</span>
-                  <span className="stage-step-label">{label}</span>
-                  {id === "implement" && fourStageDeferredGates && (
-                    <span className="stage-tag-quiet">暂缓门禁</span>
-                  )}
-                </div>
-
-                <div className="stage-fields">
-                  <div className="field-pair">
-                    <label htmlFor={`${baseId}-${id}-provider`} className="visually-hidden">
-                      {label} Provider
-                    </label>
-                    <select
-                      id={`${baseId}-${id}-provider`}
-                      className="nice-select"
-                      value={sel.provider}
-                      disabled={studio.workspace?.discovery_pending || studio.modelPreview?.discovery_pending}
-                      onFocus={onCheckModels}
-                      onChange={(e) => handleProviderChange(id, e.target.value as ModelProvider)}
-                    >
-                      {ACTIVE_PROVIDERS.map(p => <option key={p} value={p}>{providerChoiceLabel(catalog, p)}</option>)}
-                    </select>
-
-                    <label htmlFor={`${baseId}-${id}-reasoning`} className="visually-hidden">
-                      {label} 推理强度
-                    </label>
-                    <select
-                      id={`${baseId}-${id}-reasoning`}
-                      className="nice-select"
-                      value={sel.reasoning_level}
-                      onChange={(e) => onStageModelChange(id, { ...sel, reasoning_level: e.target.value })}
-                    >
-                      {reasoningOptions.map((lvl) => (
-                        <option key={lvl} value={lvl}>
-                          {lvl}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <label htmlFor={`${baseId}-${id}-model`} className="visually-hidden">
-                    {label} 模型
-                  </label>
-                  <select
-                    id={`${baseId}-${id}-model`}
-                    className="nice-select"
-                    value={isCustom ? "__custom__" : sel.native_model}
-                    onChange={(e) => handleModelSelectChange(id, sel, e.target.value)}
-                  >
-                    {providerCatalog.map((entry) => (
-                      <option key={entry.native_model} value={entry.native_model} disabled={!entry.available}>
-                        {entry.label}
-                      </option>
-                    ))}
-                    <option value="__custom__">自定义模型…</option>
-                  </select>
-
-                  {isCustom && (
-                    <div className="custom-model-field">
-                      <label htmlFor={`${baseId}-${id}-custom`} className="visually-hidden">
-                        自定义模型 ID
-                      </label>
-                      <input
-                        id={`${baseId}-${id}-custom`}
-                        type="text"
-                        required
-                        pattern="^[A-Za-z0-9._:/-]{1,80}$"
-                        spellCheck={false}
-                        autoCorrect="off"
-                        autoCapitalize="off"
-                        placeholder="模型 ID"
-                        className="nice-input mono"
-                        value={sel.native_model}
-                        aria-invalid={isCustomInvalid ? "true" : "false"}
-                        aria-describedby={isCustomInvalid ? customErrorId : undefined}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          onStageModelChange(id, { ...sel, native_model: val, is_custom: true });
-                          if (isCustomInvalid && MODEL_ID_RE.test(val)) {
-                            setCustomInvalidStages((prev) => ({ ...prev, [id]: false }));
-                          }
-                        }}
-                        onBlur={(e) => {
-                          const invalid = e.currentTarget.matches(":user-invalid") || !MODEL_ID_RE.test(sel.native_model);
-                          setCustomInvalidStages((prev) => ({ ...prev, [id]: invalid }));
-                        }}
-                      />
-                      <span id={customErrorId} className="field-error-text" hidden={!isCustomInvalid}>
-                        仅允许 1-80 位字母、数字或 . _ : / -
-                      </span>
+            {studio.activeWorkflow.nodes.length === 0 ? (
+              <p className="text-muted">当前为空白画布，请先编辑工作流并添加至少一个节点</p>
+            ) : (
+              <div className="workflow-preview-nodes">
+                {studio.activeWorkflow.nodes.map((node) => {
+                  const KindIcon = NODE_KIND_ICON[node.kind];
+                  return (
+                    <div className="workflow-preview-node" key={node.node_id}>
+                      <NiceIcon icon={KindIcon} className="icon-muted" />
+                      <span className="workflow-preview-title">{node.title}</span>
+                      <span className="mono text-muted">{node.model.native_model}</span>
+                      {node.kind === "execute" && node.execution_mode === "modify_code" && node.gate_policy === "defer" && (
+                        <span className="wf-node-badge-defer">暂缓门禁</span>
+                      )}
                     </div>
-                  )}
-                </div>
+                  );
+                })}
               </div>
-            );
-          })}
-          </div>
-          {fourStageDeferredGates && (
-            <p className="wf-field-hint">
-              当前四阶段流程已开启「暂缓门禁」：实现提交候选时暂不跑全局门禁，需在运行视图的「候选与合并」标签页补跑门禁后才可完成正式审阅与双 SHA 合并。
-            </p>
-          )}
-          {workflowAdvisories.length > 0 && (
-            <div className="wf-preview-advisories">
-              {workflowAdvisories.map((adv, idx) => (
-                <div className="warning-banner" role="status" key={`${adv.code}-${idx}`}>
-                  <strong>{adv.title}</strong>：{adv.message}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      ) : (
-        <div className="workflow-preview-strip">
-          <div className="workflow-preview-head">
-            <span className="sidebar-heading">
-              自定义工作流（{studio.activeWorkflow.nodes.length} 节点 · {studio.activeWorkflow.edges.length} 连线）
-            </span>
-            <button type="button" className="btn-inline-link" onClick={onOpenWorkflowEditor}>
-              <NiceIcon icon={Sliders} />
-              <span>编辑画布</span>
-            </button>
-          </div>
-          {studio.activeWorkflow.nodes.length === 0 ? (
-            <p className="text-muted">当前为空白画布，请先编辑工作流并添加至少一个节点</p>
-          ) : (
-            <div className="workflow-preview-nodes">
-              {studio.activeWorkflow.nodes.map((node) => {
-                const KindIcon = NODE_KIND_ICON[node.kind];
-                return (
-                  <div className="workflow-preview-node" key={node.node_id}>
-                    <NiceIcon icon={KindIcon} className="icon-muted" />
-                    <span className="workflow-preview-title">{node.title}</span>
-                    <span className="mono text-muted">{node.model.native_model}</span>
-                    {node.kind === "execute" && node.execution_mode === "modify_code" && node.gate_policy === "defer" && (
-                      <span className="wf-node-badge-defer">暂缓门禁</span>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-          {workflowAdvisories.length > 0 && (
-            <div className="wf-preview-advisories">
-              {workflowAdvisories.map((adv, idx) => (
-                <div className="warning-banner" role="status" key={`${adv.code}-${idx}`}>
-                  <strong>{adv.title}</strong>：{adv.message}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-        </div>
-
-        <div className="gate-body">
-          <GateCommandEditor
-            baseId={baseId}
-            commands={studio.gateCommands}
-            onChange={onGateCommandsChange}
-            disabled={isBusy}
-            toolbar={
-              <>
-                <strong>{gateLabel}</strong>
-                {studio.gateCommands.length > 0 && (
-                  <button type="button" className="btn-inline-link" disabled={isBusy}
-                    onClick={() => onGateCommandsChange([])}>
-                    恢复自动测试
-                  </button>
-                )}
-                <label className="checkbox-inline" title="本地模式使用候选工作树，测试仍以当前用户权限运行，可以联网。">
-                  <input type="checkbox" checked={studio.gateMode === "strict_offline"} disabled={isBusy}
-                    onChange={(e) => onStrictGatesChange(e.target.checked)} />
-                  <span>严格断网门禁</span>
-                </label>
-              </>
-            }
-          >
-            <p className="wf-field-hint">
-              {commandCount
-                ? "本次只运行你指定的测试命令。恢复自动测试会清空下方命令。"
-                : "无需填写命令。代码写好后，Nice 会自动查找并运行测试。找不到测试时，会让执行模型补写一次。"}
-            </p>
-
-            {studio.gateMode === "strict_offline" && studio.workspace?.gate_environment?.strict_offline_ready === false && (
-              <p role="status" className="text-warn">
-                {studio.workspace.gate_environment.strict_offline_network_policy === "unverified_firewall_disabled"
-                  ? "严格门禁未就绪：当前网络的防火墙未启用。"
-                  : studio.workspace.gate_environment.strict_offline_reason || "严格断网门禁环境未就绪。"}
-              </p>
             )}
-          </GateCommandEditor>
-        </div>
-      </details>
+            {workflowAdvisories.length > 0 && (
+              <div className="wf-preview-advisories">
+                {workflowAdvisories.map((adv, idx) => (
+                  <div className="warning-banner" role="status" key={`${adv.code}-${idx}`}>
+                    <strong>{adv.title}</strong>：{adv.message}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+          </div>
+
+          <div className="gate-body">
+            <GateCommandEditor
+              baseId={baseId}
+              commands={studio.gateCommands}
+              onChange={onGateCommandsChange}
+              disabled={isBusy}
+              toolbar={
+                <>
+                  <strong>{gateLabel}</strong>
+                  {studio.gateCommands.length > 0 && (
+                    <button type="button" className="btn-inline-link" disabled={isBusy}
+                      onClick={() => onGateCommandsChange([])}>
+                      恢复自动测试
+                    </button>
+                  )}
+                  <label className="checkbox-inline" title="本地模式使用候选工作树，测试仍以当前用户权限运行，可以联网。">
+                    <input type="checkbox" checked={studio.gateMode === "strict_offline"} disabled={isBusy}
+                      onChange={(e) => onStrictGatesChange(e.target.checked)} />
+                    <span>严格断网门禁</span>
+                  </label>
+                </>
+              }
+            >
+              <p className="wf-field-hint">
+                {commandCount
+                  ? "本次只运行你指定的测试命令。恢复自动测试会清空下方命令。"
+                  : "无需填写命令。代码写好后，Nice 会自动查找并运行测试。找不到测试时，会让执行模型补写一次。"}
+              </p>
+
+              {studio.gateMode === "strict_offline" && studio.workspace?.gate_environment?.strict_offline_ready === false && (
+                <p role="status" className="text-warn">
+                  {studio.workspace.gate_environment.strict_offline_network_policy === "unverified_firewall_disabled"
+                    ? "严格门禁未就绪：当前网络的防火墙未启用。"
+                    : studio.workspace.gate_environment.strict_offline_reason || "严格断网门禁环境未就绪。"}
+                </p>
+              )}
+            </GateCommandEditor>
+          </div>
+        </details>
+      </div>
     </section>
   );
 }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
 from pathlib import Path
@@ -159,6 +160,140 @@ class TestWorkflowDagScheduler(unittest.TestCase):
         )
         self.assertEqual(compute_topological_order(valid), ["p", "r1", "s"])
         self.assertEqual(compute_downstream_nodes(valid, "p"), ["r1", "s"])
+
+    def test_project_context_reader_summary_and_isolation(self):
+        from nice.core.project_context import project_notes
+        graph = {"format_version": 2, "nodes": [
+            _node("p", "plan", "规划"),
+            _node("parallel", "execute", "并行", execution_mode="answer"),
+            _node("x", "execute", "回答", provider="codex", native_model="gpt-6.2-sol", execution_mode="answer"),
+        ], "edges": [{"edge_id": "e", "source_node_id": "p", "target_node_id": "x"}]}
+        files = [{"name": "说明.txt", "mime": "text/plain", "data": base64.b64encode("附件原文".encode()).decode()},
+                 {"name": "截图.png", "mime": "image/png",
+                  "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}]
+        self.store.project_notes(self.repo / ".git", project_notes({"preferences": "原来用浅色"}))
+        self.assertFalse(self.store.project_notes(self.root / "another" / ".git"))
+        sched = WorkflowDagScheduler(store=self.store)
+        args = dict(repo_root=self.repo, title="输入", prompt="这次用深色", workflow=graph, serial=True)
+        with self.assertRaises(MissionError) as error:
+            sched.create_workflow_mission(**args, attachments=[dict(files[0], data="?!")])
+        self.assertEqual(error.exception.code, "INVALID_ATTACHMENT")
+        mission, run = sched.create_workflow_mission(**args, attachments=files)
+        self.assertNotIn(files[1]["data"], run.snapshot_json)
+        self.assertNotIn("附件原文", run.snapshot_json)
+        seen = {}
+
+        async def execute(m, node, sources, cwd):
+            seen[node.node_id] = m.goal
+            return WorkflowNodeExecutionResult(output_text='{"attachment_summary":"深色菜单"}',
+                                               output_json={"summary": "普通摘要"})
+
+        result = asyncio.run(sched.run_workflow(mission.mission_id, node_executor=execute))
+        self.assertEqual(result.status, "completed")
+        self.assertIn("附件原文", seen["p"])
+        self.assertIn("截图.png", seen["p"])
+        self.assertIn("原来用浅色", seen["x"])
+        self.assertIn("本次用户要求优先", seen["x"])
+        self.assertIn("这次用深色", seen["x"])
+        self.assertIn("深色菜单", seen["x"])
+        self.assertIn("深色菜单", seen["parallel"])
+        self.assertNotIn("附件原文", seen["parallel"])
+        self.assertNotIn("附件原文", seen["x"])
+        self.assertEqual(self.store.get_mission(mission.mission_id).goal, "这次用深色")
+
+    def test_project_context_unreadable_stops_reader(self):
+        sched = WorkflowDagScheduler(store=self.store)
+        files = [{"name": "图.jpg", "mime": "image/jpeg", "data": "/9j/AA=="}]
+        graph = {"format_version": 2, "nodes": [_node("p", "plan", "规划")], "edges": []}
+        args = dict(repo_root=self.repo, title="输入", prompt="根据图片回答", attachments=files)
+        with self.assertRaises(MissionError) as error:
+            sched.create_workflow_mission(**args, workflow=dict(graph, nodes=[_node("s", "summarize", "总结")]))
+        self.assertEqual(error.exception.code, "ATTACHMENT_UNREADABLE")
+        mission, _ = sched.create_workflow_mission(**args, workflow=graph)
+
+        async def unreadable(*_):
+            return WorkflowNodeExecutionResult(output_text="ATTACHMENT_UNREADABLE", output_json={})
+
+        result = asyncio.run(sched.run_workflow(mission.mission_id, node_executor=unreadable))
+        self.assertNotEqual(result.status, "completed")
+        self.assertEqual(self.store.list_latest_workflow_node_runs(mission.mission_id)[0].error_code,
+                         "ATTACHMENT_UNREADABLE")
+
+    def test_queue_waits_for_candidate_operations_before_reading_branch(self):
+        from unittest.mock import Mock
+        from nice.desktop_workflow_worker import WorkflowWorkerServer
+
+        worker, store, pending = Mock(), Mock(), Mock()
+        worker._require_bound.return_value = store, Mock()
+        worker._mission_tasks = {}
+        worker._candidate_tasks = {"parent": {pending}}
+        pending.done.return_value = False
+        store.queue_front.return_value = "next"
+        store.dependency.return_value = {"mission_id": "parent", "status": "completed"}
+        WorkflowWorkerServer._advance_queue(worker)
+        with self.assertRaises(MissionError) as error:
+            WorkflowWorkerServer._advance_queue(worker, "next")
+        self.assertEqual(error.exception.code, "QUEUE_BUSY")
+        store.get_mission.assert_not_called()
+        store.claim_queued.assert_not_called()
+
+    def test_project_queue_worker_claims_new_tip_and_requires_decision_on_failure(self):
+        graph = {"format_version": 2, "nodes": [_node("p", "plan", "规划")], "edges": []}
+        sched = WorkflowDagScheduler(store=self.store)
+        first, _ = sched.create_workflow_mission(repo_root=self.repo, title="前置", prompt="准备",
+                                                 workflow=graph, serial=True, mock_mode=True)
+        proc, rpc = self._spawn_worker_rpc(self.db_path)
+        bound = {"repo_path": str(self.repo), "workspace_handle": "ws"}
+        params = dict(bound, workflow=graph, gate_commands=[], mock_mode=True)
+
+        def call(method, **data):
+            response, _ = rpc(15, method, data)
+            self.assertTrue(response["ok"], response.get("error"))
+            return response["result"]
+
+        def wait_completed(mid):
+            for _ in range(120):
+                status = self.store.get_workflow_run(mid).status
+                if status == "completed":
+                    return
+                if status == "failed":
+                    break
+                time.sleep(.1)
+            self.fail(str(call("get_mission_detail", mission_id=mid)["workflow_run"]["nodes"])[:1800])
+
+        try:
+            call("bind_workspace", **bound)
+            second = call("start_mission", **params, goal="第二个", attachments=[
+                {"name": "说明.txt", "mime": "text/plain", "data": "cHJpdmF0ZQ=="}])
+            mid = second["summary"]["mission_id"]
+            self.assertEqual(second["summary"]["status"], "queued")
+            self.assertEqual(second["workflow_run"]["dependency"]["mission_id"], first.mission_id)
+            self.assertFalse(self.store.get_mission(mid).base_commit_sha)
+            third = call("start_mission", **params, goal="第三个")
+            last = third["summary"]["mission_id"]
+            self.assertEqual(third["workflow_run"]["dependency"]["mission_id"], mid)
+            call("project_notes", **bound, notes={"tests": "本地测试"})
+            self.assertFalse(rpc(16, "project_notes", dict(bound, workspace_handle="old", notes={}))[0]["ok"])
+            self.assertEqual(call("project_notes", **bound)["notes"]["tests"], "本地测试")
+            _git(self.repo, "commit", "--allow-empty", "-m", "delivery")
+            sha = _git(self.repo, "rev-parse", "HEAD")
+            self.store.update_workflow_run_status(first.mission_id, "failed")
+            time.sleep(1.25)
+            self.assertEqual(self.store.dependency(mid)["status"], "failed")
+            self.assertFalse(rpc(17, "advance_queue", dict(bound, mission_id=last))[0]["ok"])
+            call("advance_queue", **bound, mission_id=mid)
+            wait_completed(mid)
+            wait_completed(last)
+            result = call("get_mission_detail", mission_id=mid)
+            self.assertNotIn("private", json.dumps(result))
+            self.assertIn("summary", result["workflow_run"]["inputs"])
+            for task in (mid, last):
+                self.assertEqual(self.store.get_mission(task).base_commit_sha, sha)
+                snap = json.loads(self.store.get_workflow_run(task).snapshot_json)
+                self.assertEqual(snap["project_notes"]["tests"], "本地测试")
+                self.assertEqual(snap["base_commit_sha"], sha)
+        finally:
+            self._close_worker(proc, rpc)
 
     def test_single_node_execute_answer_completes_and_persists(self) -> None:
         graph = {

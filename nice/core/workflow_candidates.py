@@ -33,6 +33,9 @@ from nice.config import (
 )
 from nice.core.approval import _matches_protected_pattern, _strip_dot_slash
 from nice.core.budget import PAUSE_REASON_QUOTA_EXHAUSTED, BudgetManager, make_budget_scope_key
+from nice.core.rework import review_instructions
+from nice.core.workflow_changes import exhausted_quota
+from nice.core.web_preview import WebPreviews, needs_check, web_evidence
 from nice.core.workflow_policy import (
     _classify_mission_risk_and_protected,
     _find_undeclared_protected_touches,
@@ -162,6 +165,8 @@ def is_workflow_run_policy_deliverable(wf_run: WorkflowRunRecord) -> bool:
         snap = {}
     if not isinstance(snap, dict):
         snap = {}
+    if snap.get("workflow", {}).get("delivery_mode") == "candidate":
+        return False
     if not parse_gate_commands_from_run(wf_run):
         return False
 
@@ -475,9 +480,9 @@ def register_committed_candidate(
         status="active",
     )
     if supersedes_candidate_id:
-        store.create_superseding_workflow_candidate(supersedes_candidate_id, rec)
+        rec = store.create_superseding_workflow_candidate(supersedes_candidate_id, rec)
     else:
-        store.create_workflow_candidate(rec)
+        rec = store.create_workflow_candidate(rec)
     return rec, analysis
 
 
@@ -927,6 +932,7 @@ async def run_candidate_gates(
     candidate: WorkflowCandidateRecord,
     *,
     gate_runner: QualityGateRunner,
+    web_previews: WebPreviews | None = None,
     require_sandboxed_gates: bool = True,
     expected_repo_root: Path | str | None = None,
     managed_worktree_root: Path | str | None = None,
@@ -1055,6 +1061,17 @@ async def run_candidate_gates(
     gate_ids_sha = hashlib.sha256(
         json.dumps([g.gate_evidence_id for g in recorded], separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+    if all_passed and needs_check(wf_run, candidate):
+        report = store.web_check(candidate, gate_ids_sha)
+        if report.get("status") not in ("passed", "skip"):
+            try:
+                if not web_previews or not expected_repo_root:
+                    raise MissionError("WEB_CHECK_UNAVAILABLE", "当前环境无法运行网页验收。")
+                report = await web_previews.check(store, candidate, Path(expected_repo_root))
+            except (TimeoutError, OSError, MissionError, ValueError) as exc:
+                report = {"status": "unknown", "errors": [scrub_secret_text(str(exc) or "网页验收超时", max_len=300)]}
+            store.record_web_check(candidate, gate_ids_sha, report)
+        all_passed = report["status"] in ("passed", "skip")
     return all_passed, recorded, gate_ids_sha
 
 
@@ -1180,6 +1197,9 @@ def verify_candidate_l2_evidence(
     force_strict: bool = False,
 ) -> tuple[list[WorkflowCandidateGateRecord], str]:
     """Fail-closed check ensuring every frozen gate has passing valid L2 evidence for this candidate."""
+    if any(r["node_id"] == candidate.node_id and r["attempt_no"] > candidate.attempt_no
+           for r in store.workflow_requirements(wf_run.mission_id)):
+        raise MissionError("REQUIREMENT_PENDING", "该版本尚未包含用户追加要求，请等待新版本。")
     mode = "strict_offline" if force_strict else resolve_workflow_gate_mode(wf_run)
     expected_gates = parse_gate_commands_from_run(wf_run)
     if not expected_gates:
@@ -1239,6 +1259,10 @@ def verify_candidate_l2_evidence(
     gate_receipt_ids_sha256 = hashlib.sha256(
         json.dumps([g.gate_evidence_id for g in ordered], separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+    if needs_check(wf_run, candidate):
+        web = store.web_check(candidate, gate_receipt_ids_sha256)
+        if web.get("status") not in ("passed", "skip"):
+            raise MissionError("L2_GATE_EVIDENCE_INVALID", "当前候选尚未通过网页验收。")
     return ordered, gate_receipt_ids_sha256
 
 
@@ -1391,6 +1415,21 @@ async def run_candidate_review(
     )
 
     first_attempt = len(store.list_workflow_candidate_reviews(cand.candidate_id)) + 1
+
+    mode = json.loads(wf_run.snapshot_json).get("workflow", {}).get("review_mode", "standard")
+    previous = []
+    for prior in reversed(store.list_mission_workflow_candidate_reviews(mission.mission_id)):
+        owner = store.get_workflow_candidate(prior.candidate_id)
+        if not owner or owner.node_id != cand.node_id:
+            continue
+        receipt = store.get_review_receipt(prior.receipt_id)
+        if receipt:
+            try:
+                previous = extract_single_json_object(receipt.verdict_raw).get("blocking_issues", [])
+            except MissionError:
+                pass
+            break
+    criteria = review_instructions(mode, previous) + web_evidence(store, cand)
 
     async def review_turn(part_no: int, part: str, part_sha: str) -> tuple[str, dict[str, Any], list[AdapterEvent]]:
         turn_events: list[AdapterEvent] = []
@@ -1640,6 +1679,8 @@ async def run_candidate_review(
                         + 'Respond ONLY with JSON: {"verdict":"REVIEW_PASS|REVIEW_FAIL|REVIEW_BLOCK","approved":true,"blocking_issues":[],"reviewed_base_sha":"...","reviewed_head_sha":"...","full_diff_reviewed":true}'
                     )
 
+                prompt = criteria + "\n" + prompt
+
                 async def _on_ev(ev: AdapterEvent) -> None:
                     turn_events.append(ev)
 
@@ -1736,6 +1777,8 @@ async def run_candidate_review(
                                     error_category=err_cat,
                                     raw_message=rpc_exc.rpc_message,
                                 )
+                                if exhausted_quota(err_cat, rpc_exc.rpc_message):
+                                    raise MissionError(PAUSE_REASON_QUOTA_EXHAUSTED, "审阅模型额度不足。") from rpc_exc
                         raise
                     _persist_review_telemetry(
                         native_session_id=handle.native_session_id,
@@ -1755,6 +1798,8 @@ async def run_candidate_review(
                             error_category=turn_res.error_code or err_cat,
                             raw_message=turn_res.error or "",
                         )
+                    if turn_res.rate_limited and exhausted_quota(turn_res.error_code, turn_res.error):
+                        raise MissionError(PAUSE_REASON_QUOTA_EXHAUSTED, "审阅模型额度不足。")
                     if turn_res.status != "completed" or turn_res.output_incomplete or turn_res.error:
                         raise MissionError(
                             "INCOMPLETE_REVIEW_TURN",
@@ -1784,16 +1829,25 @@ async def run_candidate_review(
         return raw_text, parsed, turn_events
 
     part_digests = []
+    collected = {key: [] for key in ("blocking_issues", "suggestions", "unverified", "acceptance_criteria", "resolved_ids")}
+    failures = []
     for index, part in enumerate(parts, 1):
         digest = hashlib.sha256(part.encode("utf-8")).hexdigest()
         raw_text, parsed, turn_events = await review_turn(index, part, digest)
-        if not parsed["approved"]:
-            break
         if segmented:
+            for key in collected:
+                collected[key].extend(parsed.get(key, []))
+            if not parsed["approved"]:
+                failures.append(parsed)
+                if parsed["verdict"] == "REVIEW_BLOCK":
+                    break
             if not parsed["full_diff_reviewed"] or extract_single_json_object(raw_text).get("part_sha256") != digest:
                 raise MissionError("FORMAL_REVIEW_REQUIRED", f"第 {index} 段审阅未确认完整内容或摘要不匹配。")
             part_digests.append(digest)
 
+    if segmented:
+        parsed = {**(failures[-1] if failures else parsed), **collected}
+        raw_text = json.dumps(parsed, ensure_ascii=False)
     full_reviewed = bool(parsed["approved"] and parsed["full_diff_reviewed"])
     if parsed["approved"] and diff_bundle.diff_truncated:
         proven = segmented and len(part_digests) == len(parts)
@@ -1828,7 +1882,7 @@ async def run_candidate_review(
         full_diff_reviewed=full_reviewed,
         reviewer_profile=profile,
         verdict=parsed["verdict"],
-        verdict_raw=scrub_secret_text(raw_text, max_len=4000),
+        verdict_raw=scrub_secret_text(raw_text, max_len=32_000),
         gate_ids=tuple(g.gate_id for g in ordered_gates),
         status="valid" if parsed["approved"] else "rejected",
     )

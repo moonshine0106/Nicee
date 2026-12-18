@@ -57,7 +57,7 @@ test("the run view never offers generic completion for an unapproved candidate r
         const html = render(code, verdict);
         assert.doesNotMatch(html, />确认完成<|>确认并继续下游<|>重新核验并启动审阅</);
         assert.match(html, /在「候选与合并」中检查门禁/);
-        assert.match(html, />中止任务</);
+        assert.match(html, />结束并保留版本</);
       }
     }
     for (const code of ["GATES_NOT_CONFIGURED", "L2_GATE_EVIDENCE_INVALID"]) {

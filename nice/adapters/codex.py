@@ -1157,6 +1157,7 @@ class CodexAdapter:
         on_side_effect: SideEffectCallback | None = None,
         on_side_effect_sync: SyncSideEffectCallback | None = None,
         on_before_rpc_send: Callable[[], None] | None = None,
+        images: list[dict] | None = None,
         timeout_s: float | None = DEFAULT_TURN_TIMEOUT_S,
     ) -> TurnResult:
         self._verify_thread_lock_before_turn(session)
@@ -1188,7 +1189,10 @@ class CodexAdapter:
                             {
                                 "threadId": session.native_session_id,
                                 "effort": session.reasoning_level,
-                                "input": [{"type": "text", "text": prompt}],
+                                "input": [{"type": "text", "text": prompt}, *[
+                                    {"type": "image", "url": f"data:{img['mime']};base64,{img['data']}"}
+                                    for img in images or ()
+                                ]],
                             },
                             timeout_s=min(self._rpc_timeout_s, effective_timeout) if effective_timeout else self._rpc_timeout_s,
                         )

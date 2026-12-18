@@ -40,6 +40,7 @@ declare global {
 
 export function App() {
   const [studio, setStudio] = useState<MissionStudioState>(() => createInitialMissionState());
+  const [modelPage, setModelPage] = useState<StageId | "providers" | null>(null);
   const [draftOpen, setDraftOpen] = useState(false);
   const studioRef = useRef<MissionStudioState>(studio);
   studioRef.current = studio;
@@ -134,11 +135,12 @@ export function App() {
 
   const handleRefreshModels = useCallback(async () => {
     const workspace = studioRef.current.workspace;
-    if (!workspace || workspace.discovery_pending || studioRef.current.busyAction) return;
+    if (!workspace) return refresh.rescanPreview();
+    if (workspace.discovery_pending || studioRef.current.busyAction) return;
     const pending = { ...workspace, discovery_pending: true };
     setStudio(cur => cur.workspace === workspace ? { ...cur, workspace: pending } : cur);
     await scanModels(pending, false);
-  }, [scanModels]);
+  }, [scanModels, refresh]);
 
   const handleSavePreset = useCallback(async (name: string) => {
     setStudio((cur) => ({ ...cur, busyAction: "save_preset", errorBanner: null }));
@@ -266,7 +268,9 @@ export function App() {
     const res = await window.niceDesktop.launchMission({
       workspace_handle: snap.workspace.workspace_handle,
       goal: snap.goal,
+      attachments: snap.attachments,
       stage_models: launchStageModels,
+      review_mode: snap.activeWorkflow.review_mode ?? "standard",
       pause_after_plan_approved: snap.pauseAfterPlanApproved,
       ...draftTestSettings(snap.gateCommands),
       gate_mode: snap.gateMode,
@@ -296,7 +300,7 @@ export function App() {
       const next = cur.goal === snap.goal ? applyGoalChange(cur, "") : cur;
       if (!res.mission) return { ...next, busyAction: null };
       return applyMissionDetail(
-        { ...next, busyAction: null, selectedMissionHandle: res.mission.summary.mission_handle },
+        { ...next, attachments: [], busyAction: null, selectedMissionHandle: res.mission.summary.mission_handle },
         res.mission,
       );
     });
@@ -325,6 +329,12 @@ export function App() {
       return approvalChangedDuringRead(before, cur.activeMissionDetail, res.mission!) ? next : applyMissionDetail(next, res.mission!);
     });
   }, []);
+
+  useEffect(() => window.niceDesktop.onNoticeOpen((workspace, handle) => {
+    if (studioRef.current.workspace?.workspace_handle !== workspace) return;
+    setDraftOpen(false);
+    void handleSelectMission(handle);
+  }), [handleSelectMission]);
 
   const handleRecoverMission = useCallback(async (req: MissionRecoveryRequest) => {
     setStudio((cur) => ({ ...cur, busyAction: `recover_${req.action}`, errorBanner: null }));
@@ -369,10 +379,13 @@ export function App() {
 
   return (
     <div className="app-shell">
-      <TopBar studio={studio} onCheckModels={refresh.check} onRefreshModels={() => void handleRefreshModels()} onBindWorkspace={(mode) => void handleBindWorkspace(mode)} />
+      <TopBar studio={studio} onOpenModels={() => setModelPage("providers")} onBindWorkspace={(mode) => void handleBindWorkspace(mode)} />
 
       <main className="workbench is-studio">
         <MissionStudio
+          modelPage={modelPage}
+          setModelPage={setModelPage}
+          onRefreshModels={handleRefreshModels}
           draftOpen={draftOpen}
           setDraftOpen={setDraftOpen}
           onCheckModels={refresh.check}
@@ -398,6 +411,9 @@ export function App() {
             routeRequestSeqRef.current += 1;
             setStudio((cur) => applyPauseAfterPlanChange(cur, checked));
           }}
+          onReviewModeChange={(review_mode) => setStudio(cur => ({
+            ...cur, activeWorkflow: { ...cur.activeWorkflow, review_mode },
+          }))}
           onStrictGatesChange={(strict) => setStudio((cur) => ({
             ...cur, busyAction: cur.busyAction === "wait_for_models" ? null : cur.busyAction,
             gateMode: strict ? "strict_offline" : "local",
@@ -408,6 +424,8 @@ export function App() {
           }}
           onPreviewWorkflowRoute={handlePreviewWorkflowRoute}
           onGenerateWorkflowDag={handleGenerateWorkflowDag}
+          onFilesChange={(handle, attachments) => setStudio(cur => cur.workspace?.workspace_handle === handle
+            ? { ...cur, attachments } : cur)}
           onLaunchMission={handleLaunchMission}
           onSelectMission={handleSelectMission}
           onRecoverMission={handleRecoverMission}
@@ -422,7 +440,12 @@ export function App() {
             }
           }}
           onWorkflowDetailUpdated={(detail) =>
-            setStudio((cur) => applyMissionDetail({ ...cur, busyAction: null, errorBanner: null }, detail))
+            setStudio((cur) => {
+              const follow = detail.workflow_run?.parent_mission_id;
+              const select = follow && follow === cur.activeMissionDetail?.summary.mission_id;
+              return applyMissionDetail({ ...cur, busyAction: null, errorBanner: null,
+                ...(select ? { selectedMissionHandle: detail.summary.mission_handle } : {}) }, detail);
+            })
           }
           onWorkflowActionError={(err) => setStudio((cur) => ({ ...cur, busyAction: null, errorBanner: err }))}
         />

@@ -6,6 +6,7 @@ import { applyWorkspaceBound, applyPresetsLoaded, applyStageModelChange, applySu
   createInitialMissionState, DEFAULT_STAGE_MODELS, FALLBACK_MODEL_CATALOG, modelOptions } from "../src/state/missionState";
 import { validateWorkflowGraph } from "../src/shared/workflowGraph";
 import { createModelRefresh } from "../src/state/modelRefresh";
+import { changeProvider, filterModels, pickModel, providerRows, stageIssue } from "../src/shared/modelCenter";
 import { modelChoices, providerChoiceLabel } from "../src/shared/providerModels";
 import { buildIsolatedPythonEnv } from "../electron/workflowClient";
 
@@ -132,4 +133,59 @@ test("tested CLI paths and explicit configuration pass into worker, raw credenti
   } finally {
     names.forEach((n, i) => { if (saved[i] == null) delete process.env[n]; else process.env[n] = saved[i]; });
   }
+});
+
+test("provider browser separates authentication from availability and excludes fallback rows", () => {
+  const rows = providerRows([dsh, { ...op, available: false }, ...FALLBACK_MODEL_CATALOG], [
+    { provider: "opencode", installed: true, authenticated: null, models_available: false, status: "auth_required" },
+    { provider: "deepseek_harness", installed: true, authenticated: null, models_available: true, status: "auth_unknown" },
+  ]);
+  const auth = rows.find(r => r.provider === "opencode")!;
+  assert.equal(auth.authenticated, false);
+  assert.equal(auth.models.length, 0);
+  assert.equal(rows.find(r => r.provider === "deepseek_harness")!.authenticated, null);
+  assert.deepEqual(rows.flatMap(r => r.models), [dsh]);
+  assert.deepEqual(filterModels([op, dsh], "  OFFICIAL   high "), [dsh]);
+  assert.deepEqual(filterModels([op, dsh], "unmatched"), []);
+});
+
+test("switching providers preserves supported reasoning and never silently chooses a placeholder", () => {
+  const previous = { ...DEFAULT_STAGE_MODELS.plan, reasoning_level: "high" };
+  const next = pickModel(dsh, previous);
+  assert.equal(next.reasoning_level, "high");
+  assert.equal(pickModel(op, next).reasoning_level, "medium");
+  const custom = changeProvider([{ ...op, available: false }], "opencode", next);
+  assert.equal(custom.native_model, "");
+  assert.ok(custom.is_custom && stageIssue(custom, []));
+  assert.ok(stageIssue({ ...custom, native_model: "not valid" }, []));
+  assert.equal(stageIssue({ ...custom, native_model: "local/a-b:1" }, []), "");
+  assert.ok(stageIssue(next, []));
+  assert.ok(stageIssue({ ...next, reasoning_level: "medium" }, [dsh]));
+  assert.equal(stageIssue(next, [dsh]), "");
+});
+
+test("manual global CLI refresh skips cache and preserves prior results on failure", async () => {
+  let state = createInitialMissionState();
+  let calls = 0;
+  const refresh = createModelRefresh({ discoverModels: async (handle, background) => {
+    assert.equal(handle, null);
+    assert.equal(background, true);
+    calls++;
+    if (calls === 2) throw new Error("offline");
+    return { ok: true, discovery: { models_catalog: [dsh], providers_status: [] } };
+  } }, () => state, reduce => { state = reduce(state); });
+  await refresh.check();
+  const previous = state.modelPreview;
+  const retry = refresh.rescanPreview();
+  assert.ok(state.modelPreview?.discovery_pending);
+  await Promise.all([retry, refresh.rescanPreview()]);
+  assert.equal(calls, 2);
+  assert.equal(state.modelPreview, previous);
+  assert.ok(state.modelScanError);
+  await refresh.rescanPreview();
+  assert.equal(state.modelScanError, undefined);
+  state = applyWorkspaceBound(state, ws([op]));
+  await refresh.rescanPreview();
+  assert.equal(calls, 3);
+  assert.equal(state.modelPreview, undefined);
 });

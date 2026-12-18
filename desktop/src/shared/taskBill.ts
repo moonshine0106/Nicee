@@ -70,14 +70,15 @@ export function buildTaskBill(mission: MissionDetailDto, run: WorkflowRunDetailD
   const candidateById = new Map(candidates.map(c => [c.candidate_id, c]));
   const rework = run.nodes.flatMap(node => {
     const source = latestFeedback(node);
-    if (!source) return [];
+    const entry = run.rework?.entries.find(e => e.id === node.id);
+    if (!source || (run.rework && !entry) || entry?.kind === "bootstrap") return [];
     const candidate = node.candidate_id ? candidateById.get(node.candidate_id) : undefined;
     const matches = candidate && candidate.mission_id === run.mission_id && candidate.node_id === node.node_id &&
       candidate.attempt_no === node.attempt_no && candidate.candidate_head_sha === node.candidate_head_sha;
     return [{
       id: node.id, title: node.title, attempt: node.attempt_no, status: node.status,
-      reason: source.kind === "gate_failure" ? "门禁未通过" : "审阅要求修改",
-      feedback: excerpt(source.summary), summary: excerpt(node.output_json.summary),
+      reason: entry?.kind === "manual" ? "手动追加" : source.kind === "gate_failure" ? "门禁未通过" : "审阅要求修改",
+      feedback: excerpt(entry?.reason || source.summary), summary: excerpt(node.output_json.summary),
       files: matches ? candidate.files_changed : [],
       elapsed: elapsed(node),
     }];

@@ -46,7 +46,7 @@ export const WORKFLOW_NODE_META: readonly WorkflowNodeMeta[] = [
   { kind: "summarize", label: "汇总", defaultTitle: "意见汇总" },
 ];
 
-export type WorkflowTemplateId = "blank" | "four_stage" | "single_execute" | "parallel_review";
+export type WorkflowTemplateId = "blank" | "four_stage" | "single_execute" | "parallel_review" | "competition";
 
 export interface WorkflowTemplateDescriptor {
   id: WorkflowTemplateId;
@@ -57,6 +57,7 @@ export const WORKFLOW_TEMPLATES: readonly WorkflowTemplateDescriptor[] = [
   { id: "blank", label: "空白画布" },
   { id: "four_stage", label: "默认四阶段协作" },
   { id: "single_execute", label: "单节点快速执行" },
+  { id: "competition", label: "双方案竞选 · 手动选一个合并" },
   { id: "parallel_review", label: "双审阅并行汇总" },
 ];
 
@@ -96,9 +97,32 @@ export function cloneStageModel(sel: StageModelSelection): StageModelSelection {
   };
 }
 
+export const reviewModes = {
+  light: { title: "轻量", review: 1, test: 1, total: 2 },
+  standard: { title: "标准", review: 2, test: 2, total: 3 },
+  strict: { title: "严格", review: 3, test: 2, total: 4 },
+};
+
+export function reviewLimitText(graph: WorkflowGraphDto, route: "auto" | "custom" | "preview") {
+  const mode = reviewModes[graph.review_mode ?? "standard"];
+  const nodes = graph.nodes.filter(n => n.kind === "review");
+  const automatic = route !== "custom" || graph.delivery_mode === "auto_merge";
+  const rows = nodes.map(n => {
+    const enabled = n.auto_rework !== false && (n.rework_target_node_id || (automatic && n.review_target === "candidate_diff"));
+    return { title: n.title, count: enabled ? Math.min(n.max_rework_rounds ?? mode.review, mode.review) : 0 };
+  });
+  const reviews = route === "auto" ? mode.review : Math.min(mode.review, rows.reduce((sum, r) => sum + r.count, 0));
+  const tests = automatic && (route === "auto" || graph.nodes.some(n => n.execution_mode === "modify_code" && n.gate_policy !== "defer")) ? mode.test : 0;
+  const lower = route === "auto" ? [] : rows.filter(r => r.count < mode.review).map(r => `${r.title}最多 ${r.count} 次`);
+  return [`审阅最多打回 ${reviews} 次`, `测试修复最多 ${tests} 次`,
+    `全任务最多自动返工 ${Math.min(mode.total, reviews + tests)} 次`, ...lower].join(" · ");
+}
+
 export function cloneWorkflowGraph(graph: WorkflowGraphDto): WorkflowGraphDto {
   return {
     format_version: 2,
+    ...(graph.delivery_mode ? { delivery_mode: graph.delivery_mode } : {}),
+    ...(graph.review_mode ? { review_mode: graph.review_mode } : {}),
     nodes: graph.nodes.map((node) => ({
       ...node,
       model: cloneStageModel(node.model),
@@ -196,6 +220,12 @@ export function deriveStageModelsFromWorkflow(
   };
 }
 
+const variantBranches = ["variant_a", "variant_b"] as const;
+const competitionLinks = [
+  ["node_plan", "node_plan_review"],
+  ...variantBranches.flatMap(id => [["node_plan_review", id], [id, id + "_review"]]),
+];
+
 export function createWorkflowFromTemplate(
   templateId: WorkflowTemplateId,
   stageModels: Record<StageId, StageModelSelection>,
@@ -218,6 +248,28 @@ export function createWorkflowFromTemplate(
         },
       ],
       edges: [],
+    };
+  }
+  if (templateId === "competition") {
+    const [plan, review, writer, final] = stageModelsToWorkflowGraph(stageModels).nodes;
+    plan.instructions = "围绕同一需求给出两种有明显区别的实现方向 A、B，共用一套验收条件。";
+    const nodes = [plan, review];
+    variantBranches.forEach((id, i) => {
+      const label = i === 0 ? "A" : "B";
+      const y = i === 0 ? 32 : 224;
+      nodes.push({
+        ...writer, model: cloneStageModel(writer.model), node_id: id, title: "方案 " + label,
+        instructions: "仅实现规划中的方案 " + label + "，覆盖全部共同验收条件，使用项目统一的测试方式和入口。",
+        position: { x: 432, y },
+      }, {
+        ...final, model: cloneStageModel(final.model), node_id: id + "_review",
+        title: "终审 " + label, position: { x: 640, y },
+      });
+    });
+    return {
+      format_version: 2, delivery_mode: "competition", nodes,
+      edges: competitionLinks.map(([source_node_id, target_node_id], i) =>
+        ({ edge_id: "edge_" + i, source_node_id, target_node_id })),
     };
   }
   if (templateId === "parallel_review") {
@@ -638,6 +690,18 @@ export function validateWorkflowGraph(graph: WorkflowGraphDto): WorkflowValidati
     });
   }
 
+  if (graph.delivery_mode === "competition") {
+    const matches = graph.nodes.length === 6 && nodeMap.get("node_plan")?.kind === "plan"
+      && nodeMap.get("node_plan_review")?.kind === "review" && nodeMap.get("node_plan_review")?.review_target === "plan"
+      && variantBranches.every(id => nodeMap.get(id)?.kind === "execute" && nodeMap.get(id)?.execution_mode === "modify_code"
+        && nodeMap.get(id + "_review")?.kind === "review" && nodeMap.get(id + "_review")?.review_target === "candidate_diff")
+      && graph.edges.length === competitionLinks.length && competitionLinks.every(([from, to]) =>
+        graph.edges.some(e => e.source_node_id === from && e.target_node_id === to));
+    if (!matches) issues.push({
+      code: "INVALID_COMPETITION", message: "双方案需要共用规划和方案审阅，A、B 分别实现并单独终审。请恢复双方案模板。",
+      node_ids: [], edge_ids: [],
+    });
+  }
   const hasStructuralErrors = issues.length > 0;
   if (graph.nodes.length === 0) {
     issues.push({
@@ -871,6 +935,14 @@ export function parseWorkflowGraphDetailed(value: unknown): WorkflowParseResult 
     return { ok: false, code: "INVALID_ARGS", message: "工作流对象格式无效。" };
   }
   const raw = value as Record<string, unknown>;
+  const delivery = raw.delivery_mode;
+  if (delivery !== undefined && delivery !== "auto_merge" && delivery !== "confirm" && delivery !== "candidate" && delivery !== "competition") {
+    return { ok: false, code: "INVALID_ARGS", message: "交付方式无效。" };
+  }
+  const mode = raw.review_mode;
+  if (mode !== undefined && mode !== "standard" && mode !== "light" && mode !== "strict") {
+    return { ok: false, code: "INVALID_ARGS", message: "验收模式无效。" };
+  }
   if (raw.format_version !== 2) {
     return { ok: false, code: "INVALID_ARGS", message: "工作流仅支持 format_version=2。" };
   }
@@ -957,6 +1029,9 @@ export function parseWorkflowGraphDetailed(value: unknown): WorkflowParseResult 
     const hasCandPolicy = obj.candidate_source_policy !== undefined;
     const hasSelectedSources = obj.selected_source_node_ids !== undefined;
     const hasGatePolicy = obj.gate_policy !== undefined;
+    if (obj.auto_rework !== undefined && (obj.kind !== "review" || typeof obj.auto_rework !== "boolean")) {
+      return { ok: false, code: "INVALID_ARGS", message: "自动重做开关无效。" };
+    }
     const hasReworkTarget = obj.rework_target_node_id !== undefined && obj.rework_target_node_id !== "";
     const hasMaxRework = obj.max_rework_rounds !== undefined;
 
@@ -1108,6 +1183,7 @@ export function parseWorkflowGraphDetailed(value: unknown): WorkflowParseResult 
       ...(selected_source_node_ids && selected_source_node_ids.length > 0 ? { selected_source_node_ids } : {}),
       ...(gate_policy ? { gate_policy } : {}),
       ...(pause_after_complete ? { pause_after_complete } : {}),
+      ...(obj.auto_rework === false ? { auto_rework: false } : {}),
       ...(rework_target_node_id ? { rework_target_node_id } : {}),
       ...(max_rework_rounds !== undefined ? { max_rework_rounds } : {}),
       position: {
@@ -1140,7 +1216,11 @@ export function parseWorkflowGraphDetailed(value: unknown): WorkflowParseResult 
     });
   }
 
-  const parsed: WorkflowGraphDto = { format_version: 2, nodes, edges };
+  const parsed: WorkflowGraphDto = {
+    format_version: 2, nodes, edges,
+    ...(mode ? { review_mode: mode } : {}),
+    ...(delivery ? { delivery_mode: delivery } : {}),
+  };
   const validation = validateWorkflowGraph(parsed);
   if (!validation.validForSave) {
     const firstErr = validation.issues.find((item) => item.code !== "EMPTY_GRAPH");
