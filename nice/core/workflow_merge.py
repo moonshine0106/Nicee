@@ -27,6 +27,7 @@ from nice.core.project_policy import (
 )
 from nice.core.scrubbing import scrub_secret_text
 from nice.core.candidate_acceptance import enforce_checklist, load_checklist
+from nice.core.iteration_requirements import snapshot_requirements
 from nice.core.workflow_policy import _parse_final_review_json
 from nice.core.store import NiceStore
 from nice.core.workflow_candidates import (
@@ -232,12 +233,14 @@ class WorkflowCandidateMergeService:
                 "L3_REVIEW_EVIDENCE_INVALID",
                 f"Underlying ReviewReceipt `{review_ev.receipt_id}` is invalid, incomplete, or bound to stale diff/gates.",
             )
-        if json.loads(wf_run.snapshot_json).get("require_acceptance"):
+        snapshot = json.loads(wf_run.snapshot_json)
+        if snapshot.get("require_acceptance") or any(item["policy"] == "keep" for item in snapshot_requirements(snapshot)):
+            checklist = load_checklist(self.store, wf_run, cand)
             parsed = _parse_final_review_json(
                 receipt.verdict_raw, expected_base_sha=cand.target_base_commit_sha,
                 expected_head_sha=cand.candidate_head_sha,
             )
-            if not enforce_checklist(parsed, load_checklist(self.store, wf_run, cand))["approved"]:
+            if not enforce_checklist(parsed, checklist)["approved"]:
                 raise MissionError("REVIEW_UNVERIFIED", "该版本仍有未核实的验收要求，请重新审阅并补证。")
 
         warnings = candidate_review_warnings(cand, review_ev, receipt)

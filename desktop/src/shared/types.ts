@@ -195,6 +195,10 @@ export interface BoundWorkspaceInfo {
 }
 
 export interface MissionSummaryDto {
+  parent_mission_id?: string;
+  source_version?: number;
+  source_node?: string;
+  source_sha?: string;
   mission_handle: string;
   mission_id: string;
   workspace_handle: string;
@@ -430,6 +434,9 @@ export interface AutoGateDetectionDto {
 export type VerificationStatus = "passed" | "failed" | "unverified";
 
 export interface AcceptanceCriterionDto {
+  previous_status?: VerificationStatus;
+  regression?: boolean;
+  policy?: RetentionPolicy;
   id: string;
   requirement: string;
   status: VerificationStatus;
@@ -535,7 +542,51 @@ export interface WorkflowNodeOutputResult {
   error?: BridgeErrorPayload;
 }
 
+export type RetentionPolicy = "keep" | "flexible" | "retired";
+export interface InheritedRequirement {
+  id: string;
+  requirement: string;
+  policy: RetentionPolicy;
+  previous_status: VerificationStatus;
+  recommendation?: { kind: "keep" | "replace" | "retire"; policy: RetentionPolicy; reason: string };
+}
+export interface IterationRef { candidate_id: string; candidate_head_sha: string }
+export interface VersionRef extends IterationRef { mission_handle: string }
+export interface FileChanges {
+  changes: Array<{path: string; status: "A" | "D" | "M" | "T"}>;
+  truncated: boolean;
+}
+export interface IterationSource extends IterationRef {
+  mission_id: string;
+  node_id: string;
+  version_no: number;
+}
+export interface IterationInput {
+  source: IterationRef | null;
+  policies: Record<string, RetentionPolicy>;
+}
+export interface IterationChoice extends IterationInput { route: string; token: string }
+export interface IterationPreview {
+  source: IterationSource | null;
+  target_branch: string;
+  target_sha: string;
+  requirements: InheritedRequirement[];
+  new_requirements?: Array<{ requirement: string; reason: string; replaces_id?: string }>;
+  recommended: string;
+  reason: string;
+  options: Array<{ id: string; label: string; description: string; calls: number; delivery_mode?: string }>;
+  token: string;
+}
 export interface WorkflowRunDetailDto {
+  iteration?: {
+    source: IterationSource | null;
+    requirements: InheritedRequirement[];
+    new_requirements?: Array<{ requirement: string; reason: string; replaces_id?: string }>;
+    route: string;
+    label: string;
+    calls: number;
+    target_sha: string;
+  } | null;
   mission_id: string;
   format_version: number;
   snapshot: WorkflowGraphDto;
@@ -547,7 +598,8 @@ export interface WorkflowRunDetailDto {
   rework?: {
     limits: { review: number; test: number; candidate: number; total: number };
     review: number; test: number; total: number; bootstrap: number; timeout: number; manual: number;
-    entries: Array<{ id: string; kind: "review" | "test" | "bootstrap" | "manual"; source: string; reason: string }>;
+    entries: Array<{ id: string; kind: "review" | "test" | "bootstrap" | "manual"; source: string; reason: string;
+      evidence_head?: string }>;
   };
   snapshot_sha256: string;
   max_concurrency: number;
@@ -574,6 +626,24 @@ export interface MissionProviderTelemetryDto {
   rate_limited_count: number;
   total_duration_s: number;
   observed_total_tokens: number | null;
+}
+
+export interface CostTotals {
+  calls: number;
+  duration_s: number;
+  timed: number;
+  measured: number;
+  estimated: number;
+  measured_tokens: number | null;
+  estimated_tokens: number | null;
+}
+export interface ProjectBill {
+  mission_id: string;
+  current: CostTotals;
+  lineage: CostTotals & { tasks: number; covered: number };
+  project: CostTotals & { tasks: number; covered: number };
+  providers: Array<CostTotals & {provider: string}>;
+  planning_calls: number;
 }
 
 export interface MissionTelemetrySummaryDto {
@@ -911,7 +981,7 @@ export interface NiceDesktopApi {
 
   // Mission Studio APIs
   selectWorkspaceDialog: (mode?: "open" | "create") => Promise<SelectWorkspaceOutcome>;
-  webResult: (mission: string, candidate: string, action: "open" | "image" | "folder") =>
+  webResult: (mission: string, candidate: string, action: "open" | "image" | "folder", expectedHead?: string) =>
     Promise<{ ok: boolean; image?: string; error?: BridgeErrorPayload }>;
   openWorkspace: (workspaceHandle: string) => Promise<{ ok: boolean; error?: BridgeErrorPayload }>;
   discoverModels: (workspaceHandle: string | null, background?: boolean) => Promise<{ ok: boolean; discovery?: ModelDiscoveryDto; error?: BridgeErrorPayload }>;
@@ -924,10 +994,16 @@ export interface NiceDesktopApi {
   projectNotes: (handle: string, notes?: ProjectNotes) =>
     Promise<{ ok: boolean; notes?: Partial<ProjectNotes>; error?: BridgeErrorPayload }>;
   advanceQueue: (mission: string) => Promise<MissionActionResult>;
-  submitWish: (handle: string, generation: number, request: string, node: string | null) => Promise<MissionActionResult>;
+  previewIteration: (handle: string, generation: number, request: string, input: IterationInput) =>
+    Promise<{ ok: boolean; preview?: IterationPreview; error?: BridgeErrorPayload }>;
+  submitWish: (handle: string, generation: number, request: string, node: string | null,
+    iteration?: IterationChoice) => Promise<MissionActionResult>;
   launchMission: (req: LaunchMissionRequest) => Promise<MissionActionResult>;
   listMissions: (workspaceHandle?: string) => Promise<{ ok: boolean; missions: MissionSummaryDto[]; error?: BridgeErrorPayload }>;
   getMissionDetail: (missionHandle: string) => Promise<MissionActionResult>;
+  getProjectBill: (missionHandle: string) => Promise<{ok: boolean; bill?: ProjectBill; error?: BridgeErrorPayload}>;
+  getVersionFileChanges: (left: VersionRef, right: VersionRef) =>
+    Promise<{ok: boolean; error?: BridgeErrorPayload} & Partial<FileChanges>>;
   getModelSpeech: (missionHandle: string, cursor: string) => Promise<{
     ok: boolean; page?: ModelSpeechPage; error?: BridgeErrorPayload;
   }>;

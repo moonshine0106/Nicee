@@ -1465,8 +1465,8 @@ class NiceStore:
             ).fetchall()
             return [self._row_to_mission(r) for r in rows]
 
-    def list_mission_summary_rows(self, limit: int = 50) -> list[tuple[MissionRecord, bool, bool]]:
-        """Display snapshot: (mission, has pending approval, has workflow DAG)."""
+    def list_mission_summary_rows(self, limit: int = 50) -> list[tuple[MissionRecord, bool, bool, dict]]:
+        """Fetch status and timeline together without loading full workflow snapshots."""
         with self._lock:
             rows = self._conn.execute(
                 """
@@ -1476,16 +1476,26 @@ class NiceStore:
                                 AND a.mission_generation = m.owner_generation
                                 AND m.status NOT IN ('completed','failed','cancelled')
                                 AND (a.deadline_at IS NULL OR a.deadline_at >= ?)) AS has_pending,
-                       EXISTS(SELECT 1 FROM workflow_runs w
-                              WHERE w.mission_id = m.mission_id) AS is_dag
+                       w.mission_id IS NOT NULL AS is_dag,
+                       CASE WHEN json_valid(w.snapshot_json) THEN json_extract(w.snapshot_json,
+                           '$.parent_mission_id', '$.wish_text', '$.iteration.source') END AS lineage
                 FROM missions m
+                LEFT JOIN workflow_runs w ON w.mission_id = m.mission_id
                 WHERE m.status != 'planner_scope'
                 ORDER BY m.updated_at DESC, m.created_at DESC
                 LIMIT ?
                 """,
                 (utc_now_iso(), limit),
             ).fetchall()
-            return [(self._row_to_mission(r), bool(r["has_pending"]), bool(r["is_dag"])) for r in rows]
+            result = []
+            for row in rows:
+                summary = {}
+                if row["lineage"]:
+                    parent, wish, source = json.loads(row["lineage"])
+                    if parent:
+                        summary = {"parent_mission_id": parent, "wish_text": wish, "iteration": {"source": source}}
+                result.append((self._row_to_mission(row), bool(row["has_pending"]), bool(row["is_dag"]), summary))
+            return result
 
     def ensure_planner_scope_mission(
         self,
@@ -2228,14 +2238,29 @@ class NiceStore:
             row = self._conn.execute("SELECT files_json FROM workflow_inputs WHERE mission_id=?", (mid,)).fetchone()
             return json.loads(row[0]) if row else []
 
-    def _queue_tail_locked(self, common_dir: str):
+    def _queue_tail_locked(self, common_dir: str, source_mid: str | None = None):
+        # A selected, immutable candidate can be refined before its own parent is approved.
+        # Other running or queued jobs still own their place. Never silently queue a pinned
+        # version behind a job that may move its target branch.
         row = self._conn.execute("""
+            WITH RECURSIVE origins(mid) AS (
+                SELECT ? WHERE ? IS NOT NULL
+                UNION
+                SELECT json_extract(p.snapshot_json,'$.iteration.source.mission_id')
+                FROM workflow_runs p JOIN origins o ON p.mission_id=o.mid
+                WHERE json_extract(p.snapshot_json,'$.iteration.source.mission_id') IS NOT NULL
+            )
             SELECT w.mission_id FROM workflow_runs w JOIN missions m USING(mission_id)
-            WHERE m.repo_common_dir=? AND (w.status NOT IN ('completed','failed','cancelled')
+            WHERE m.repo_common_dir=?
+                AND NOT (w.status IN ('completed','paused_for_human') AND w.mission_id IN (SELECT mid FROM origins))
+                AND (w.status NOT IN ('completed','failed','cancelled')
                 OR (w.status='completed' AND json_extract(w.snapshot_json,'$.workflow.delivery_mode') IN ('confirm','competition')
                     AND EXISTS (SELECT 1 FROM workflow_candidates c WHERE c.mission_id=w.mission_id
-                                AND c.status='ready_to_merge')))
-            ORDER BY w.rowid DESC LIMIT 1""", (common_dir,)).fetchone()
+                                AND c.status='ready_to_merge')
+                    AND NOT EXISTS (SELECT 1 FROM workflow_runs child
+                        WHERE child.status NOT IN ('failed','cancelled')
+                        AND json_extract(child.snapshot_json,'$.iteration.source.mission_id')=w.mission_id)))
+            ORDER BY w.rowid DESC LIMIT 1""", (source_mid, source_mid, common_dir)).fetchone()
         return row[0] if row else None
 
     def queue_front(self, common_dir) -> str | None:
@@ -2320,9 +2345,18 @@ class NiceStore:
         with self._lock:
             self._begin_immediate()
             try:
-                parent = self._queue_tail_locked(mission.repo_common_dir) if serial else None
+                data = json.loads(wf_run.snapshot_json) if serial else {}
+                source = (data.get("iteration") or {}).get("source")
+                source_mid = source["mission_id"] if source else None
+                if source_mid:
+                    original = self.get_workflow_run(source_mid)
+                    if (not original or original.status not in ("completed", "paused_for_human")
+                            or source_mid != data.get("parent_mission_id")):
+                        raise MissionError("ITERATION_CHANGED", "来源任务已变化，请重新核对版本。")
+                parent = self._queue_tail_locked(mission.repo_common_dir, source_mid) if serial else None
+                if source_mid and parent:
+                    raise MissionError("ITERATION_BUSY", "项目中还有其他待处理任务，请先完成后再续改该版本。")
                 if parent:
-                    data = json.loads(wf_run.snapshot_json)
                     data.update(after=parent, base_commit_sha="")
                     encoded = json.dumps(data, ensure_ascii=False, sort_keys=True)
                     mission = replace(mission, status="queued", base_commit_sha="")
@@ -2906,6 +2940,8 @@ class NiceStore:
                         self._check_rework_slot_locked(mission_id, "test")
                     elif code == "AUTO_GATE_NO_TESTS_SELF_HEALING":
                         self._check_rework_slot_locked(mission_id, "bootstrap")
+                    elif code == "REVIEW_EVIDENCE_RETRY":
+                        self._check_rework_slot_locked(mission_id, "review")
                     self._insert_workflow_node_run_locked(retry_node)
                 self._conn.execute("COMMIT")
                 return cur.rowcount
@@ -4400,6 +4436,76 @@ class NiceStore:
                 (mission_id, int(limit)),
             ).fetchall()
             return [self._row_to_node_telemetry(r) for r in rows]
+
+    def project_bill(self, mission: MissionRecord) -> dict[str, Any]:
+        """Aggregate all recorded attempts, including retries and standalone reviews.
+
+        Follow the selected task's parents only for lineage. Other branches and
+        standalone planning calls belong to the project, not to that chain.
+        """
+        with self._lock:
+            rows = self._conn.execute("""
+                WITH RECURSIVE lineage(mid) AS (
+                    SELECT :mid
+                    UNION
+                    SELECT m.mission_id FROM lineage l JOIN workflow_runs w ON w.mission_id=l.mid
+                    JOIN missions m ON m.mission_id=CASE WHEN json_valid(w.snapshot_json)
+                        THEN json_extract(w.snapshot_json,'$.parent_mission_id') END
+                    WHERE m.repo_common_dir=:common AND m.target_branch=:branch AND m.status!='planner_scope'
+                )
+                SELECT m.mission_id, m.status='planner_scope' AS planning,
+                       m.mission_id IN (SELECT mid FROM lineage) AS related, t.provider,
+                       count(t.id) AS calls, count(CASE WHEN t.duration_s>0 THEN 1 END) AS timed,
+                       sum(CASE WHEN t.duration_s>0 THEN t.duration_s ELSE 0 END) AS duration_s,
+                       sum(CASE WHEN t.usage_observation='observed' THEN t.total_tokens END) AS measured_tokens,
+                       sum(CASE WHEN t.usage_observation='estimated' THEN t.total_tokens END) AS estimated_tokens
+                FROM missions m LEFT JOIN node_telemetry t ON t.mission_id=m.mission_id
+                WHERE m.repo_common_dir=:common
+                GROUP BY m.mission_id,t.provider,t.usage_observation,t.total_tokens IS NULL
+                ORDER BY m.mission_id,t.provider
+            """, {"mid": mission.mission_id, "common": mission.repo_common_dir,
+                  "branch": mission.target_branch}).fetchall()
+
+        def totals():
+            return dict(calls=0, timed=0, duration_s=0.0, measured=0, estimated=0,
+                        measured_tokens=None, estimated_tokens=None)
+
+        def add(bucket, row):
+            for key in ("calls", "timed", "duration_s"):
+                bucket[key] += row[key]
+            for kind in ("measured", "estimated"):
+                key = kind + "_tokens"
+                if row[key] is not None:
+                    bucket[key] = (bucket[key] or 0) + row[key]
+                    bucket[kind] += row["calls"]
+
+        current, lineage, project = totals(), totals(), totals()
+        providers = {}
+        tasks, covered, parents = set(), set(), set()
+        planning_calls = 0
+        for row in rows:
+            mid = row["mission_id"]
+            add(project, row)
+            if row["calls"]:
+                add(providers.setdefault(row["provider"], totals()), row)
+            if row["planning"]:
+                planning_calls += row["calls"]
+                continue
+            tasks.add(mid)
+            if row["calls"]:
+                covered.add(mid)
+            if mid == mission.mission_id:
+                add(current, row)
+            if row["related"]:
+                parents.add(mid)
+                add(lineage, row)
+        return {
+            "mission_id": mission.mission_id, "current": current,
+            "lineage": dict(lineage, tasks=len(parents), covered=len(covered & parents)),
+            "project": dict(project, tasks=len(tasks), covered=len(covered)),
+            "providers": [dict(t, provider=p) for p, t in sorted(providers.items())],
+            "planning_calls": planning_calls,
+        }
 
     def summarize_mission_telemetry(self, mission_id: str) -> dict[str, Any]:
         """Honesty-first aggregation of mission telemetry (never treats UNKNOWN as 0)."""

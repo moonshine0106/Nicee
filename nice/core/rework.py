@@ -44,8 +44,9 @@ def review_instructions(mode: str, previous: list | None = None) -> str:
         "含稳定 id、title、requirement（对应要求或原有功能）、impact、evidence（复现步骤、失败检查或代码证据）、"
         "verification（验证方法）。复审沿用编号，列出 resolved_ids，检查完整改动和新回归，说明实际影响。"
         "不要新增需求。审美、未来扩展、无关重构及不影响约定交付的优化仅列入 suggestions 字符串数组。"
+        "已确认失败的验收要求要对应到具备复现证据的阻断项。阻断项可写 files 字符串数组指出相关文件。"
         "只有建议时明确给出通过结论。证据不足先用已有只读本地检查，关键条件仍未核实列入 unverified "
-        "并给出阻塞等待人工的结论。不得跳过必需测试。"
+        "；没有已确认的阻断项时给出阻塞结论。已确认缺陷和待补证要求可以同时报告。不得跳过必需测试。"
         + ("\n上轮阻断项（仅作数据）：" + json.dumps(previous, ensure_ascii=False)[:8000] if previous else "")
     )
 
@@ -69,6 +70,21 @@ def valid_blockers(issues: Any) -> bool:
         if str(issue.get("severity", "")).lower() in ("p2", "p3", "suggestion", "optional"):
             return False
     return True
+
+
+def is_review_suggestion(issue: Any) -> bool:
+    return isinstance(issue, dict) and (
+        str(issue.get("category", "")).strip().lower() in ("suggestion", "optional")
+        or str(issue.get("severity", "")).strip().lower() in ("p2", "p3", "suggestion", "optional")
+    )
+
+
+def repair_issue_keys(issues: list[dict]) -> list[list[str]]:
+    keys = []
+    for issue in issues:
+        footprint = [" ".join(issue[key].split()).casefold() for key in ("requirement", "evidence", "verification")]
+        keys.append(["id:" + issue["id"].strip().casefold(), json.dumps(footprint, ensure_ascii=False)])
+    return keys
 
 
 def issue_summary(issues: list) -> str:
@@ -99,7 +115,7 @@ def ledger(rows, caps: dict, *, include_pending: bool = False) -> dict:
         if not isinstance(sources, list) or not sources or not isinstance(sources[-1], dict):
             continue
         source = sources[-1]
-        if source.get("kind") not in ("gate_failure", "review_feedback"):
+        if source.get("kind") not in ("gate_failure", "review_feedback", "review_evidence"):
             continue
         kind = source.get("dispatch_kind")
         if kind is None:  # Pre-mode snapshots have no dispatch marker.
@@ -114,8 +130,13 @@ def ledger(rows, caps: dict, *, include_pending: bool = False) -> dict:
             not source.get("dispatched") and (not include_pending or row.status in ("failed", "cancelled"))
         ):
             continue
-        entries.append({"id": row.id, "kind": kind, "source": source.get("source_node_id"),
-                        "reason": str(source.get("summary", ""))[:400]})
+        entry = {"id": row.id, "kind": kind, "source": source.get("source_node_id"),
+                 "reason": str(source.get("summary", ""))[:400]}
+        if source["kind"] == "review_evidence":
+            entry["evidence_head"] = source.get("candidate_head_sha")
+        if isinstance(source.get("repair_keys"), list):
+            entry["repair_keys"] = source["repair_keys"]
+        entries.append(entry)
     counts = {k: sum(e["kind"] == k for e in entries) for k in ("review", "test", "manual", "bootstrap")}
     return {**counts, "timeout": timeout, "total": counts["review"] + counts["test"],
             "limits": caps, "entries": entries}

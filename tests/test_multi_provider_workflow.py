@@ -9,10 +9,10 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from nice.adapters.registry import create_adapter
+from nice.adapters.registry import DSH_OPENKODO_1214, create_adapter
 from nice.core.store import NiceStore
 from nice.core.workflow_graph import pick_adaptive_stage_models
-from nice.core.workflow_planner import route_workflow_template
+from nice.core.workflow_planner import _pick_model_from_catalog, choose_planner_model, route_workflow_template
 from nice.core.workflow_scheduler import WorkflowDagScheduler
 from nice.desktop_workflow_worker import WorkflowWorkerServer
 from test_phase4e_unattended import _init_temp_git_repo
@@ -27,6 +27,19 @@ def model(provider, native_model, available=True):
 
 
 class MultiProviderWorkflowTests(unittest.TestCase):
+    def test_dsh_automatic_selection_preserves_explicit_official_choice(self):
+        official = "deepseek-official/deepseek-v4-pro"
+        catalog = [model("deepseek_harness", official), model("deepseek_harness", DSH_OPENKODO_1214)]
+        self.assertEqual(choose_planner_model(catalog).native_model, DSH_OPENKODO_1214)
+        route = route_workflow_template("Change authentication and migration", {"gate_commands": [["pytest"]]},
+                                        models_catalog=catalog)
+        self.assertEqual({n.model.native_model for n in route.graph.nodes}, {DSH_OPENKODO_1214})
+        picked = _pick_model_from_catalog(catalog, provider="deepseek_harness", preferred_model=official,
+                                          preferred_reasoning="high")
+        self.assertEqual(picked.native_model, official)
+        catalog[1]["available"] = False
+        self.assertEqual(choose_planner_model(catalog).native_model, official)
+
     def test_single_dsh_protected_route_keeps_review_gates_and_requires_human(self):
         catalog = [model("deepseek_harness", "deepseek-official/pro"), model("codex", "gpt-6.2-sol", False)]
         route = route_workflow_template("Change authentication and migration", {"gate_commands": [["pytest"]]},

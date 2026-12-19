@@ -3,8 +3,17 @@ import path from "node:path";
 import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { buildTaskBill } from "../src/shared/taskBill";
+import { buildTaskBill, costRow } from "../src/shared/taskBill";
 import type { MissionDetailDto, MissionProviderTelemetryDto, WorkflowNodeRunDto, WorkflowRunDetailDto } from "../src/shared/types";
+
+test("cumulative billing keeps unknown, zero, estimated and measured usage distinct", () => {
+  const empty = {calls: 0, measured: 0, estimated: 0, timed: 0, duration_s: 0, measured_tokens: null, estimated_tokens: null};
+  assert.equal(costRow(empty).calls, "未记录");
+  const row = costRow({...empty, calls: 4, measured: 1, estimated: 2, measured_tokens: 0, estimated_tokens: 1100,
+    timed: 3, duration_s: 7});
+  assert.deepEqual(row, {calls: "4", measured: "0", estimated: "1,100", coverage: "1 次用量未知",
+    time: "7 秒（部分：3/4 条有计时）"});
+});
 
 const run: WorkflowRunDetailDto = {
   mission_id: "m", format_version: 2, snapshot: { format_version: 2, nodes: [], edges: [] },

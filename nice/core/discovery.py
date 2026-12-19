@@ -12,7 +12,8 @@ from typing import Any, Sequence
 from nice.adapters.antigravity import AntigravityAdapter
 from nice.adapters.codex import CodexAdapter
 from nice.adapters.simple_acp import iter_acp_options
-from nice.adapters.registry import get_provider_spec, create_adapter
+from nice.adapters.deepseek_harness import decode_dsh_model
+from nice.adapters.registry import DSH_OPENKODO_1214, get_provider_spec, create_adapter
 from nice.config import APPROVED_PROFILES, ModelProfileName, Provider
 from nice.runtime.process import (resolve_agy_executable, resolve_codex_executable,
                                   resolve_claude_executable, resolve_dsh_executable, resolve_opencode_executable,
@@ -329,10 +330,11 @@ async def _discover_simple(provider, cwd, *, custom_argv=None, timeout_s=22.0):
         data = await adapter.discover_catalog(work_cwd)
         provider_id = provider.value
         cli_version = await version_probe or data.get("version") or "unknown"
-        levels = tuple(data.get("reasoning_levels") or ())
+        levels = tuple(v for v in data.get("reasoning_levels") or () if v)
         raw_models = data.get("models") or []
         current = data.get("current_model") or ""
         ready_routes: set[str] = set()
+        ready_models: set[str] = set()
         auth: bool | None = None
         if provider == Provider.DEEPSEEK_HARNESS:
             # DSH's fresh session/new must resolve the selected route. Its official/account
@@ -342,6 +344,18 @@ async def _discover_simple(provider, cwd, *, custom_argv=None, timeout_s=22.0):
                     and any(m.get("id") == current for m in raw_models)):
                 auth = True
                 ready_routes.add(route)
+            elif current == DSH_OPENKODO_1214:
+                # DSH can echo a configured model even if it was absent from
+                # listModels. Require its advertised options, not just the ID.
+                if levels and any(m.get("id") == current and m.get("label")
+                                  and m["label"] not in (current, current.partition("/")[2])
+                                  and decode_dsh_model(m["label"]) != current
+                                  for m in raw_models):
+                    ready_models.add(current)
+                ready_models.update(m["id"] for m in raw_models if
+                                    m["id"].startswith("deepseek-official/") and m.get("confirmed_efforts"))
+                if ready_models:
+                    auth = True
         else:
             try:
                 connected = _opencode_connections(await auth_probe) if auth_probe is not None else None
@@ -360,8 +374,8 @@ async def _discover_simple(provider, cwd, *, custom_argv=None, timeout_s=22.0):
                               if re.fullmatch(r"[\w.-]+/[\w./:@+-]{1,150}", line, flags=re.ASCII)]
         models = tuple(
             DiscoveredModelOption(id=m["id"], display_name=m.get("label") or m["id"],
-                                  supported_reasoning_efforts=levels if m["id"] == current else (),
-                                  provider=provider_id, available=m["id"].partition("/")[0] in ready_routes)
+                                  supported_reasoning_efforts=levels if m["id"] == current else tuple(m.get("confirmed_efforts") or ()),
+                                  provider=provider_id, available=m["id"] in ready_models or m["id"].partition("/")[0] in ready_routes)
             for m in raw_models
         )
         ok = any(m.available for m in models)

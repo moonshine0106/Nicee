@@ -3,6 +3,7 @@ import { AcceptanceChecklist } from "./AcceptanceEvidence";
 import { gateFailureTitle } from "./gateFailureTitle";
 import { WebResult } from "./WebResult";
 import { useWebScreenshot } from "./WebScreenshot";
+import { canContinue } from "../../shared/iteration";
 
 function latestVariant(candidates: WorkflowCandidateDto[], id: string, decided: boolean) {
   const versions = candidates.filter(c => c.node_id === id)
@@ -27,12 +28,13 @@ function resultText(c: WorkflowCandidateDto) {
   return review.verdict === "approved" ? "测试和审阅通过" : "测试通过 · 审阅未通过";
 }
 
-export function VariantComparison({ versions: { decided, a, b }, mission, busy, selectedId, onSelect, showEvidence, repairFor }: {
+export function VariantComparison({ versions: { decided, a, b }, mission, busy, selectedId, onSelect, showEvidence, repairFor, onContinue }: {
   versions: ReturnType<typeof comparisonVersions>;
   mission: string;
   busy: boolean;
   selectedId: string | null;
   onSelect: (id: string) => void;
+  onContinue?: (candidate: WorkflowCandidateDto) => void;
   showEvidence: boolean;
   repairFor: (candidate: WorkflowCandidateDto) => ((requirement: string) => void) | undefined;
 }) {
@@ -51,6 +53,8 @@ export function VariantComparison({ versions: { decided, a, b }, mission, busy, 
                 onClick={() => onSelect(c.candidate_id)}>
                 {decided ? "查看" : "选择并检查"}{label}
               </button>
+              {onContinue && canContinue(c) && <button type="button" className="btn-secondary" disabled={busy}
+                onClick={() => onContinue(c)}>基于{label}继续修改</button>}
               <p className="text-muted">{resultText(c)} · {c.files_changed.length} 个文件 · <code>{c.candidate_head_sha.slice(0, 8)}</code></p>
               {c.web && <WebResult key={`${c.candidate_id}:${c.candidate_head_sha}`} candidate={c} mission={mission}
                 shot={i === 0 ? shotA : shotB} other={i === 0 ? shotB : shotA} busy={busy} showInteractions={showEvidence} />}

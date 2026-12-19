@@ -14,7 +14,8 @@ interface Screenshot {
 }
 
 // A refreshed task may replace a candidate while its screenshot is still loading.
-export function useWebScreenshot(mission: string, candidate: WorkflowCandidateDto | null | undefined, variant?: "A" | "B") {
+export function useWebScreenshot(mission: string, candidate: WorkflowCandidateDto | null | undefined,
+  variant?: "A" | "B", exactRevision = false) {
   const id = candidate?.candidate_id;
   const sha = candidate?.candidate_head_sha;
   const key = candidate?.web?.screenshot
@@ -27,7 +28,9 @@ export function useWebScreenshot(mission: string, candidate: WorkflowCandidateDt
     let active = true;
     async function load(key: string, id: string) {
       try {
-        const result = await window.niceDesktop.webResult(mission, id, "image");
+        const result = exactRevision
+          ? await window.niceDesktop.webResult(mission, id, "image", sha)
+          : await window.niceDesktop.webResult(mission, id, "image");
         if (!active) return;
         if (!result.ok || !result.image) throw new Error("Missing screenshot");
         const img = new Image();
@@ -40,7 +43,7 @@ export function useWebScreenshot(mission: string, candidate: WorkflowCandidateDt
     }
     void load(key, id);
     return () => { active = false; };
-  }, [mission, id, key]);
+  }, [mission, id, key, sha, exactRevision]);
 
   if (!key || !sha) return null;
   return { key, variant, label: variant ? `方案 ${variant}` : "网页", revision: sha.slice(0, 8),

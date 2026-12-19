@@ -74,8 +74,9 @@ async def main():
         git("-c", "user.name=Nice", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
         (root / "ride.js").unlink()  # Preview must use the commit even after worktree cleanup.
         mission = SimpleNamespace(goal="鹈鹕骑自行车动画")
+        run = SimpleNamespace(snapshot_json="{}")
         store = SimpleNamespace(db_path=root / "smoke.db", workflow_requirements=lambda _: [],
-                                get_mission=lambda _: mission)
+                                get_mission=lambda _: mission, get_workflow_run=lambda _: run)
         candidate = SimpleNamespace(mission_id="smoke", candidate_head_sha=git("rev-parse", "HEAD"))
 
         def send(data):
@@ -93,6 +94,13 @@ async def main():
             send(report)
         assert screenshot_path(store, candidate).read_bytes().startswith(b"\xff\xd8")
         mission.goal = "鹈鹕骑自行车动画，要求能自由调节速度"
+        send(await web.check(store, candidate, root))
+        # Re-check speed even when only the earlier version requested it.
+        mission.goal = "调整标题的字号"
+        run.snapshot_json = json.dumps({"wish_text": mission.goal, "iteration": {"requirements": [
+            {"requirement": "骑行动画能调节速度", "policy": "keep", "previous_status": "passed"},
+            {"requirement": "支持暂停", "policy": "retired", "previous_status": "passed"},
+        ]}})
         send(await web.check(store, candidate, root))
         access = web.open(root, candidate, "index.html")
         send(access)

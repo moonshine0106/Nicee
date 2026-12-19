@@ -31,9 +31,13 @@ const api: NiceDesktopApi = {
   },
   projectNotes: (handle, notes) => ipcRenderer.invoke("nice:project-notes", handle, notes),
   advanceQueue: (mission) => ipcRenderer.invoke("nice:advance-queue", mission),
-  submitWish: (handle, generation, request, node) =>
-    ipcRenderer.invoke("nice:submit-wish", handle, generation, request, node),
-  webResult: (mission, candidate, action) => ipcRenderer.invoke("nice:web-result", mission, candidate, action),
+  previewIteration: (handle, generation, request, input) =>
+    ipcRenderer.invoke("nice:preview-iteration", handle, generation, request, input),
+  submitWish: (handle, generation, request, node, iteration) =>
+    ipcRenderer.invoke("nice:submit-wish", handle, generation, request, node, ...(iteration ? [iteration] : [])),
+  webResult: (mission, candidate, action, expectedHead) => ipcRenderer.invoke("nice:web-result", mission, candidate, action, expectedHead),
+  getProjectBill: handle => ipcRenderer.invoke("nice:project-bill", handle),
+  getVersionFileChanges: (left, right) => ipcRenderer.invoke("nice:version-file-changes", left, right),
   openWorkspace: (workspaceHandle) => ipcRenderer.invoke("nice:open-workspace", workspaceHandle),
   discoverModels: (workspaceHandle, background) => ipcRenderer.invoke("nice:discover-models", workspaceHandle, background),
   listPresets: () => ipcRenderer.invoke("nice:list-presets"),

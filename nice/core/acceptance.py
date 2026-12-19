@@ -56,6 +56,10 @@ def _requirement(raw: object) -> str:
     return f"{text[:458]}… [{_digest(text)}]"
 
 
+def requirement_id(text: str) -> str:
+    return f"acceptance-{_digest(text)}"
+
+
 def normalize_requirements(raw: object, limit: int = _MAX_REQUIREMENTS) -> list[str]:
     """Return bounded, deduplicated requirement text for a prompt or checklist."""
     requirements = dict.fromkeys(_requirement(item) for item in _items(raw))
@@ -98,19 +102,25 @@ def normalize_results(raw: object) -> list[dict]:
         previous = by_requirement.get(requirement)
         if previous is None or _result_priority(result) > _result_priority(previous):
             by_requirement[requirement] = result
-    return list(by_requirement.values())[:_MAX_ROWS]
+    return list(by_requirement.values())
 
 
-def review_checklist_instructions(criteria: list[str]) -> str:
+def review_checklist_instructions(criteria: list[str], *, optional: list[str] | None = None) -> str:
     """Ask the reviewer to evaluate the exact requirements represented in the checklist."""
-    requirements = normalize_requirements(criteria, limit=2 * _MAX_REQUIREMENTS)
+    requirements = normalize_requirements(criteria, limit=_MAX_INPUT_ITEMS)
+    optional = normalize_requirements(optional, limit=_MAX_INPUT_ITEMS)
+    optional_prompt = (
+        '下列历史项允许调整。结果可以写入 acceptance_results，变化或缺证不计入整体阻断项。\n'
+        + json.dumps(optional, ensure_ascii=False) + '\n'
+    ) if optional else ''
     return (
         '在最终审查 JSON 中补充 acceptance_results 数组。每项含字符串 requirement、status、evidence、verification。\n'
         '逐项核对下面的要求。requirement 原样照填。status 只用 passed、failed 或 unverified。'
+        '针对当前候选收集证据；改动中未出现的保留项同样需要检查。'
         'evidence 写观察到的具体结果，例如输出与预期差异、交互前后状态或代码位置和行为。'
         'verification 写实际采用的检查方法。没有足够证据时填 unverified，并说明缺少什么。'
         '整体审查结论、未执行的命令和仅描述检查步骤均不能作为逐项通过证据。'
-        '不要自行新增验收要求。清单为空时返回空数组。\n'
+        '不要自行新增验收要求。没有适用条目时返回空数组。\n' + optional_prompt +
         '验收要求（JSON 数据）\n' + json.dumps(requirements, ensure_ascii=False)
     )
 
@@ -176,12 +186,14 @@ def _web_results(web: dict) -> list[dict]:
     return results
 
 
-def build_acceptance(*, goals: list[str], criteria: list[str], review: dict, web: dict) -> list[dict]:
+def build_acceptance(*, goals: list[str], criteria: list[str], review: dict, web: dict,
+                     historical: list[dict] = ()) -> list[dict]:
     """Combine exact requirement matches and explicitly scoped supplemental evidence."""
     review = review if isinstance(review, dict) else {}
     web = web if isinstance(web, dict) else {}
     planned = normalize_requirements(criteria)
     requested = normalize_requirements(_items(goals)[1:] if planned else goals)
+    inherited = {item["requirement"]: item for item in historical}
     rows: dict[str, dict] = {}
 
     def priority(result: dict, source: str) -> tuple[int, int, bool, bool]:
@@ -195,11 +207,13 @@ def build_acceptance(*, goals: list[str], criteria: list[str], review: dict, web
         previous = rows.get(requirement)
         if previous is not None and priority(result, source) <= priority(previous, previous["source"]):
             return
-        rows[requirement] = {"id": f"acceptance-{_digest(requirement)}", **result, "source": source}
+        rows[requirement] = {"id": requirement_id(requirement), **result, "source": source}
 
     for source, requirements in (("plan", planned), ("user", requested)):
         for requirement in requirements:
             add(_result(requirement, "unverified"), source)
+    for requirement in inherited:
+        add(_result(requirement, "unverified"), "user")
     for result in normalize_results(review.get("acceptance_results")):
         if result["requirement"] in rows:
             add(result, "review")
@@ -216,4 +230,12 @@ def build_acceptance(*, goals: list[str], criteria: list[str], review: dict, web
             if requirement not in rows:
                 add(_result(requirement, "unverified"), "review")
 
-    return list(rows.values())[:_MAX_ROWS]
+    for requirement, item in inherited.items():
+        row = rows[requirement]
+        if item["policy"] == "retired":
+            row = {"id": row["id"], "source": "user", **_result(requirement, "unverified")}
+        rows[requirement] = {
+            **row, "policy": item["policy"], "previous_status": item["previous_status"],
+            "regression": item["policy"] == "keep" and item["previous_status"] == "passed" and row["status"] == "failed",
+        }
+    return list(rows.values())[:max(_MAX_ROWS, len(set(planned + requested) | inherited.keys()))]

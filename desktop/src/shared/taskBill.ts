@@ -1,4 +1,4 @@
-import type { MissionDetailDto, WorkflowNodeRunDto, WorkflowRunDetailDto } from "./types";
+import type { CostTotals, MissionDetailDto, WorkflowNodeRunDto, WorkflowRunDetailDto } from "./types";
 
 import { providerLabel } from "./types";
 
@@ -15,6 +15,17 @@ function timing(sum: number | null, timed: number | undefined, count: number) {
   if (!count || timed === 0 || sum == null || !Number.isFinite(sum) || sum <= 0) return "未知";
   if (timed == null) return `${seconds(sum)}（覆盖范围未知）`;
   return timed < count ? `${seconds(sum)}（部分：${timed}/${count} 条有计时）` : seconds(sum);
+}
+
+export function costRow(row: CostTotals) {
+  const format = (n: number | null) => n == null ? "—" : n.toLocaleString("zh-CN");
+  const unknown = row.calls - row.measured - row.estimated;
+  return {
+    calls: row.calls ? format(row.calls) : "未记录",
+    measured: format(row.measured_tokens), estimated: format(row.estimated_tokens),
+    coverage: !row.calls ? "用量未知" : unknown ? unknown + " 次用量未知" : "",
+    time: timing(row.duration_s, row.timed, row.calls),
+  };
 }
 
 function latestFeedback(node: WorkflowNodeRunDto) {

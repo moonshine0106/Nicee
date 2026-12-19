@@ -439,10 +439,12 @@ export function App() {
               }));
             }
           }}
-          onWorkflowDetailUpdated={(detail) =>
+          onWorkflowDetailUpdated={(detail, continueFromView) =>
             setStudio((cur) => {
               const follow = detail.workflow_run?.parent_mission_id;
-              const select = follow && follow === cur.activeMissionDetail?.summary.mission_id;
+              const select = follow && (follow === cur.activeMissionDetail?.summary.mission_id ||
+                (continueFromView === cur.selectedMissionHandle &&
+                  continueFromView === cur.activeMissionDetail?.summary.mission_handle));
               return applyMissionDetail({ ...cur, busyAction: null, errorBanner: null,
                 ...(select ? { selectedMissionHandle: detail.summary.mission_handle } : {}) }, detail);
             })

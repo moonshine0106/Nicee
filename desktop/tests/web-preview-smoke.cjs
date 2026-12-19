@@ -63,6 +63,16 @@ async function run() {
     assert.equal(speed.interactions[0].status, "passed", JSON.stringify(speed));
     assert.equal(speed.image_sha256, require("node:crypto").createHash("sha256").update(Buffer.from(result.image, "base64")).digest("hex"));
     console.log("RIDE_SPEED_PASS", JSON.stringify(speed.interactions[0]));
+    const inherited = await read();
+    assert.equal(inherited.speed, true);
+    assert.equal(inherited.playback, false);
+    const retest = await checkWebPreview(inherited);
+    worker.stdin.write(JSON.stringify({ ...retest, request: inherited.request }) + "\n");
+    const verified = await read();
+    assert.equal(verified.status, "passed", JSON.stringify(verified));
+    assert.ok(verified.interactions.some(item => item.kind === "speed" && item.status === "passed"));
+    assert.ok(!verified.interactions.some(item => item.kind === "playback"));
+    console.log("INHERITED_SPEED_PASS");
     const access = await read();
     await openWebPreview(access, () => worker.stdin.end("close\n"));
     const [win] = BrowserWindow.getAllWindows();

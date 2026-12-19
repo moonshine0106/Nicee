@@ -14,6 +14,7 @@ import threading
 from urllib.parse import quote, unquote, urlsplit
 
 from nice.adapters.base import MissionError
+from nice.core.iteration_requirements import snapshot_new_requirements, snapshot_requirements
 from nice.core.scrubbing import scrub_secret_text
 from nice.core.workspace import _run_git_raw_bytes
 
@@ -27,10 +28,10 @@ MIME = {".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
 
 def interaction_goals(goal: str) -> dict[str, bool]:
     """Request bounded built-in probes only. Never turn model text into executable steps."""
-    parts = re.split(r"[。！？!?\n；;]", goal.lower())
+    parts = re.split(r"[。！？!?\n；;，,]", goal.lower())
     def requested(pattern: str) -> bool:
         return any(re.search(pattern, part) and not re.search(
-            r"(?:不要|无需|不必|不需要|不用|禁止|do not |don't |without ).{0,12}(?:" + pattern + ")", part,
+            r"(?:不要|无需|不必|不需要|不用|禁止|移除|删除|去掉|取消|废弃|do not |don't |without ).{0,12}(?:" + pattern + ")", part,
         ) for part in parts)
 
     theme = requested(r"夜间模式|暗色模式|亮色模式|深色模式|浅色模式|主题切换|切换.{0,6}主题|明暗切换|"
@@ -44,6 +45,16 @@ def interaction_goals(goal: str) -> dict[str, bool]:
         "theme": theme,
         "persistTheme": theme and requested(r"记住|保存主题|刷新.{0,16}(?:保持|保留|仍|不变)|持久化|remember|persist|survive.{0,8}reload"),
     }
+
+
+def candidate_interaction_goals(snapshot: dict, goal: str, additions: list[str]) -> dict[str, bool]:
+    if not isinstance(snapshot.get("iteration"), dict):
+        return interaction_goals("\n".join([goal, *additions]))
+    historical = [item["requirement"] for item in snapshot_requirements(snapshot) if item["policy"] == "keep"]
+    current = snapshot_new_requirements(snapshot)
+    if current is None:
+        current = [snapshot.get("wish_text") or ""]
+    return interaction_goals("\n".join([*current, *additions, *historical]))
 
 
 def interaction_records(raw: object) -> list[dict[str, str]]:
@@ -190,11 +201,13 @@ class WebPreviews:
             preview.close()
 
     async def check(self, store, candidate, root: Path) -> dict:
-        from nice.core.workflow_changes import with_requirements
-        mission = with_requirements(store.get_mission(candidate.mission_id), [
-            r for r in store.workflow_requirements(candidate.mission_id)
+        mission = store.get_mission(candidate.mission_id)
+        run = store.get_workflow_run(candidate.mission_id)
+        snapshot = json.loads(run.snapshot_json) if run else {}
+        additions = [
+            r["request"] for r in store.workflow_requirements(candidate.mission_id)
             if r["node_id"] == candidate.node_id and r["attempt_no"] <= candidate.attempt_no
-        ])
+        ]
         changed = json.loads(candidate.files_changed_json)
         assets = await asyncio.to_thread(_assets, root, candidate.candidate_head_sha)
         preview = Preview(root, assets, changed)
@@ -206,7 +219,7 @@ class WebPreviews:
         future = self.pending[request] = asyncio.get_running_loop().create_future()
         try:
             self.emit({"event": "web_check", "payload": {**preview.access, "request": request,
-                       **interaction_goals(mission.goal)}})
+                       **candidate_interaction_goals(snapshot, mission.goal, additions)}})
             result = await asyncio.wait_for(future, timeout=30)
             status = result.get("status")
             report = {"status": status if status in ("passed", "failed") else "unknown",

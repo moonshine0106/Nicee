@@ -12,6 +12,10 @@ import type {
   ConfirmWorkflowCheckpointRequest,
   GenerateWorkflowDagResult,
   LaunchMissionRequest,
+  IterationPreview,
+  FileChanges,
+  ProjectBill,
+  VersionRef,
   MissionActionResult,
   MissionDetailDto,
   MissionPreset,
@@ -38,6 +42,7 @@ import type {
 } from "../src/shared/types";
 import { isValidOpaqueHandle, isValidSafeInt } from "../src/shared/types";
 import { WORKFLOW_NODE_ID_RE } from "../src/shared/workflowGraph";
+import { validIteration } from "../src/shared/iteration";
 import {
   APP_ORIGIN,
   APP_SCHEME,
@@ -491,13 +496,31 @@ function registerIpcHandlers(themeFile: string): void {
     return rpc.ok && rpc.result ? { ok: true, mission: workflowRegistry.registerRpcMissionDetail(rpc.result) }
       : { ok: false, error: rpc.error };
   });
+  ipcMain.handle("nice:preview-iteration", async (event, handle: unknown, generation: unknown, request: unknown,
+                                                  input: unknown) => {
+    requireAuthorizedSender(event);
+    const mission = workflowRegistry.getMissionByHandle(handle);
+    const root = mission && workflowRegistry.getWorkspaceRoot(mission.workspaceHandle);
+    const client = ensureWorkflowClient();
+    if (!root || !mission || !client || mission.ownerGeneration !== generation ||
+        typeof request !== "string" || !request.trim() || request.length > 2000 ||
+        !validIteration(mission.detail?.workflow_run, input, false)) {
+      return { ok: false, error: { code: "INVALID_WISH", message: "无法预览，请重新打开任务并选择版本。" } };
+    }
+    const rpc = await client.request<IterationPreview>("preview_iteration", {
+      repo_path: root, workspace_handle: mission.workspaceHandle, mission_id: mission.missionId,
+      owner_generation: generation, request, iteration: input,
+    });
+    return rpc.ok ? { ok: true, preview: rpc.result } : { ok: false, error: rpc.error };
+  });
   ipcMain.handle("nice:submit-wish", async (event, handle: unknown, generation: unknown, request: unknown,
-                                             node: unknown): Promise<MissionActionResult> => {
+                                             node: unknown, iteration?: unknown): Promise<MissionActionResult> => {
     requireAuthorizedSender(event);
     const mission = workflowRegistry.getMissionByHandle(handle);
     const run = mission?.detail?.workflow_run;
     const root = mission && workflowRegistry.getWorkspaceRoot(mission.workspaceHandle);
-    const validTarget = node === null ? run?.status === "completed"
+    const validTarget = iteration !== undefined ? node === null && validIteration(run, iteration, true)
+      : node === null ? run?.status === "completed"
       : typeof node === "string" && run?.status === "running" && run.change_targets?.includes(node);
     if (!root || !mission || mission.ownerGeneration !== generation || !validTarget ||
         typeof request !== "string" || !request.trim() || request.length > 2000) {
@@ -507,17 +530,50 @@ function registerIpcHandlers(themeFile: string): void {
     if (!client) return { ok: false, error: { code: "WORKER_UNAVAILABLE", message: "无法连接工作区。" } };
     const rpc = await client.request<MissionDetailDto>(node === null ? "continue_wish" : "add_requirement", {
       repo_path: root, mission_id: mission.missionId, owner_generation: generation, request, node_id: node,
+      workspace_handle: mission.workspaceHandle, ...(iteration === undefined ? {} : { iteration }),
     });
     if (!rpc.ok || !rpc.result) return { ok: false, error: rpc.error };
     return { ok: true, mission: workflowRegistry.registerRpcMissionDetail(rpc.result) };
   });
 
-  ipcMain.handle("nice:web-result", async (event, handle: unknown, id: unknown, action: unknown) => {
+  ipcMain.handle("nice:project-bill", async (event, handle: unknown) => {
+    requireAuthorizedSender(event);
+    const mission = workflowRegistry.getMissionByHandle(handle);
+    const client = mission && ensureWorkflowClient();
+    if (!mission || !client) return { ok: false };
+    const rpc = await client.request<ProjectBill>("project_bill", {
+      mission_id: mission.missionId, workspace_handle: mission.workspaceHandle,
+    });
+    return rpc.ok && rpc.result && rpc.result.mission_id === mission.missionId
+      ? { ok: true, bill: rpc.result } : { ok: false, error: rpc.error };
+  });
+
+  ipcMain.handle("nice:version-file-changes", async (event, left: VersionRef, right: VersionRef) => {
+    requireAuthorizedSender(event);
+    const resolveVersion = (ref: VersionRef) => {
+      const mission = workflowRegistry.getMissionByHandle(ref?.mission_handle);
+      const candidate = mission?.detail?.workflow_run?.candidates?.find(c => c.candidate_id === ref.candidate_id);
+      if (!mission || !candidate || candidate.mission_id !== mission.missionId ||
+          candidate.candidate_head_sha !== ref.candidate_head_sha) return;
+      return { mission_id: mission.missionId, workspace_handle: mission.workspaceHandle,
+        candidate_id: candidate.candidate_id, candidate_head_sha: candidate.candidate_head_sha };
+    };
+    const a = resolveVersion(left), b = resolveVersion(right);
+    const client = a && b && a.workspace_handle === b.workspace_handle && ensureWorkflowClient();
+    if (!client || !a || !b) return { ok: false, error: { code: "STALE_VERSION", message: "版本已变化，请重新选择。" } };
+    const result = await client.request<FileChanges>("version_file_changes", {
+      workspace_handle: a.workspace_handle, left: a, right: b,
+    });
+    return result.ok && result.result ? { ok: true, ...result.result } : { ok: false, error: result.error };
+  });
+
+  ipcMain.handle("nice:web-result", async (event, handle: unknown, id: unknown, action: unknown, expectedHead?: unknown) => {
     requireAuthorizedSender(event);
     const mission = workflowRegistry.getMissionByHandle(handle);
     const candidate = mission?.detail?.workflow_run?.candidates?.find(c => c.candidate_id === id);
     const unavailable = { ok: false, error: { code: "WEB_PREVIEW_UNAVAILABLE", message: "无法打开该版本，请刷新任务后重试。" } };
     if (!mission || !candidate || candidate.mission_id !== mission.missionId) return unavailable;
+    if (expectedHead !== undefined && expectedHead !== candidate.candidate_head_sha) return unavailable;
     try {
       if (action === "folder") {
         const root = candidate.status === "merged" ? workflowRegistry.getWorkspaceRoot(mission.workspaceHandle)
@@ -529,7 +585,9 @@ function registerIpcHandlers(themeFile: string): void {
       if (!client || !candidate.web) return unavailable;
       const params = { mission_id: mission.missionId, candidate_id: candidate.candidate_id };
       if (action === "image") {
-        const rpc = await client.request<{ image: string }>("web_screenshot", params);
+        const rpc = await client.request<{ image: string }>("web_screenshot", {
+          ...params, candidate_head_sha: candidate.candidate_head_sha,
+        });
         return rpc.ok && rpc.result ? { ok: true, image: rpc.result.image } : unavailable;
       }
       if (action !== "open") return unavailable;

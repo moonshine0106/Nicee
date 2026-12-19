@@ -29,7 +29,10 @@ export function AcceptanceChecklist({ candidate, planned = [], onRepair }: {
   }));
   if (!items.length) return null;
   const counts = { passed: 0, failed: 0, unverified: 0 };
-  for (const item of items) counts[item.status] += 1;
+  const active = items.filter(item => item.policy !== "retired");
+  const retired = items.filter(item => item.policy === "retired");
+  const regressions = active.filter(item => item.regression).length;
+  for (const item of active) counts[item.status] += 1;
   return <section className="acceptance-checklist evidence-panel" aria-label="需求验收清单"
     key={candidate ? `${candidate.candidate_id}:${candidate.candidate_head_sha}` : "plan"}>
     <header className="evidence-header">
@@ -41,16 +44,20 @@ export function AcceptanceChecklist({ candidate, planned = [], onRepair }: {
         <EvidenceStatus status="unverified" count={counts.unverified} />
       </div>
     </header>
+    {regressions > 0 && <p className="iteration-regression" role="status">发现 {regressions} 项功能退化，上一版通过，本版未通过。</p>}
     <ul className="evidence-list">
-      {items.map(item => <li key={item.id}>
+      {active.map(item => <li key={item.id}>
         <details>
           <summary>
             <NiceIcon icon={ChevronRight} />
             <span className="evidence-label">{item.requirement}</span>
+            {item.regression && <strong className="text-err">功能退化</strong>}
+            {item.policy && <span className="iteration-change">{item.policy === "keep" ? "必须保留" : "允许调整"}</span>}
             <span className="evidence-source">{SOURCE_LABELS[item.source]}</span>
             <EvidenceStatus status={item.status} />
           </summary>
           <dl className="evidence-detail">
+            {item.previous_status && <><dt>上一版</dt><dd>{STATUS_LABELS[item.previous_status]}</dd></>}
             <dt>证据</dt><dd>{item.evidence || "暂无记录"}</dd>
             {item.verification && <><dt>验证方式</dt><dd>{item.verification}</dd></>}
             {item.status === "failed" && onRepair && <dd className="evidence-repair">
@@ -62,6 +69,10 @@ export function AcceptanceChecklist({ candidate, planned = [], onRepair }: {
         </details>
       </li>)}
     </ul>
+    {retired.length > 0 && <details className="iteration-requirements">
+      <summary>已废弃 · {retired.length} 项</summary>
+      {retired.map(item => <p key={item.id} className="text-muted">{item.requirement}</p>)}
+    </details>}
   </section>;
 }
 

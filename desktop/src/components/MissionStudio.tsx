@@ -51,7 +51,7 @@ interface MissionStudioProps {
   onSelectMission: (missionHandle: string) => Promise<void>;
   onRecoverMission: (req: MissionRecoveryRequest) => Promise<void>;
   onOpenPendingDialog: () => void;
-  onWorkflowDetailUpdated?: (detail: MissionDetailDto) => void;
+  onWorkflowDetailUpdated?: (detail: MissionDetailDto, continueFromView?: string) => void;
   onWorkflowActionError?: (error: BridgeErrorPayload | null) => void;
 }
 
@@ -281,6 +281,8 @@ export function MissionStudio({
                   baseId={baseId}
                   activeMission={activeMission}
                   workflowRun={activeMission.workflow_run}
+                  recent={studio.missions}
+                  onSelectMission={handle => { clearInboxNavigation(); void onSelectMission(handle); }}
                   attentionTarget={currentTarget}
                   onLocalBusyChange={setLocalRunBusy}
                   onSuggestion={onGoalChange}

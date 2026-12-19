@@ -22,7 +22,7 @@ from typing import Any, Awaitable, Callable, Iterable, Sequence
 import uuid
 
 from nice.adapters.base import MissionError
-from nice.adapters.registry import ACTIVE_PROVIDERS, get_provider_spec
+from nice.adapters.registry import ACTIVE_PROVIDERS, DSH_OPENKODO_1214, get_provider_spec
 from nice.config import (
     APPROVED_PROFILES,
     DEFAULT_PROTECTED_PATH_PATTERNS,
@@ -436,11 +436,15 @@ def _pick_model_from_catalog(
     catalog: Sequence[dict[str, Any]],
     *,
     provider: str,
-    preferred_model: str,
+    preferred_model: str | None = None,
     preferred_reasoning: str,
 ) -> WorkflowNodeModel:
     provider_entries = [e for e in catalog if e["provider"] == provider]
     avail_entries = [e for e in provider_entries if e.get("available", True)]
+    if preferred_model is None:
+        preferred_model = get_provider_spec(provider).default_model
+        if provider == Provider.DEEPSEEK_HARNESS and any(e["native_model"] == DSH_OPENKODO_1214 for e in avail_entries):
+            preferred_model = DSH_OPENKODO_1214
     chosen = next((e for e in avail_entries if e["native_model"] == preferred_model), None)
     if chosen is None and avail_entries:
         chosen = avail_entries[0]
@@ -484,7 +488,7 @@ def choose_planner_model(catalog: Sequence[dict[str, Any]]) -> WorkflowNodeModel
     if provider is None:
         return None
     return _pick_model_from_catalog(catalog, provider=provider.value,
-                                    preferred_model="gemini-4-neon" if provider == Provider.ANTIGRAVITY else get_provider_spec(provider).default_model,
+                                    preferred_model="gemini-4-neon" if provider == Provider.ANTIGRAVITY else None,
                                     preferred_reasoning="medium")
 
 
@@ -694,6 +698,7 @@ def validate_generated_workflow_policy(
     budget_policy: BudgetPolicy | None = None,
     diff_truncated_requires_codex: bool = False,
     require_deliverable: bool = False,
+    inherited_high_risk: bool = False,
     now_epoch_s: float | None = None,
 ) -> WorkflowPolicyValidationResult:
     """Mandatory 5-rule pre-freeze policy gate for generated / auto-routed workflows.
@@ -730,6 +735,7 @@ def validate_generated_workflow_policy(
         goal=goal,
         declared_protected_paths=declared_protected_paths,
     )
+    is_high_risk = is_high_risk or inherited_high_risk
 
     violations: list[WorkflowPolicyViolation] = []
     warnings: list[dict[str, Any]] = []
@@ -1076,32 +1082,31 @@ def _build_template_graph(
     m_neon_med = _pick_model_from_catalog(
         catalog,
         provider=non_final_provider,
-        preferred_model="gemini-4-neon" if non_final_provider == "antigravity" else get_provider_spec(non_final_provider).default_model,
+        preferred_model="gemini-4-neon" if non_final_provider == "antigravity" else None,
         preferred_reasoning="medium",
     )
     m_neon_high = _pick_model_from_catalog(
         catalog,
         provider=non_final_provider,
-        preferred_model="gemini-4-neon" if non_final_provider == "antigravity" else get_provider_spec(non_final_provider).default_model,
+        preferred_model="gemini-4-neon" if non_final_provider == "antigravity" else None,
         preferred_reasoning="high",
     )
     m_h2_med = _pick_model_from_catalog(
         catalog,
         provider=non_final_provider,
-        preferred_model=get_provider_spec(non_final_provider).default_model,
         preferred_reasoning="medium",
     )
     review_provider = next((p for p in available if p != non_final_provider), non_final_provider if available else "codex")
     m_rev_med = _pick_model_from_catalog(
         catalog,
         provider=review_provider,
-        preferred_model="gemini-4-neon" if review_provider == "antigravity" else get_provider_spec(review_provider).default_model,
+        preferred_model="gemini-4-neon" if review_provider == "antigravity" else None,
         preferred_reasoning="medium",
     )
     m_rev_high = _pick_model_from_catalog(
         catalog,
         provider=review_provider,
-        preferred_model="gemini-4-neon" if review_provider == "antigravity" else get_provider_spec(review_provider).default_model,
+        preferred_model="gemini-4-neon" if review_provider == "antigravity" else None,
         preferred_reasoning="high",
     )
 

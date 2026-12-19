@@ -438,6 +438,7 @@ def _parse_final_review_json(
     *,
     expected_base_sha: str | None = None,
     expected_head_sha: str | None = None,
+    scope_candidate_findings: bool = False,
 ) -> dict[str, Any]:
     obj = extract_single_json_object(raw_text)
     verdict = str(obj.get("verdict") or "").strip().upper()
@@ -462,9 +463,12 @@ def _parse_final_review_json(
     reviewed_head = reviewed_head.strip()
 
     reason = None
-    if obj.get("unverified") or (verdict == "REVIEW_FAIL" and not raw_full):
+    unverified = obj.get("unverified")
+    if (unverified and (not scope_candidate_findings or not isinstance(unverified, list))) or (
+        verdict == "REVIEW_FAIL" and not raw_full
+    ):
         verdict, reason = "REVIEW_BLOCK", "REVIEW_UNVERIFIED"
-    elif verdict == "REVIEW_FAIL" and (raw_approved or not valid_blockers(blocking)):
+    elif verdict == "REVIEW_FAIL" and (raw_approved or not scope_candidate_findings and not valid_blockers(blocking)):
         verdict, reason = "REVIEW_BLOCK", "REVIEW_REASON_CONFLICT"
     is_approved = (raw_approved is True) and (verdict == "REVIEW_PASS") and (len(blocking) == 0)
     if verdict == "REVIEW_PASS" and not is_approved:
@@ -472,7 +476,7 @@ def _parse_final_review_json(
             "FINAL_REVIEW_CONFLICT",
             "Final review `REVIEW_PASS` requires `approved=true` and empty `blocking_issues`.",
         )
-    if verdict in ("REVIEW_PASS", "REVIEW_FAIL"):
+    if scope_candidate_findings or verdict in ("REVIEW_PASS", "REVIEW_FAIL"):
         if expected_base_sha is not None and reviewed_base != expected_base_sha:
             raise MissionError(
                 "FINAL_REVIEW_SHA_MISMATCH",

@@ -49,11 +49,13 @@ from nice.adapters.registry import ACTIVE_PROVIDERS, create_adapter, get_provide
 from nice.config import PermissionMode, Provider
 from nice.core.approval import ApprovalBroker
 from nice.core.acceptance import build_acceptance
-from nice.core.candidate_acceptance import candidate_checklist, load_checklist, mock_results
+from nice.core.candidate_acceptance import candidate_checklist, enforce_checklist, load_checklist, mock_results
 from nice.core.rework import ledger, limits
 from nice.core.web_preview import WebPreviews, screenshot_path
 from nice.core.project_context import input_context, input_summary, project_notes
 from nice.core.workflow_changes import continuation, request_text, with_requirements
+from nice.core.iteration import iteration_summary, prepare_iteration
+from nice.core.version_compare import version_file_changes
 from nice.core.discovery import discover_provider_capabilities
 from nice.core.models import (
     ApprovalRecord,
@@ -544,7 +546,10 @@ def _serialize_workflow_candidates_dto(
 
         meta_by_receipt = {r.receipt_id: review_meta(r) for r in c_revs}
         checklist = candidate_checklist(snapshot, mission.goal, c, writers.get((c.node_id, c.attempt_no)), requests)
-        acceptance = build_acceptance(goals=checklist.goals, criteria=checklist.criteria, review=bound_details, web=web)
+        acceptance = build_acceptance(goals=checklist.goals, criteria=checklist.criteria, review=bound_details,
+                                      web=web, historical=checklist.historical)
+        if ready_to_merge and checklist.historical:
+            ready_to_merge = enforce_checklist({**bound_details, "approved": True}, checklist)["approved"]
         active_flags = (
             {
                 "same_provider_review": bool(meta_by_receipt[valid_rev.receipt_id].get("same_provider_review")),
@@ -838,6 +843,7 @@ def _read_mission_bundle(
             "snapshot": snap_obj.get("workflow") if isinstance(snap_obj, dict) else None,
             "rework": ledger(node_runs, snap_obj.get("rework_limits") or limits()),
             "parent_mission_id": snap_obj.get("parent_mission_id"),
+            "iteration": {k: v for k, v in (snap_obj.get("iteration") or {}).items() if k != "template"} or None,
             "dependency": store.dependency(mission_id) if wf_run.status == "queued" else None,
             "inputs": snap_obj.get("inputs"),
             "change_targets": snap_obj.get("change_targets", []),
@@ -881,8 +887,8 @@ def _read_mission_bundle(
         workspace_handle=workspace_handle,
     )
 
-    if wf_run and snap_obj.get("parent_mission_id") and snap_obj.get("wish_text"):
-        summary_dto["goal"] = snap_obj["wish_text"]
+    if wf_run:
+        summary_dto.update(iteration_summary(snap_obj))
     telemetry_summary_dto = store.summarize_mission_telemetry(mission_id)
     if wf_run is not None and wf_run.status in ("completed", "failed", "cancelled"):
         telemetry_summary_dto["gate_timing"] = store.summarize_candidate_gate_timing(mission_id)
@@ -2119,7 +2125,7 @@ class WorkflowWorkerServer:
             self._push_mission_snapshot(mid)
             raise
 
-    def _start_mission(self, params: dict[str, Any]) -> dict[str, Any]:
+    def _start_mission(self, params: dict[str, Any], *, iteration: dict | None = None) -> dict[str, Any]:
         store, dag_sched = self._require_bound()
         repo_root = self._validate_bound_repo_path(params)
         if params.get("workspace_handle"):
@@ -2212,6 +2218,8 @@ class WorkflowWorkerServer:
         enforce_generated_policy = self._parse_strict_bool(params, "enforce_generated_policy", False)
         declared_protected_paths = self._parse_strict_declared_protected_paths(params)
         catalog = getattr(self, "_last_models_catalog", None)
+        if iteration and not catalog:
+            catalog = None
         if raw_workflow is not None:
             graph = parse_and_validate_workflow_graph(raw_workflow)
             if raw_stage_map is not None and has_conflicting_stage_models(graph, raw_stage_map):
@@ -2284,6 +2292,7 @@ class WorkflowWorkerServer:
             require_acceptance=True,
             parent_mission_id=params.get("parent_mission_id"),
             wish_text=params.get("wish_text"),
+            iteration=iteration,
             target_branch=target_branch,
             max_concurrency=raw_max_concurrency,
             mock_mode=mock_mode,
@@ -2327,6 +2336,17 @@ class WorkflowWorkerServer:
         )
 
     def _handle_request(self, req_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method in ("project_bill", "version_file_changes"):
+            store, _ = self._require_bound()
+            root = self._validate_bound_repo_path(params)
+            if self._bound_workspace_handle != params.get("workspace_handle"):
+                raise MissionError("WORKSPACE_MISMATCH", "项目已切换，请重新打开。")
+            if method == "version_file_changes":
+                return version_file_changes(store, root, params.get("left"), params.get("right"))
+            mission = store.get_mission(str(params.get("mission_id", "")))
+            if not mission or Path(mission.repo_root).resolve() != root or mission.status == "planner_scope":
+                raise MissionError("MISSION_NOT_FOUND", "当前项目中找不到这条任务。")
+            return store.project_bill(mission)
         if method in ("project_notes", "advance_queue"):
             store, _ = self._require_bound()
             self._validate_bound_repo_path(params)
@@ -2340,7 +2360,7 @@ class WorkflowWorkerServer:
                 raise MissionError("MISSION_NOT_FOUND", "排队任务不存在。")
             self._advance_queue(mid)
             return _serialize_mission_bundle(store, mid, workspace_handle=self._bound_workspace_handle)
-        if method in ("continue_wish", "add_requirement"):
+        if method in ("continue_wish", "add_requirement", "preview_iteration"):
             store, scheduler = self._require_bound()
             root = self._validate_bound_repo_path(params)
             mid = str(params.get("mission_id") or "")
@@ -2348,6 +2368,18 @@ class WorkflowWorkerServer:
             text = request_text(params.get("request"))
             if type(generation) is not int or self._mission_generations.get(mid, generation) != generation:
                 raise MissionError("STALE_MISSION_GENERATION", "任务已更新，请重新打开。")
+            if method == "preview_iteration" or (method == "continue_wish" and "iteration" in params):
+                if params.get("workspace_handle", self._bound_workspace_handle) != self._bound_workspace_handle:
+                    raise MissionError("WORKSPACE_MISMATCH", "项目已切换，请重新打开。")
+                preview = method == "preview_iteration"
+                prepared = prepare_iteration(store, root, mid, generation, text, params.get("iteration", {}),
+                                             getattr(self, "_last_models_catalog", None), preview=preview)
+                if preview:
+                    return prepared
+                launch, frozen = prepared
+                if frozen["source"] and any(not task.done() for task in self._candidate_tasks.get(mid, ())):
+                    raise MissionError("ITERATION_BUSY", "当前版本正在处理，请稍后继续。")
+                return self._start_mission(launch, iteration=frozen)
             if method == "continue_wish":
                 return self._start_mission(continuation(store, root, mid, generation, text))
             scheduler.add_requirement(mid, str(params.get("node_id") or ""), generation, text)
@@ -2365,6 +2397,8 @@ class WorkflowWorkerServer:
             if not candidate or candidate.mission_id != params.get("mission_id"):
                 raise MissionError("CANDIDATE_NOT_FOUND", "找不到本次任务的候选版本。")
             report = store.web_check(candidate)
+            if "candidate_head_sha" in params and params["candidate_head_sha"] != candidate.candidate_head_sha:
+                raise MissionError("STALE_VERSION", "版本已更新，请重新选择。")
             if method == "web_screenshot" and report.get("screenshot"):
                 image = screenshot_path(store, candidate).read_bytes()
                 if report.get("image_sha256") and hashlib.sha256(image).hexdigest() != report["image_sha256"]:
@@ -2505,7 +2539,8 @@ class WorkflowWorkerServer:
             store, _ = self._require_bound()
             limit = max(1, min(int(params.get("limit") or 50), 200))
             summaries: list[dict[str, Any]] = []
-            for m, has_pend, is_dag in store.list_mission_summary_rows(limit=limit):
+            rows = store.list_mission_summary_rows(limit=limit)
+            for m, has_pend, is_dag, lineage in rows:
                 item = asdict(m)
                 item.update(
                     _build_electron_summary(
@@ -2515,6 +2550,7 @@ class WorkflowWorkerServer:
                         workspace_handle=self._bound_workspace_handle,
                     )
                 )
+                item.update(iteration_summary(lineage))
                 summaries.append(item)
             return {"missions": summaries}
 

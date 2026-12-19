@@ -7,12 +7,53 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from nice.adapters.registry import ACTIVE_PROVIDERS, create_adapter, get_provider_spec
+from nice.adapters.registry import ACTIVE_PROVIDERS, DSH_OPENKODO_1214, create_adapter, get_provider_spec
+from nice.adapters.simple_acp import _choices
 from nice.config import Provider
 from nice.core import discovery as d
 
 
 class ProviderRegistryAndDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dsh_1214_preferred_with_independent_official_receipts(self):
+        primary = DSH_OPENKODO_1214
+        pro = "deepseek-official/deepseek-v4-pro"
+        flash = "deepseek-official/deepseek-flash"
+        other = "openkodo/unconfirmed"
+        account = "deepseek-account/deepseek-flash"
+
+        def snapshot(selected, label="DeepSeek V4.1 Flash 1214"):
+            names = {pro: "Pro", flash: "Flash", account: "Account", primary: label, other: "Other"}
+            options = [{"group": route, "options": [
+                {"value": json.dumps(m.split("/")), "name": n} for m, n in names.items() if m.startswith(route + "/")
+            ]} for route in ("deepseek-official", "deepseek-account", "openkodo")]
+            efforts = ("", "low", "medium", "high") if selected == primary else ("off", "high", "max")
+            return {"configOptions": [
+                {"id": "model", "options": options, "currentValue": json.dumps(selected.split("/"))},
+                {"id": "reasoning_effort", "options": [{"value": e} for e in efforts], "currentValue": efforts[0]},
+            ]}
+
+        adapter = create_adapter(Provider.DEEPSEEK_HARNESS, cwd=".", custom_argv=["unused"])
+        async def discover(initial, replies):
+            with patch.object(adapter, "_new", return_value=("temp", _choices(initial))), \
+                    patch.object(adapter, "_request", side_effect=replies) as request, \
+                    patch.object(d, "create_adapter", return_value=adapter):
+                result = await d.discover_dsh_models(".", custom_argv=["unused"])
+                for call in request.await_args_list:
+                    self.assertEqual(call.args[0], "session/set_config_option")
+                    self.assertEqual(json.loads(call.args[1]["value"])[0], "deepseek-official")
+                return result
+
+        result = await discover(snapshot(primary), [snapshot(pro), snapshot(primary)])
+        self.assertEqual([m.id for m in result.models if m.available], [primary, pro])
+        self.assertEqual(result.models[0].supported_reasoning_efforts, ("low", "medium", "high"))
+        self.assertEqual(result.models[1].supported_reasoning_efforts, ("off", "high", "max"))
+        result = await discover(snapshot(primary), [TimeoutError()])
+        self.assertEqual([m.id for m in result.models if m.available], [primary])
+        result = await discover(snapshot(primary, primary.split("/")[1]), [RuntimeError(), snapshot(flash)])
+        self.assertEqual([m.id for m in result.models if m.available], [flash])
+        result = await discover(snapshot(pro), [])
+        self.assertEqual([m.id for m in result.models if m.available], [pro, flash])
+
     def test_active_factories_do_not_fall_back(self):
         self.assertEqual([create_adapter(p, cwd=".").provider for p in ACTIVE_PROVIDERS], list(ACTIVE_PROVIDERS))
         self.assertEqual([p for p in ACTIVE_PROVIDERS if get_provider_spec(p).capabilities.supports_quota_probe], [Provider.CODEX])

@@ -103,9 +103,14 @@ function main(): void {
         { cwd: DESKTOP_ROOT, encoding: "utf8", timeout: 30000 });
       assert.match(l2Smoke, /L2_GATES_SMOKE_PASS/);
       assert.match(l2Smoke, /PROVIDER_UI_SMOKE_PASS/);
+      const comparisonSmoke = execFileSync(electronBin,
+        [path.join(DESKTOP_ROOT, "tests", "version-comparison-smoke.cjs"), path.join(tmp, "comparison")],
+        { cwd: DESKTOP_ROOT, encoding: "utf8", timeout: 30000 });
+      assert.match(comparisonSmoke, /VERSION_COMPARISON_SMOKE_PASS/);
       const webSmoke = execFileSync(electronBin, [path.join(DESKTOP_ROOT, "tests", "web-preview-smoke.cjs"), py, "", tmp],
         { cwd: DESKTOP_ROOT, encoding: "utf8", timeout: 70000 });
       assert.match(webSmoke, /RIDE_SPEED_PASS/);
+      assert.match(webSmoke, /INHERITED_SPEED_PASS/);
       assert.match(webSmoke, /WEB_PREVIEW_INTERACTION_PASS/);
       assert.match(webSmoke, /WEB_PREVIEW_SMOKE_PASS/);
     }

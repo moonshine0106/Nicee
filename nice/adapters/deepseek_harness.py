@@ -6,7 +6,8 @@ from pathlib import Path
 import tempfile
 
 from nice.adapters.base import ModelPolicyViolationError
-from nice.adapters.simple_acp import AcpDialect, SimpleAcpAdapter
+from nice.adapters.registry import DSH_OPENKODO_1214
+from nice.adapters.simple_acp import AcpDialect, SimpleAcpAdapter, _choices
 from nice.config import PermissionMode, Provider
 from nice.runtime.process import resolve_dsh_executable
 
@@ -95,7 +96,37 @@ class DeepSeekHarnessAdapter(SimpleAcpAdapter):
 
     async def discover_catalog(self, cwd):
         async with self._ownership:
-            return await super().discover_catalog(cwd)
+            deadline = asyncio.get_running_loop().time() + self._rpc_timeout
+            sid, found = await self._new(cwd)
+            data = self._describe_catalog(found)
+            if data["current_model"] != DSH_OPENKODO_1214 or "model" not in found:
+                return data
+            # Only the disposable discovery session changes selection. A listed
+            # official model can lack credentials or support different efforts.
+            option = found["model"]
+            mapping = self._model_map(option)
+            data["models"].sort(key=lambda item: item["id"] != data["current_model"])
+            deadline = min(deadline - 0.5, asyncio.get_running_loop().time() + 3.0)
+            for item in data["models"]:
+                model = item["id"]
+                if not model.startswith("deepseek-official/"):
+                    continue
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        reply = await self._request("session/set_config_option", {
+                            "sessionId": sid, "configId": option.key, "value": mapping[model][0],
+                        })
+                    actual = _choices(reply)
+                except TimeoutError:
+                    break
+                except Exception:
+                    # Failure to resolve a backup must not discard the primary.
+                    continue
+                if ("model" in actual and decode_dsh_model(actual["model"].current) == model
+                        and model in self._model_map(actual["model"])
+                        and "reasoning" in actual):
+                    item["confirmed_efforts"] = [v for v in actual["reasoning"].values if v]
+            return data
 
     async def run_turn(self, session, prompt, **kwargs):
         # A concurrent session setup may not replace the process under an in-flight prompt.

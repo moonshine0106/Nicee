@@ -1,4 +1,4 @@
-# Nice Studio v0.6.0 架构与工作流规范
+# Nice Studio 0.7.1 架构与工作流规范
 
 > 本文说明当前源码的桌面架构。操作示例见[工作台图解](studio-guide.md)。开发入口见[源码导航](../AGENTS.md)。当前项目策略的撤销何时生效，见 [Phase 4E 授权截止点](phase4e-authorization-cutoff.md)。
 
@@ -74,6 +74,13 @@
 2. [网页预览](../nice/core/web_preview.py)从候选提交读取静态资源，按任务描述选择内置检查。[Electron 交互检查](../desktop/electron/webInteraction.ts)记录键鼠操作前后的运动、画面或配色。缺少可靠观测时保留待验证状态。
 3. 新桌面任务要求终审逐项提供依据和核对方法。缺项或结论矛盾会阻止直接通过。补证复用原候选和有效测试。合并前[合并服务](../nice/core/workflow_merge.py)再次检查对应版本的审阅记录。
 4. [证据汇总](../nice/core/acceptance.py)区分任务计划、用户要求、模型审阅和浏览器实测。[验收面板](../desktop/src/components/studio/AcceptanceEvidence.tsx)按版本显示清单与交互记录。可用[阅读器示例](acceptance-0.6.md)核对界面。
+
+### 续改、版本对比与累计用量
+
+- [续改预览](../nice/core/iteration.py)根据[历史需求](../nice/core/iteration_requirements.py)、[本轮修改](../nice/core/iteration_changes.py)和[可选流程](../nice/core/iteration_routes.py)计算建议。提交时重新核验预览。选择未合并的候选时，[起点校验](../nice/core/iteration_base.py)会检查来源任务、仓库、候选提交以及它与目标分支的关系。
+- 终审证据不足时，[调度器](../nice/core/workflow_scheduler.py)可以安排只读补证，复用在同一提交上仍有效的测试。定向修复会产生新的候选和验证记录。[返工规则](../nice/core/rework.py)限制预算和重复尝试。
+- [版本对比](../nice/core/version_compare.py)先核验两端的任务和提交，再列出文件变化。[桌面端](../desktop/src/components/studio/VersionComparison.tsx)按版本显示截图和需求差异。
+- [任务账单](../nice/core/store.py)按本轮、来源任务链、同一 Git 仓库分别统计。新分支不会改写来源链的记录。其他分支和独立规划会计入整个项目。详见[六轮示例](iteration-0.7.md#用六轮骑行示例核对版本和用量)。
 
 ### 候选审阅超时与恢复
 

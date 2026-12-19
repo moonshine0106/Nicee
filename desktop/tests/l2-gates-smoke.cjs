@@ -509,6 +509,24 @@ async function check() {
   await openTab("node");
   pushDetail();
   await wait(() => js("document.querySelector('.web-result img')?.naturalWidth === 4"), "finished web preview");
+  let billRequests = 0;
+  ipcMain.handle("nice:project-bill", (_, handle) => {
+    assert.equal(handle, summary.mission_handle);
+    billRequests++;
+    const row = { calls: 1, measured: 1, estimated: 0, measured_tokens: 500, estimated_tokens: null,
+      timed: 1, duration_s: 3 };
+    return { ok: true, bill: { mission_id: run.mission_id, current: row,
+      lineage: {...row, tasks: 2, covered: 1}, project: {...row, tasks: 3, covered: 2,
+        measured_tokens: 15480, estimated_tokens: 2030, calls: 3, estimated: 1},
+      providers: [{...row, provider: "codex"}], planning_calls: 0 } };
+  });
+  assert.equal(billRequests, 0);
+  await js("document.querySelector('.run-bill > summary').click()");
+  await wait(() => js("document.querySelector('.project-bill')?.innerText.includes('15,480')"), "project ledger");
+  assert.match(await js("document.querySelector('.project-bill').innerText"), /2,030[\s\S]*1 次用量未知/);
+  await js("document.querySelector('.project-bill button').click()");
+  await wait(() => billRequests === 2, "refresh ledger");
+  await js("document.querySelector('.run-bill > summary').click()");
   assert.match(await js("document.querySelector('.web-result').innerText"), /两帧有变化[\s\S]*未验证[\s\S]*头盔/);
   const checklist = () => js("document.querySelector('.acceptance-checklist')?.innerText");
   assert.match(await checklist(), /版本 2 · dddddddd/);
@@ -553,7 +571,26 @@ async function check() {
   assert.equal(await panelHas("动画调速"), false);
   assert.equal(await js("!!document.querySelector('.web-thumbnail')"), false);
   await openTab("node");
+  current.acceptance = [
+    {id:"speed", requirement:"保留调速", status:"failed", previous_status:"passed", policy:"keep", regression:true,
+      source:"review", evidence:"滑块失效", verification:"比较速度"},
+    {id:"legacy", requirement:"旧标题", status:"unverified", policy:"retired", source:"user"},
+  ];
+  pushDetail();
+  await wait(() => js("!!document.querySelector('.iteration-regression')"), "regression warning");
+  assert.match(await checklist(), /未通过 1\s+待验证 0/);
+  assert.match(await checklist(), /已废弃 · 1 项/);
   const wishes = [];
+  const previewCalls = [];
+  ipcMain.handle("nice:preview-iteration", (_, handle, generation, request, input) => {
+    previewCalls.push(input);
+    return { ok: true, preview: { target_branch: "main", target_sha: "1".repeat(40), source: input.source,
+      token: "e".repeat(64), recommended: "feature", reason: "先规划，再实现与独立审阅。",
+      options: [{id:"feature",label:"常规改动",description:"测试后独立审阅",calls:3,delivery_mode:"confirm"},
+        {id:"deep",label:"完整四阶段",description:"包含方案审阅",calls:4,delivery_mode:"confirm"}],
+      requirements: [{id:"acceptance-speed",requirement:"支持调速",previous_status:"passed",
+        policy:input.policies["acceptance-speed"] || "keep"}] } };
+  });
   ipcMain.handle("nice:submit-wish", (_, ...args) => {
     wishes.push(args);
     return { ok: false, error: { message: "回显测试" } };
@@ -563,17 +600,21 @@ async function check() {
     await js("(() => {const input = document.querySelector('.wish-form input');" +
       "Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'增加夜景');" +
       "input.dispatchEvent(new Event('input',{bubbles:true}));})()");
-    await wait(() => js("!!document.querySelector('.wish-form button:enabled')"), "submit enabled");
+    await wait(() => js("!!document.querySelector('.wish-form button[type=submit]:enabled')"), "submit enabled");
     await js("document.querySelector('.wish-form button').click()");
     await wait(() => js("document.querySelector('.wish-form')?.innerText.includes('回显测试')"), "wish submitted");
   }
   await sendWish("继续许愿");
+  assert.equal(wishes[0][4].route, "auto");
+  assert.equal(wishes[0][4].source, null);
+  assert.equal(wishes[0][4].token, "e".repeat(64));
   run.status = detail.summary.status = "running";
   run.change_targets = ["write"];
   run.requirements = [{ seq: 1, node_id: "write", attempt_no: 4, request: "保留速度" }];
   pushDetail();
   await sendWish("追加要求");
-  assert.deepEqual(wishes, [[summary.mission_handle, 1, "增加夜景", null], [summary.mission_handle, 1, "增加夜景", "write"]]);
+  assert.deepEqual(wishes.map(args => args.slice(0,4)), [[summary.mission_handle, 1, "增加夜景", null], [summary.mission_handle, 1, "增加夜景", "write"]]);
+  assert.equal(wishes[1].length, 4);
   assert.ok(await js("document.body.innerText.includes('保留速度')"));
   const { missionNotice } = require("../dist-electron/electron/missionNotice");
   assert.equal(missionNotice(detail), null);
@@ -637,12 +678,33 @@ async function check() {
   await wait(() => js("!document.querySelector('.screenshot-dialog[open]')"), "escape screenshot");
   assert.equal(webActions.length, beforeGallery);
   assert.equal(await js("!!document.querySelector('.variant-card[data-selected=true], .wf-candidate-detail')"), false);
-  await js("document.querySelectorAll('.variant-card > button')[1].click()");
+  await js("document.querySelector('.version-history summary').click()");
+  assert.equal(await js("document.querySelectorAll('.version-link').length"), 2);
+  await js("document.querySelectorAll('.variant-card > button:not([aria-pressed])')[1].click()");
+  await wait(() => js("document.querySelector('[aria-label=续改起点]')?.value==='cand_variant_b'"), "continue from B");
+  await js("(() => {const input = document.querySelector('.wish-form input');" +
+    "Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'增加夜景');" +
+    "input.dispatchEvent(new Event('input',{bubbles:true}));})()");
+  await wait(() => js("document.querySelector('.iteration-plan')?.innerText.includes('预计 3 次')"), "preview route");
+  await js("document.querySelector('.iteration-requirements summary').click()");
+  await js("(() => {const s=document.querySelector('.iteration-requirements select');s.value='flexible';s.dispatchEvent(new Event('change',{bubbles:true}));})()");
+  await wait(() => js("!!document.querySelector('.iteration-plan') && document.querySelector('.iteration-requirements select').value==='flexible'"), "retention");
+  await js("(() => {const s=document.querySelector('[aria-label=续改流程]');s.value='deep';s.dispatchEvent(new Event('change',{bubbles:true}));})()");
+  await wait(() => js("document.querySelector('.iteration-plan')?.innerText.includes('预计 4 次')"), "override route");
+  assert.equal(wishes.length, 2);
+  await js("document.querySelector('.wish-form button[type=submit]').click()");
+  await wait(() => wishes.length === 3, "launch iteration");
+  assert.equal(wishes[2][4].source.candidate_id, "cand_variant_b");
+  assert.equal(wishes[2][4].policies["acceptance-speed"], "flexible");
+  assert.equal(wishes[2][4].route, "deep");
+  assert.equal(previewCalls.at(-1).source.candidate_id, "cand_variant_b");
+  assert.equal(await js("!!document.querySelector('.variant-card[data-selected=true]')"), false);
+  await js("document.querySelectorAll('.variant-card > button[aria-pressed]')[1].click()");
   await wait(() => panelHas("确认合并方案 B"), "select B");
   assert.ok(await panelHas("variant_b 调速"));
   assert.ok(await panelHas("variant_b 实测"));
   assert.equal(await panelHas("variant_a 实测"), false);
-  await js("document.querySelectorAll('.variant-card > button')[0].click()");
+  await js("document.querySelectorAll('.variant-card > button[aria-pressed]')[0].click()");
   await wait(() => panelHas("确认合并方案 A"), "switch to A");
   // A retry may restart version numbering. Inspecting B must not change the recorded winner.
   Object.assign(run.candidates[0], { status: "merged", ready_to_merge: false });
@@ -652,8 +714,8 @@ async function check() {
   pushDetail();
   await wait(() => js("document.body.innerText.includes('查看方案 B')"), "merged variants");
   assert.equal(await js("document.querySelectorAll('.variant-card > p > code')[1].textContent"), "dddddddd");
-  await js("document.querySelectorAll('.variant-card > button')[1].click()");
-  await wait(() => js("document.querySelectorAll('.variant-card > button')[1].getAttribute('aria-pressed') === 'true'"), "inspect B");
+  await js("document.querySelectorAll('.variant-card > button[aria-pressed]')[1].click()");
+  await wait(() => js("document.querySelectorAll('.variant-card > button[aria-pressed]')[1].getAttribute('aria-pressed') === 'true'"), "inspect B");
   assert.equal(await js("document.querySelector('.variant-card[data-selected=true] h3').innerText"), "方案 B · 未选用");
   assert.equal(await js("document.querySelector('.variant-card h3').innerText"), "方案 A · 已合并");
   assert.equal(await panelHas("确认合并"), false);

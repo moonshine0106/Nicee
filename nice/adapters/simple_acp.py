@@ -220,6 +220,9 @@ class SimpleAcpAdapter:
 
     async def discover_catalog(self, cwd):
         _, found = await self._new(cwd)
+        return self._describe_catalog(found)
+
+    def _describe_catalog(self, found):
         model = found.get("model", _Choice("", "", {}))
         return {"models":[{"id":m, "label":v[1]} for m,v in self._model_map(model).items()],
                 "current_model": self.dialect.decode_model_id(model.current),

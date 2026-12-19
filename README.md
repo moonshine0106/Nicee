@@ -1,12 +1,16 @@
-# Nice Studio 0.6.0
+# Nice Studio 0.7.1
 
 **本地多智能体协作桌面工作台**。让不同的 AI 分工规划、写代码和审阅，在合并前逐项核对需求。
 
-`Windows x64 便携版` · `Electron + React` · `纯 Python 3.13 标准库（零第三方依赖）` · `本机 CLI`
+`Windows x64` · `Electron + React` · `Python 3.13 标准库` · `本机 CLI`
 
-[下载 Windows x64 便携版](https://github.com/moonshine0106/Nicee/releases/download/v0.6.0/Nice-0.6.0-Windows-x64.zip) · [发布说明与校验文件](https://github.com/moonshine0106/Nicee/releases/tag/v0.6.0) · [第一次使用](docs/studio-guide.md) · [逐项验收](docs/acceptance-0.6.md)
+[从源码运行 0.7.1](#从源码开发与打包) · [第一次使用](docs/studio-guide.md) · [逐项验收](docs/acceptance-0.6.md) · [续改、版本对比与累计账单](docs/iteration-0.7.md)
 
-**v0.6.0 新增需求验收清单和网页交互实测。** 比如你要求阅读器记住夜间模式，Nice 会在支持的静态网页上点击开关、比较配色，再刷新一次。打开验收记录，就能分清是切换没有生效，还是刷新后丢了设置。
+**0.7.1 可以接着未合并的方案改。** 比如你喜欢方案 B 的雪山公路，想把白天改成夜晚，保留调速和暂停功能。选中 B，写下修改要求，核对要保留的功能，就能在新任务里继续。改完后可以并排看两版截图、需求和文件变化。
+
+![在版本时间线中对比白天和夜晚的骑行页面，下方列出了需求和文件变化](docs/assets/version-comparison-0.7.1.png)
+
+> **版本选择**　`main` 分支的源码版本为 **0.7.1**。目前的 [Windows x64 便携包](https://github.com/moonshine0106/Nicee/releases/download/v0.6.0/Nice-0.6.0-Windows-x64.zip) 和[校验文件](https://github.com/moonshine0106/Nicee/releases/tag/v0.6.0) 对应 **0.6.0**。要使用续改、版本对比和累计账单，请从源码启动。
 
 > **说明**：此项目仅为本人做着自用，功能上已被成熟产品吊打。
 
@@ -23,6 +27,8 @@
 - **安排分工**。写下目标，附上截图或文本，给规划、方案审阅、实现和终审分别选模型。也可以在画布上并行收集两份意见，再汇总给执行模型。
 - **跟进任务**。代码在独立 Git 工作树里修改。运行时可以看模型发言、追加要求，或用 `Ctrl + K` 找回最近的任务。
 - **核对需求**。逐条查看证据和验证方式。静态网页支持实测动画调速、播放或暂停、主题切换和刷新后的配色。不能确认的交互会标为「待验证」。
+- **接着改**。从「版本时间线」选起点，预览哪些要求要保留、允许调整或废弃。启动前可查看推荐流程、预计调用次数和合并方式。
+- **核对用量**。「任务账单」分别列出本轮、沿当前版本追溯的历次任务和整个项目的用量。查看历史证据与账单不会调用模型。
 - **决定交付方式**。可以让满足条件的改动自动合并，也可以先保留候选。想比较两种实现时，使用双方案竞选，检查两边的测试、审阅和网页预览后再选一个合并。
 
 [图解一次完整任务](docs/studio-guide.md) · [从源码启动](#从源码开发与打包)
@@ -43,10 +49,11 @@
 
 ---
 
-## 快速开始（Windows x64 便携版）
+## 快速开始
 
 ### 环境要求
-- **运行应用本身**：便携包已内置桌面端与官方嵌入版 **Python 3.13.17**，**无需单独安装 Python 或 Node.js**。
+- **运行 0.7.1 源码**需要 Git、Python 3.13 和 Node.js 24。请按[源码启动步骤](#从源码开发与打包)安装依赖。
+- **运行 0.6.0 便携版**可直接解压启动。包内含桌面端和嵌入版 Python 3.13.17。
 - **运行真实 AI 任务**需要 Git 和至少一个已配置的本机 CLI。绑定项目后，在「模型与供应商」检查模型列表。Claude Code 目前仅通过模拟测试，真实登录、第三方 API 和模型调用尚未验证。
 
 ### 模型与供应商
@@ -57,12 +64,20 @@
 
 首页使用四阶段流程时，点「配置模型」或任一阶段，可以调整供应商、模型和推理档位。也可以从供应商的模型列表中点「分配」选择阶段。点「应用到草稿」后修改才生效，已保存的预设保持不变。自定义流程请在「编辑画布」中逐个配置节点。
 
+使用 DeepSeek Harness 的用户可以在本机 ACP 配置中启用 OpenKodo 1214。0.7.1 在 DSH 报告该模型为当前可用模型时优先选用它，也支持手动选用可用的官方模型。[查看识别条件和切换步骤](docs/studio-guide.md#在-deepseek-harness-中选择模型)
+
 ### 使用步骤
-1. 从 [v0.6.0 发布页](https://github.com/moonshine0106/Nicee/releases/tag/v0.6.0) 下载 `Nice-0.6.0-Windows-x64.zip`。如需校验，在下载目录用 PowerShell 运行 `Get-FileHash .\Nice-0.6.0-Windows-x64.zip -Algorithm SHA256`，与同名 `.sha256` 文件中的值核对。
-2. **完整解压整个压缩包**（保留完整目录结构，不要单独拖出 `Nice.exe`），双击 `Nice.exe` 启动 **Nice Studio**。
+1. **启动 Nice Studio**。使用 0.7.1 时[从源码运行](#从源码开发与打包)。使用 [0.6.0 便携包](https://github.com/moonshine0106/Nicee/releases/tag/v0.6.0) 时，完整解压到新目录后双击 `Nice.exe`。校验压缩包可运行 `Get-FileHash .\Nice-0.6.0-Windows-x64.zip -Algorithm SHA256`，与同名 `.sha256` 文件核对。
+2. **确认模型可用**。在「模型与供应商」查看扫描结果。需要切换分工时，点「配置模型」，选好各阶段后点「应用到草稿」。
 3. **选择工作区**。点「新建项目」选择空文件夹，Nice 会初始化本地 `main` 分支并创建初始提交。已有 Git 项目可点「绑定仓库」，之后可用「切换仓库」更换项目。
 4. **输入目标，启动任务**。测试命令可以全部留空。模型还在扫描时，点「扫描后启动」或按 Ctrl + Enter，扫描成功后会自动启动一次。取消等待、修改目标或更改测试命令都会取消这次排队，草稿保留。
 5. **查看结果**。在「需求验收清单」展开各项，进「候选与合并」看代码差异。默认自动路线和按需生成的流程通常会在满足条件后自动合并。想亲自确认，请在启动前核对交付方式。双方案需要你选定一个版本并确认合并。
+
+### 怎样接着方案 B 改？
+
+在 0.7.1 中打开原任务，在「继续修改」的「起点」选择方案 B。输入下一步要求后，先看「本轮新增和修改」，再展开「历史需求」。若旧功能仍然重要，把它设为「必须保留」。确认预计用量和合并方式后点「开始续改」。
+
+想从已合并的代码开始时，在已完成任务里选择目标分支的「最新提交」，点「继续许愿」。这条路径不含尚未合并的方案。详见[起点选择、返工条件和各流程的预计调用次数](docs/iteration-0.7.md)。
 
 ### 怎样看懂验收结果？
 
@@ -74,7 +89,7 @@
 | 待验证 | 先查缺少哪条证据。终审因证据不足而暂停时，可点「重新审阅并补证」，沿用当前代码和有效测试。 |
 | 未通过 | 先看失败原因。允许返工时，可点「针对这项再修一次」，让执行模型带着这条反馈修改并重新验证。 |
 
-补证和返工都会调用模型。网页实测面向可以直接打开的静态页面，依赖后端或构建步骤的项目请另配测试。参见[验收示例与支持范围](docs/acceptance-0.6.md)。
+0.7.1 开启自动返工且预算充足时，缺少证据的终审会先在原提交上只读补查一次。发现有复现依据的缺陷后，再交给实现模型定向修复。补证和返工都会调用模型。网页实测面向可以直接打开的静态页面，依赖后端或构建步骤的项目请另配测试。参见[验收示例与支持范围](docs/acceptance-0.6.md)。
 
 ### 测试命令可以一直留空吗？
 
@@ -101,19 +116,17 @@
 
 ## 从源码开发与打包
 
-建议使用 **Windows x64**、**Node.js 24**、**Python 3.13** 与 **Git**。在仓库根目录打开 PowerShell。
+建议使用 **Windows x64**、**Node.js 24**、**Python 3.13** 与 **Git**。首次下载时在 PowerShell 运行以下命令。已有源码的用户可以从仓库根目录直接进入 `desktop`。
 
 ```powershell
-# 1. 安装桌面端依赖并以开发模式启动
-cd desktop
+git clone https://github.com/moonshine0106/Nicee.git
+Set-Location Nicee
+Set-Location desktop
 npm ci
 npm run start
-
-# 2. 干净重建并生成 Windows x64 便携 ZIP（输出至根目录 dist/）
-npm run package:win
 ```
 
-`npm run package:win` 会重新编译 Electron 主进程与 Vite 前端，下载嵌入式 Python 3.13.17 并核对 SHA-256，保留 `zh-CN.pak` 和 `en-US.pak` 两种语言包，收集第三方许可证到 `resources/licenses/`，生成 `dist/Nice-0.6.0-Windows-x64.zip`。
+只想使用工作台，启动后即可绑定项目。想自建便携包，可在 `desktop` 目录运行 `npm run package:win`。脚本会重新编译 Electron 主进程与 Vite 前端，下载嵌入式 Python 3.13.17 并核对 SHA-256，保留中英文语言包，将第三方许可证收集到 `resources/licenses/`。当前源码在本地生成 `dist/Nice-0.7.1-Windows-x64.zip`。
 
 ---
 
@@ -140,7 +153,7 @@ npm run test:fast
 npm run test:all
 
 # 对解压后的便携包运行独立冒烟
-node dist-electron/tests/electron-smoke.js ..\dist\Nice-0.6.0-Windows-x64\Nice.exe
+node dist-electron/tests/electron-smoke.js ..\dist\Nice-0.7.1-Windows-x64\Nice.exe
 ```
 
 按模块过滤或调整并发数：
@@ -191,6 +204,8 @@ Nice/
 │       ├── workflow_candidates.py     # 隔离 worktree 候选提交、L2 门禁归因与 L3 审查
 │       ├── acceptance.py              # 逐项验收结果与证据来源
 │       ├── candidate_acceptance.py    # 将需求绑定到实现轮次，检查终审依据
+│       ├── iteration.py               # 续改预览、起点和历史需求
+│       ├── version_compare.py         # 按候选提交对比版本文件
 │       ├── web_preview.py             # 从候选提交读取静态网页，收集实测结果
 │       ├── workflow_merge.py          # 双 ref / 双 SHA CAS 原子合并服务 (L4)
 │       ├── workflow_policy.py         # 风控分级、受保护路径与固定 SHA diff 校验
@@ -226,6 +241,7 @@ Nice/
 ## 文档导航与版本演进
 
 - [工作台图解](docs/studio-guide.md) · [模型配置与扫描](#模型与供应商) · [Claude Code 接入说明](docs/claude-code.md)
+- [续改和流程选择](docs/iteration-0.7.md) · [版本对比](docs/iteration-0.7.md#对比两个版本) · [累计账单](docs/iteration-0.7.md#查看累计账单)
 - **开发与验收入口**：[AGENTS.md](AGENTS.md) — 源码导航与离线测试入口；数据库结构以 [nice/core/store.py](nice/core/store.py) 为准。
 - **关键专题文档**：
   - [docs/l2-gate-route1-handoff.md](docs/l2-gate-route1-handoff.md) — L2 双档门禁（本地默认 / 严格断网按需）说明
@@ -233,6 +249,8 @@ Nice/
   - [docs/architecture-v0.4.md](docs/architecture-v0.4.md) — 工作流、审阅重试、合并与桌面显示的实现说明
   - [docs/workflow-studio-acceptance.md](docs/workflow-studio-acceptance.md) — Windows 桌面操作与验收清单
 - **版本演进**：
+  - `0.7.1` 识别替换和删除要求，区分补证与定向修复。可对比两版截图、需求和文件，按当前任务、续改历史和整个项目查看用量。支持 DSH 已配置的 OpenKodo 1214。
+  - `0.7.0` 支持基于指定候选继续修改，重新验收历史需求，按改动推荐流程，并在版本时间线上回看来源。
   - `v0.6.0` 新增[需求验收清单、网页交互实测与版本证据](docs/acceptance-0.6.md)。证据不足时可重新审阅，明确失败时可指定一项返工。
   - `v0.5.0` 支持按阶段配置模型、添加附件、排队执行任务和对比两套实现。新版工作台可搜索任务历史、在画布中撤销和重做，并在交付概览检查网页预览与验收结果。
   - `v0.4.0`：收敛为纯桌面 **Nice Studio**，补充按需 DAG 规划、任务账单与配额观测、项目级预授权策略、极简模型发言流，以及双档 L2 质量门禁（默认本地工作树门禁，严格断网按需启用）。

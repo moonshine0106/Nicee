@@ -8,6 +8,8 @@ from typing import Any, Callable, Literal, Sequence
 from nice.adapters.base import AgentAdapter
 from nice.config import DEFAULT_RPC_TIMEOUT_S, Provider
 
+DSH_OPENKODO_1214 = "openkodo/deepseek-v4.1-flash-1214"
+
 
 @dataclass(frozen=True)
 class ProviderCapabilities:

@@ -6,6 +6,8 @@ import type {
   MissionDetailDto,
   MissionEventDto,
   MissionRecoveryRequest,
+  MissionSummaryDto,
+  IterationChoice,
   ModelCatalogEntry,
   WorkflowCandidateDto,
   WorkflowNodeRunDto,
@@ -31,6 +33,10 @@ import { AcceptanceChecklist, WebInteractionEvidence } from "./AcceptanceEvidenc
 import { DeliverySummary } from "./DeliverySummary";
 import { deliveryResult, reviewMatchesRevision } from "../../shared/delivery";
 import { TaskBill } from "./TaskBill";
+import { IterationPanel } from "./IterationPanel";
+import { VersionTimeline } from "./VersionTimeline";
+import { canContinue } from "../../shared/iteration";
+import { canContinueComparedVersion } from "../../shared/versionComparison";
 import { NiceIcon } from "../ui/NiceIcon";
 import {
   NODE_KIND_ICON,
@@ -41,6 +47,8 @@ import {
 } from "./WorkflowCanvas";
 
 interface WorkflowRunViewProps {
+  recent: MissionSummaryDto[];
+  onSelectMission: (handle: string) => void;
   attentionTarget?: AttentionTarget | null;
   onSuggestion?: (goal: string) => void;
   onLocalBusyChange?: (busy: boolean) => void;
@@ -51,7 +59,7 @@ interface WorkflowRunViewProps {
   liveEvents: MissionEventDto[];
   isBusy: boolean;
   onRecoverMission: (req: MissionRecoveryRequest) => Promise<void>;
-  onWorkflowDetailUpdated?: (detail: MissionDetailDto) => void;
+  onWorkflowDetailUpdated?: (detail: MissionDetailDto, continueFromView?: string) => void;
   onWorkflowActionError?: (error: BridgeErrorPayload | null) => void;
 }
 
@@ -123,6 +131,8 @@ function GateFailureNotice({ failure, retry }: { failure: GateFailureDto; retry?
 }
 
 export function WorkflowRunView({
+  recent = [],
+  onSelectMission,
   attentionTarget,
   onSuggestion,
   onLocalBusyChange,
@@ -139,6 +149,8 @@ export function WorkflowRunView({
   const graph = workflowRun.snapshot;
   const competition = graph.delivery_mode === "competition";
   const [wish, setWish] = useState("");
+  const [origin, setOrigin] = useState<WorkflowCandidateDto | null>(null);
+  const [externalOrigin, setExternalOrigin] = useState<{ summary: MissionSummaryDto; run: WorkflowRunDetailDto } | null>(null);
   const [target, setTarget] = useState("");
   const [sendingWish, setSendingWish] = useState(false);
   const [wishError, setWishError] = useState("");
@@ -147,21 +159,24 @@ export function WorkflowRunView({
   const completed = workflowRun.status === "completed";
   const selectedTarget = targets.includes(target) ? target : targets[0];
   const wishInput = useRef<HTMLInputElement>(null);
-  async function submitWish() {
+  async function submitWish(iteration?: IterationChoice) {
     if (!wish.trim() || submitting.current) return;
     submitting.current = true;
     setSendingWish(true);
     setWishError("");
     try {
-      const { mission_handle, owner_generation } = activeMission.summary;
+      const sourceSummary = iteration && externalOrigin ? externalOrigin.summary : activeMission.summary;
+      const { mission_handle, owner_generation } = sourceSummary;
       const res = await window.niceDesktop.submitWish(mission_handle, owner_generation, wish.trim(),
-        completed ? null : selectedTarget);
+        iteration ? null : selectedTarget, iteration);
       if (!res.ok || !res.mission) {
         setWishError(res.error?.message || "提交失败，请刷新后重试。");
         return;
       }
       setWish("");
-      onWorkflowDetailUpdated?.(res.mission);
+      const continuedFromHistory = sourceSummary !== activeMission.summary &&
+        res.mission.workflow_run?.parent_mission_id === sourceSummary.mission_id;
+      onWorkflowDetailUpdated?.(res.mission, continuedFromHistory ? activeMission.summary.mission_handle : undefined);
     } catch {
       setWishError("工作区连接中断，请刷新后核对任务。");
     } finally {
@@ -363,8 +378,8 @@ export function WorkflowRunView({
   }, [attentionTarget]);
 
   useEffect(() => {
-    onLocalBusyChange?.(localBusy !== null);
-  }, [localBusy, onLocalBusyChange]);
+    onLocalBusyChange?.(localBusy !== null || sendingWish);
+  }, [localBusy, sendingWish, onLocalBusyChange]);
   useEffect(() => () => onLocalBusyChange?.(false), [onLocalBusyChange]);
 
   const selectedSpec =
@@ -433,6 +448,8 @@ export function WorkflowRunView({
   const retryL2Review = candidateReview && isL2ReviewBlock(selectedRun?.error_code);
   const retryTimedOutReview = selectedSpec?.kind === "review" && selectedRun?.error_code === "REVIEW_TIMEOUT";
   const retryEvidence = candidateReview && selectedRun?.error_code === "REVIEW_UNVERIFIED";
+  const microCheckpoint = workflowRun.iteration?.route === "micro" && selectedSpec?.kind === "execute"
+    && selectedSpec.pause_after_complete && !selectedRun?.error_code;
   const blockedReview = !retryEvidence && !retryTimedOutReview && !retryL2Review && selectedRun?.review_verdict !== "approved" &&
     (candidateReview || ["REVIEW_REASON_CONFLICT", "REVIEW_UNVERIFIED"].includes(selectedRun?.error_code ?? "") ||
       (selectedSpec?.review_target === "plan" && graph.nodes.some(n => n.execution_mode === "modify_code")));
@@ -514,24 +531,45 @@ export function WorkflowRunView({
     });
   }
 
-  const wishForm = (completed || (workflowRun.status === "running" && selectedTarget)) && (
+  const allowIteration = (completed || workflowRun.status === "paused_for_human") && !hasInflightMerge;
+  const iterationBusy = effectiveBusy || sendingWish;
+  function focusIteration(candidate: WorkflowCandidateDto | null) {
+    setOrigin(candidate);
+    setWishError("");
+    requestAnimationFrame(() => {
+      wishInput.current?.focus({ preventScroll: true });
+      wishInput.current?.closest("form")?.scrollIntoView({ block: "center" });
+    });
+  }
+  function chooseSource(candidate: WorkflowCandidateDto | null) {
+    setExternalOrigin(null);
+    focusIteration(candidate);
+  }
+  function startCompared(candidate: WorkflowCandidateDto, summary: MissionSummaryDto, run: WorkflowRunDetailDto) {
+    if (iterationBusy || !canContinueComparedVersion(run, candidate)) return;
+    setExternalOrigin(summary.mission_id === activeMission.summary.mission_id ? null : { summary, run });
+    focusIteration(candidate);
+  }
+  function inspectVersion(candidate: WorkflowCandidateDto) {
+    setSelectedCandidateId(candidate.candidate_id);
+    setInspectorView("candidates");
+    requestAnimationFrame(() => document.getElementById(baseId + "-candidate-panel")?.scrollIntoView({ block: "start" }));
+  }
+  const wishForm = (workflowRun.status === "running" && selectedTarget && !externalOrigin) && (
     <form className="wish-form" onSubmit={event => { event.preventDefault(); void submitWish(); }}>
       <div className="wish-line">
-        {!completed && targets.length > 1 && <select aria-label="处理节点" className="nice-select"
+        {targets.length > 1 && <select aria-label="处理节点" className="nice-select"
           value={selectedTarget} onChange={e => setTarget(e.target.value)} disabled={sendingWish}>
           {targets.map(id => <option value={id} key={id}>{nodeById.get(id)?.title ?? id}</option>)}
         </select>}
         <input className="nice-input" ref={wishInput} aria-label="修改要求" value={wish} maxLength={2000}
-          placeholder={completed ? "还想改哪里？" : "补充一条要求，在下次交接时处理"}
+          placeholder="补充一条要求，在下次交接时处理"
           disabled={sendingWish} onChange={e => setWish(e.target.value)} />
         <button type="submit" className="btn-primary" disabled={effectiveBusy || sendingWish || !wish.trim()}>
-          {completed ? "继续许愿" : "追加要求"}
+          追加要求
         </button>
       </div>
-      <span className="text-muted">{completed
-        ? competition ? "继续许愿会沿用双方案流程，预计再调用 6 次，返工另计。"
-          : "从目标分支最新提交新建任务，沿用上次流程和测试。未合并的候选仅作参考。"
-        : "由「" + (nodeById.get(selectedTarget)?.title ?? selectedTarget) + "」处理，沿用剩余预算，单独记录新增要求。"}</span>
+      <span className="text-muted">由「{nodeById.get(selectedTarget)?.title ?? selectedTarget}」处理，沿用剩余预算，单独记录新增要求。</span>
       {wishError && <p className="text-err" role="alert">{wishError}</p>}
     </form>
   );
@@ -718,7 +756,7 @@ export function WorkflowRunView({
           }} />}
         {variants && (candidates.length > 0 || !isRunning) && <VariantComparison versions={variants} mission={activeMission.summary.mission_handle}
           busy={effectiveBusy} selectedId={selectedCandidate?.candidate_id ?? null} showEvidence={inspectorView === "node"}
-          repairFor={repairFor} onSelect={id => {
+          repairFor={repairFor} onContinue={allowIteration ? chooseSource : undefined} onSelect={id => {
             setSelectedCandidateId(id);
             setInspectorView("candidates");
             requestAnimationFrame(() => document.getElementById(baseId + "-candidate-panel")?.scrollIntoView({ block: "nearest" }));
@@ -733,7 +771,20 @@ export function WorkflowRunView({
         {inspectorView === "node" && !competition && preview && <AcceptanceChecklist candidate={preview} onRepair={repairFor(preview)} />}
         {candidates.length === 0 && <AcceptanceChecklist planned={plannedAcceptance} />}
       </div>
-      {completed && wishForm}
+      {externalOrigin && <div className="version-continue-context">
+        <span>续改来源 · {externalOrigin.summary.goal}</span>
+        <button type="button" className="btn-inline-link" disabled={iterationBusy}
+          onClick={() => chooseSource(null)}>取消从历史任务续改</button>
+      </div>}
+      {(externalOrigin || (allowIteration && (completed || origin))) && <IterationPanel
+        key={JSON.stringify([externalOrigin?.summary.mission_handle, origin?.candidate_id, origin?.candidate_head_sha])}
+        summary={externalOrigin?.summary ?? activeMission.summary} run={externalOrigin?.run ?? workflowRun} source={origin}
+        onSource={candidate => externalOrigin && candidate ? focusIteration(candidate) : chooseSource(candidate)}
+        wish={wish} setWish={text => { setWish(text); setWishError(""); }} inputRef={wishInput}
+        submit={choice => void submitWish(choice)} busy={iterationBusy} error={wishError} />}
+      <VersionTimeline current={activeMission.summary} recent={recent} run={workflowRun} busy={iterationBusy}
+        inspect={inspectVersion} select={onSelectMission} start={allowIteration ? chooseSource : undefined}
+        startCompared={startCompared} />
       {!!workflowRun.requirements?.length && <div className="run-bill">
         <strong>新增要求 · {workflowRun.requirements.length} 条</strong>
         {workflowRun.requirements.map(item => {
@@ -748,7 +799,8 @@ export function WorkflowRunView({
           {sub.reason === "REPEATED_TIMEOUT" ? " 连续超时" : " 额度不足"}，由 {row.native_model} 替补审阅同一版本</p>;
       })}
       {book && activeFix && <p role="status" className="text-muted">
-        {activeFix.kind === "bootstrap" ? "正在补充测试" : activeFix.kind === "manual" ? "正在按要求再修一次" :
+        {activeFix.evidence_head ? "正在对同一版本补充验收证据，代码保持不变" :
+          activeFix.kind === "bootstrap" ? "正在补充测试" : activeFix.kind === "manual" ? "正在按要求再修一次" :
           `正在修复${activeFix.kind === "test" ? "测试失败" : activeFix.reason.slice(0, 64)} · 已自动返工 ${book.total}/${book.limits.total} 次`}
       </p>}
       {isClosedRun(workflowRun.status) && <TaskBill mission={activeMission} run={workflowRun} />}
@@ -874,7 +926,8 @@ export function WorkflowRunView({
                     <div className="wf-checkpoint-box" role="region" aria-label="人工确认检查点">
                       <span className="wf-field-label">{retryTimedOutReview ? "审阅已暂停" : "等待人工确认"}</span>
                       <p className="wf-run-error-text">
-                        {selectedRun.error_message || "请审阅节点输出和暂停原因，再选择处理方式。"}
+                        {microCheckpoint ? "微调和测试已完成。可以先检查本版，也可以继续独立审阅。审阅通过后仍需确认合并。"
+                          : selectedRun.error_message || "请审阅节点输出和暂停原因，再选择处理方式。"}
                       </p>
                       {!retryTimedOutReview && <textarea
                         className="nice-textarea"
@@ -897,7 +950,7 @@ export function WorkflowRunView({
                             onClick={() => void handleConfirmCheckpoint(selectedSpec.node_id, selectedRun.attempt_no, "continue")}
                           >
                             <NiceIcon icon={Play} />
-                            <span>{retryEvidence ? "重新审阅并补证" : retryTimedOutReview ? "继续审阅" : retryL2Review ? "重新核验并启动审阅" : graph.edges.some((e) => e.source_node_id === selectedSpec.node_id) ? "确认并继续下游" : "确认完成"}</span>
+                            <span>{microCheckpoint ? "继续独立审阅 · 预计 1 次" : retryEvidence ? "重新审阅并补证" : retryTimedOutReview ? "继续审阅" : retryL2Review ? "重新核验并启动审阅" : graph.edges.some((e) => e.source_node_id === selectedSpec.node_id) ? "确认并继续下游" : "确认完成"}</span>
                           </button>
                         )}
                         {!retryTimedOutReview && selectedSpec.kind === "review" &&
@@ -1281,6 +1334,8 @@ export function WorkflowRunView({
                       {candidates.length === 1 && <span className="text-muted">{candidateStatusLabel(selectedCandidate.status)}</span>}
                       {selectedCandidate.is_high_risk && <span className="text-warn">高风险</span>}
                     </div>
+                    {allowIteration && canContinue(selectedCandidate) && <button type="button" className="btn-secondary"
+                      disabled={iterationBusy} onClick={() => chooseSource(selectedCandidate)}>基于此版继续修改</button>}
                     {canEditCandidate && selectedCandidate.ready_to_merge && (
                       <button
                         type="button"

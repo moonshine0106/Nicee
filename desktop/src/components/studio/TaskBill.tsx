@@ -1,28 +1,89 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ChevronDown, Clock, Receipt, Refresh, ShieldCheck } from "reicon-react";
-import type { MissionDetailDto, WorkflowRunDetailDto } from "../../shared/types";
-import { buildTaskBill } from "../../shared/taskBill";
+import type { CostTotals, MissionDetailDto, ProjectBill, WorkflowRunDetailDto } from "../../shared/types";
+import { providerLabel } from "../../shared/types";
+import { buildTaskBill, costRow } from "../../shared/taskBill";
 import { NiceIcon } from "../ui/NiceIcon";
 import { runNodeStatusLabel } from "./WorkflowCanvas";
 
+function UsageRow({ label, row }: { label: string; row: CostTotals & { tasks?: number; covered?: number } }) {
+  const usage = costRow(row);
+  return <tr>
+    <th scope="row">{label}{row.tasks != null && <small>{row.covered}/{row.tasks} 个任务有记录</small>}</th>
+    <td>{usage.calls}</td><td>{usage.time}</td><td>{usage.measured}</td>
+    <td>{usage.estimated}</td><td>{usage.coverage || "已覆盖"}</td>
+  </tr>;
+}
+
+function CumulativeBill({ handle, id, calls }: { handle: string; id: string; calls: number | null }) {
+  const [bill, setBill] = useState<ProjectBill>();
+  const [error, setError] = useState("");
+  const [refresh, setRefresh] = useState(0);
+  useEffect(() => {
+    let active = true;
+    setError("");
+    const failed = "累计账单暂时无法读取。";
+    void (async () => {
+      try {
+        const result = await window.niceDesktop.getProjectBill(handle);
+        if (!active) return;
+        if (result.ok && result.bill?.mission_id === id) setBill(result.bill);
+        else setError(result.error?.message || failed);
+      } catch {
+        if (active) setError(failed);
+      }
+    })();
+    return () => { active = false; };
+  }, [handle, id, calls, refresh]);
+  return <section className="project-bill" aria-label="累计账单">
+    <div><strong>累计账单</strong>
+      <button type="button" className="btn-inline-link" onClick={() => setRefresh(r => r + 1)}>刷新账单</button>
+    </div>
+    {error ? <p role="status">{error}</p> : !bill ? <p role="status">正在读取本地记录…</p> :
+      <>
+        <div className="project-cost-scroll">
+          <table className="bill-providers" aria-label="累计用量">
+            <thead><tr><th>统计范围</th><th>调用记录</th><th>模型用时</th><th>实测 Token</th><th>估算 Token</th><th>用量覆盖</th></tr></thead>
+            <tbody>
+              <UsageRow label="本轮" row={bill.current} />
+              <UsageRow label="本轮及之前各轮" row={bill.lineage} />
+              <UsageRow label="整个项目" row={bill.project} />
+              {bill.providers.map(row => <UsageRow key={row.provider}
+                label={"项目 · " + (providerLabel(row.provider) || "未标明服务商")} row={row} />)}
+            </tbody>
+          </table>
+        </div>
+        <p className="text-muted">前两行只沿当前版本追溯。项目累计包含所有分支、其他方案及失败重试，每条记录只计一次。
+          {bill.planning_calls > 0 && `含独立规划 ${bill.planning_calls} 次。`}
+          缺失用量不计为零。Token 和并行回合用时无法换算成实际扣费。</p>
+      </>}
+  </section>;
+}
+
 export function TaskBill({ mission, run }: { mission: MissionDetailDto; run: WorkflowRunDetailDto }) {
+  const [expanded, setExpanded] = useState(false);
   const bill = useMemo(() => buildTaskBill(mission, run), [mission, run]);
   const book = run.rework;
+  const evidence = book?.entries.filter(e => e.evidence_head) ?? [];
   const calls = mission.telemetry_summary?.mission_id === run.mission_id ? mission.telemetry_summary.total_calls : null;
   const count = (n?: number) => n == null ? "未知" : `${n} 条`;
   return (
-    <details className="run-bill">
+    <details className="run-bill" onToggle={e => setExpanded(e.currentTarget.open)}>
       <summary>
         <strong><NiceIcon icon={Receipt} />任务账单</strong>
         <span>模型回合 {bill.modelTime}</span>
         <span>L2 门禁命令 {bill.gateTime}</span>
-        {book ? <span>自动返工 {book.total}/{book.limits.total} 次</span> : <span>返工 {bill.rework.length} 条</span>}
+        {book ? <span>{evidence.length ? "返工及补证" : "自动返工"} {book.total}/{book.limits.total} 次</span> : <span>返工 {bill.rework.length} 条</span>}
         <NiceIcon icon={ChevronDown} />
       </summary>
       <div className="bill-body">
-        {book && <p>审阅打回 {book.review}/{book.limits.review} 次 · 测试修复 {book.test}/{book.limits.test} 次
+        {expanded && <CumulativeBill key={run.mission_id} id={run.mission_id}
+          handle={mission.summary.mission_handle} calls={calls} />}
+        {book && <p>审阅返修 {book.review - evidence.length} 次 · 只读补证 {evidence.length} 次
+          （合计 {book.review}/{book.limits.review} 次） · 测试修复 {book.test}/{book.limits.test} 次
           · 手动追加 {book.manual} 次 · 补测 {book.bootstrap} 次 · 超时重试 {book.timeout} 次
           · 模型调用 {calls == null ? "未知" : calls + " 次"}</p>}
+        {evidence.map(e => <p key={e.id} className="text-muted">补证版本 {e.evidence_head?.slice(0, 8)}　{e.reason}</p>)}
         {run.nodes.filter(n => n.status === "awaiting_human" && n.error_message).map(n =>
           <p key={n.id}>{n.title} · {n.error_message}</p>)}
         {run.nodes.filter(n => n.kind === "review").map(n => {

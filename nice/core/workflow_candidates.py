@@ -36,6 +36,7 @@ from nice.core.budget import PAUSE_REASON_QUOTA_EXHAUSTED, BudgetManager, make_b
 from nice.core.rework import review_instructions
 from nice.core.acceptance import review_checklist_instructions
 from nice.core.candidate_acceptance import enforce_checklist, load_checklist, review_record
+from nice.core.iteration_base import frozen_iteration_source, require_iteration_baseline
 from nice.core.workflow_changes import exhausted_quota
 from nice.core.web_preview import WebPreviews, needs_check, web_evidence
 from nice.core.workflow_policy import (
@@ -416,6 +417,13 @@ def register_committed_candidate(
 ) -> tuple[WorkflowCandidateRecord, CandidateDiffAnalysis]:
     """Inspect full `target_base..candidate_head` diff and persist an immutable candidate version."""
     repo_root = Path(mission.repo_root).resolve()
+    iteration_source = frozen_iteration_source(wf_run)
+    if iteration_source is not None and (
+        target_base_commit_sha != mission.base_commit_sha
+        or not is_commit_ancestor_of_commit(repo_root, iteration_source["candidate_head_sha"], worktree_start_commit_sha)
+        or not is_commit_ancestor_of_commit(repo_root, worktree_start_commit_sha, candidate_head_sha)
+    ):
+        raise MissionError("ITERATION_SOURCE_HISTORY_LOST", "写入未保留选中的版本历史，请从该版本重新继续。")
     analysis = inspect_candidate_range(
         repo_root,
         target_base_commit_sha,
@@ -442,12 +450,14 @@ def register_committed_candidate(
     high_risk = (
         analysis.is_high_risk
         or inherited_risk
+        or bool(iteration_source and iteration_source["is_high_risk"])
         or node_instr_risk
         or is_workflow_run_high_risk(wf_run)
         or any(_classify_mission_risk_and_protected("", plan)[0] for plan in plan_outputs)
     )
     providers: list[str] = []
-    for p in [*contributing_providers, node.model.provider]:
+    source_providers = iteration_source["contributing_providers"] if iteration_source is not None else ()
+    for p in [*source_providers, *contributing_providers, node.model.provider]:
         sp = str(p or "").strip()
         if sp and sp not in providers:
             providers.append(sp)
@@ -750,6 +760,16 @@ def provision_write_node_worktree(
     eff_wt_root = worktree_root or (repo / ".nice" / "worktrees")
     unique_tag = uuid.uuid4().hex[:6]
     task_id = f"wf-{mission.mission_id[-8:]}-{node.node_id}-a{attempt_no}-{unique_tag}"
+    iteration_source = frozen_iteration_source(store.get_workflow_run(mission.mission_id))
+    start_point = mission.base_commit_sha
+    if iteration_source is not None:
+        start_point = require_iteration_baseline(repo, mission, iteration_source)
+        if any(
+            parent.target_base_commit_sha != mission.base_commit_sha
+            or not is_commit_ancestor_of_commit(repo, start_point, parent.candidate_head_sha)
+            for parent in upstream_candidates
+        ):
+            raise MissionError("ITERATION_SOURCE_HISTORY_LOST", "上游候选与选定版本不一致，请重新选择起点。")
 
     if not upstream_candidates:
         wt_rec = workspace_manager.provision_worktree(
@@ -757,7 +777,7 @@ def provision_write_node_worktree(
             task_id=task_id,
             worktree_root=eff_wt_root,
             base_branch=mission.target_branch,
-            start_point=mission.base_commit_sha,
+            start_point=start_point,
             lock_context=ctx,
         )
         store.register_managed_worktree(wt_rec)
@@ -766,7 +786,7 @@ def provision_write_node_worktree(
             worktree_path=Path(wt_rec.worktree_path).resolve(),
             branch_name=wt_rec.branch_name,
             target_base_commit_sha=mission.base_commit_sha,
-            worktree_start_commit_sha=mission.base_commit_sha,
+            worktree_start_commit_sha=start_point,
             parent_candidate_ids=(),
             contributing_providers=(),
         )
@@ -1317,6 +1337,8 @@ async def run_candidate_review(
     budget_manager: BudgetManager | None = None,
     timeout_s: float = DEFAULT_TURN_TIMEOUT_S,
     timeout_retry: bool = False,
+    evidence_retry_context: str = "",
+    on_dispatch: Callable[[], None] | None = None,
 ) -> WorkflowCandidateReviewRecord:
     """Review a fixed SHA range read-only; persist independently verifiable coverage and reviewer identity."""
     cand = store.get_workflow_candidate(candidate_id)
@@ -1433,7 +1455,9 @@ async def run_candidate_review(
             break
     criteria = review_instructions(mode, previous) + web_evidence(store, cand)
     checklist = load_checklist(store, wf_run, cand)
-    criteria += "\n" + review_checklist_instructions(checklist.items)
+    criteria += "\n" + review_checklist_instructions(checklist.items, optional=checklist.optional)
+    if evidence_retry_context:
+        criteria += "\n" + evidence_retry_context
     if segmented:
         criteria += "\n本次分段审阅只填写在本段可以判断的条目，关联证据在其他段的条目暂时省略。最终汇总后逐项核对。"
 
@@ -1454,8 +1478,13 @@ async def run_candidate_review(
                 if not ok:
                     raise MissionError(reason, f"Project policy rejected review dispatch: {reason}")
                 reservation_dispatched = True
+                if on_dispatch is not None:
+                    on_dispatch()
                 return
             if budget_manager is None or reservation is None:
+                if on_dispatch is not None:
+                    on_dispatch()
+                reservation_dispatched = True
                 return
             ok_disp, disp_reason = budget_manager.mark_dispatched(
                 reservation.reservation_id, rev_generation
@@ -1466,6 +1495,8 @@ async def run_candidate_review(
                     f"Cannot dispatch candidate review reservation `{reservation.reservation_id}`: {disp_reason}",
                 )
             reservation_dispatched = True
+            if on_dispatch is not None:
+                on_dispatch()
 
         if budget_manager is not None:
             existing_reviews_count = len(store.list_workflow_candidate_reviews(cand.candidate_id))
@@ -1574,6 +1605,7 @@ async def run_candidate_review(
                     raw_text,
                     expected_base_sha=cand.target_base_commit_sha,
                     expected_head_sha=cand.candidate_head_sha,
+                    scope_candidate_findings=True,
                 )
             else:
                 def _record_review_quota_snapshots(snapshots: list[ProviderQuotaSnapshotRecord]) -> None:
@@ -1819,6 +1851,7 @@ async def run_candidate_review(
                         raw_text,
                         expected_base_sha=cand.target_base_commit_sha,
                         expected_head_sha=cand.candidate_head_sha,
+                        scope_candidate_findings=True,
                     )
                 finally:
                     try:

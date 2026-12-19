@@ -174,6 +174,12 @@
 .bill-providers :is(th,td) { text-align: left; padding: 9px; border-bottom: 1px solid var(--border-hairline); }
 .bill-providers thead th { color: var(--text-secondary); font-weight: 500; }
 .bill-body .text-muted { font-size: var(--fs-caption); }
+.project-bill { min-width: 0; display: grid; gap: 8px; }
+.project-bill > div:first-child { display: flex; justify-content: space-between; align-items: center; }
+.project-cost-scroll { min-width: 0; overflow-x: auto; }
+.project-cost-scroll table { min-width: 620px; font-variant-numeric: tabular-nums; }
+.project-cost-scroll small { display: block; font-weight: 400; color: var(--text-secondary); }
+.project-cost-scroll tbody tr:nth-child(3) { background: var(--bg-raised); font-weight: 600; }
 .bill-section { border-top: 1px solid var(--border-hairline); padding-top: 10px; }
 .bill-section summary { font-weight: 550; }
 .bill-section :is(article,p) { margin-top: 6px; }
