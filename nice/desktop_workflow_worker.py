@@ -48,6 +48,8 @@ from nice.adapters.base import (
 from nice.adapters.registry import ACTIVE_PROVIDERS, create_adapter, get_provider_spec
 from nice.config import PermissionMode, Provider
 from nice.core.approval import ApprovalBroker
+from nice.core.acceptance import build_acceptance
+from nice.core.candidate_acceptance import candidate_checklist, load_checklist, mock_results
 from nice.core.rework import ledger, limits
 from nice.core.web_preview import WebPreviews, screenshot_path
 from nice.core.project_context import input_context, input_summary, project_notes
@@ -295,6 +297,7 @@ def _compact_input_sources_for_dto(
         if not isinstance(src, dict):
             continue
         item = dict(src)
+        item.pop("planned_requirements", None)
         orig_text = str(item.get("output_text") or "")
         if "output_char_count" not in item:
             item["output_char_count"] = len(orig_text)
@@ -327,6 +330,8 @@ def _serialize_workflow_node_run_dto(
         dumped_oj = json.dumps(parsed_output_json, separators=(",", ":"), ensure_ascii=False)
         if len(dumped_oj) > 2048:
             parsed_output_json = {
+                **({"acceptance_criteria": parsed_output_json["acceptance_criteria"]}
+                   if nr.kind == "plan" and "acceptance_criteria" in parsed_output_json else {}),
                 "summary": scrub_secret_text(str(parsed_output_json.get("summary") or ""), max_len=512),
                 "truncated": True,
             }
@@ -402,6 +407,10 @@ def _serialize_workflow_candidates_dto(
     snapshot = _safe_json_loads(wf_run.snapshot_json, {})
     delivery_mode = snapshot.get("workflow", {}).get("delivery_mode")
     web_checks = store.mission_web_checks(mission.mission_id) if snapshot.get("web_acceptance") else {}
+    if snapshot.get("require_acceptance") and not node_runs:
+        node_runs = store.list_workflow_node_runs(mission.mission_id)
+    writers = {(row.node_id, row.attempt_no): row for row in node_runs if row.kind == "execute"}
+    requests = store.workflow_requirements(mission.mission_id) if snapshot.get("change_targets") else []
 
     out: list[dict[str, Any]] = []
     for c in cands:
@@ -436,7 +445,11 @@ def _serialize_workflow_candidates_dto(
                     "reason": str(cand_nr_out.get("l2_failure_reason") or cand_nr.error_code.lower()),
                     "summary": str(cand_nr_out.get("l2_failure_summary") or cand_nr.error_message or ""),
                 }
-        web = web_checks.get((c.candidate_id, c.candidate_head_sha), {})
+        web = {}
+        if web_checks and current_evidence:
+            gate_keys = [current_evidence[idx].gate_evidence_id for idx in sorted(current_evidence)]
+            current_sha = hashlib.sha256(json.dumps(gate_keys, separators=(",", ":")).encode()).hexdigest()
+            web = web_checks.get((c.candidate_id, c.candidate_head_sha, current_sha), {})
         if web.get("status") in ("failed", "unknown") and not gate_failure:
             gate_failure = _web_failure_projection(web)
         gates_configured = bool(gate_cmds)
@@ -454,6 +467,8 @@ def _serialize_workflow_candidates_dto(
             gates_passed = False
 
         valid_rev = None
+        newest_bound = None
+        bound_details = {}
         b_sha = ""
         if gates_passed:
             b_sha = compute_candidate_binding_snapshot_sha256(
@@ -467,7 +482,7 @@ def _serialize_workflow_candidates_dto(
                 gate_receipt_ids_sha256=gate_ids_sha,
             )
             newest_bound = next((r for r in reversed(c_revs) if (
-                r.status == "valid" and r.binding_snapshot_sha256 == b_sha
+                r.status == "valid" and not r.invalidation_reason and r.binding_snapshot_sha256 == b_sha
                 and r.candidate_head_sha == c.candidate_head_sha
                 and r.target_base_commit_sha == c.target_base_commit_sha
                 and r.target_head_sha_at_review == c.target_base_commit_sha
@@ -499,6 +514,8 @@ def _serialize_workflow_candidates_dto(
                     from nice.core.workflow_policy import extract_single_json_object
 
                     parsed_rv = extract_single_json_object(raw_verdict)
+                    if r is newest_bound:
+                        bound_details.update(parsed_rv)
                     for field in ("suggestions", "unverified", "resolved_ids"):
                         if isinstance(parsed_rv.get(field), list):
                             meta[field] = [scrub_secret_text(str(v), max_len=400) for v in parsed_rv[field][:20]]
@@ -519,11 +536,15 @@ def _serialize_workflow_candidates_dto(
                     pass
                 if issues:
                     meta["blocking_issues"] = issues
+                elif r is newest_bound and bound_details.get("acceptance_results"):
+                    meta["verdict_summary"] = scrub_secret_text(bound_details.get("summary", ""), max_len=600)
                 else:
                     meta["verdict_summary"] = scrub_secret_text(raw_verdict.strip(), max_len=600)
             return meta
 
         meta_by_receipt = {r.receipt_id: review_meta(r) for r in c_revs}
+        checklist = candidate_checklist(snapshot, mission.goal, c, writers.get((c.node_id, c.attempt_no)), requests)
+        acceptance = build_acceptance(goals=checklist.goals, criteria=checklist.criteria, review=bound_details, web=web)
         active_flags = (
             {
                 "same_provider_review": bool(meta_by_receipt[valid_rev.receipt_id].get("same_provider_review")),
@@ -570,6 +591,7 @@ def _serialize_workflow_candidates_dto(
                 "plan_output_sha256": c.plan_output_sha256,
                 "has_code_changes": bool(c.has_code_changes),
                 "files_changed": files_changed,
+                "acceptance": acceptance,
                 **({"web": web} if web and web["status"] != "skip" else {}),
                 "protected_paths_touched": protected_touched,
                 "protected_authorized": protected_authorized,
@@ -633,7 +655,10 @@ def _fit_bundle_to_frame_budget(bundle: dict[str, Any], *, max_bytes: int = MAX_
                             src["output_truncated"] = True
                 if cap <= 512 and isinstance(nr.get("output_json"), dict):
                     summary = str(nr["output_json"].get("summary") or "")[:240]
+                    planned = nr["output_json"].get("acceptance_criteria") if nr.get("kind") == "plan" else None
                     nr["output_json"] = {"summary": summary, "truncated": True} if summary else {}
+                    if planned and cap:
+                        nr["output_json"]["acceptance_criteria"] = planned
             encoded_len = len(json.dumps(bundle, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
             if encoded_len <= max_bytes:
                 return bundle
@@ -2256,6 +2281,7 @@ class WorkflowWorkerServer:
             prompt=prompt,
             workflow=graph,
             serial=True, attachments=params.get("attachments"),
+            require_acceptance=True,
             parent_mission_id=params.get("parent_mission_id"),
             wish_text=params.get("wish_text"),
             target_branch=target_branch,
@@ -2340,7 +2366,10 @@ class WorkflowWorkerServer:
                 raise MissionError("CANDIDATE_NOT_FOUND", "找不到本次任务的候选版本。")
             report = store.web_check(candidate)
             if method == "web_screenshot" and report.get("screenshot"):
-                return {"image": base64.b64encode(screenshot_path(store, candidate).read_bytes()).decode("ascii")}
+                image = screenshot_path(store, candidate).read_bytes()
+                if report.get("image_sha256") and hashlib.sha256(image).hexdigest() != report["image_sha256"]:
+                    raise MissionError("WEB_PREVIEW_UNAVAILABLE", "验收截图与记录不一致，请重新验收。")
+                return {"image": base64.b64encode(image).decode("ascii")}
             if method == "open_web_preview" and report.get("entry") and self._bound_repo_root:
                 return self.web_previews.open(self._bound_repo_root, candidate, report["entry"])
             raise MissionError("WEB_PREVIEW_UNAVAILABLE", "当前版本没有可用的网页预览。")
@@ -3025,6 +3054,7 @@ class WorkflowWorkerServer:
                     "output_text": json.dumps(
                         {
                             "verdict": "REVIEW_PASS",
+                            "acceptance_results": mock_results(load_checklist(store, wf_cur, cand).items),
                             "approved": True,
                             "blocking_issues": [],
                             "reviewed_base_sha": cand.target_base_commit_sha,

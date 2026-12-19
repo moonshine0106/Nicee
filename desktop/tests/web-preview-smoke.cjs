@@ -5,7 +5,10 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { once } = require("node:events");
 const readline = require("node:readline");
-const { checkWebPreview, openWebPreview, encodeWebScreenshot } = require("../dist-electron/electron/webPreview.js");
+const { checkWebPreview, openWebPreview, encodeWebScreenshot } = require(path.join(
+  process.env.NICE_WEB_PREVIEW_BUILD_DIR || path.join(__dirname, "../dist-electron"), "electron/webPreview.js"
+));
+const { checkInteractions } = require("./web-preview-interaction.cjs");
 
 if (process.argv[4]) app.setPath("userData", process.argv[4]);
 app.on("window-all-closed", () => {});
@@ -50,6 +53,16 @@ async function run() {
       }
       assert.equal(BrowserWindow.getAllWindows().length, 0);
     }
+    const ride = await read();
+    assert.equal(ride.speed, true);
+    const result = await checkWebPreview(ride);
+    worker.stdin.write(JSON.stringify({ ...result, request: ride.request }) + "\n");
+    const speed = await read();
+    assert.equal(speed.status, "passed", JSON.stringify(speed));
+    assert.equal(speed.interactions[0].kind, "speed");
+    assert.equal(speed.interactions[0].status, "passed", JSON.stringify(speed));
+    assert.equal(speed.image_sha256, require("node:crypto").createHash("sha256").update(Buffer.from(result.image, "base64")).digest("hex"));
+    console.log("RIDE_SPEED_PASS", JSON.stringify(speed.interactions[0]));
     const access = await read();
     await openWebPreview(access, () => worker.stdin.end("close\n"));
     const [win] = BrowserWindow.getAllWindows();
@@ -60,6 +73,7 @@ async function run() {
     win.destroy();
     assert.equal((await exited)[0], 0);
     await assert.rejects(fetch(access.url));
+    await checkInteractions();
     console.log("WEB_PREVIEW_SMOKE_PASS");
   } finally {
     worker.stdin.end();

@@ -40,4 +40,4 @@
 ## 4. 测试证据
 
 1. **全量离线 + 真实沙箱测试**（`python -m unittest discover -s tests -v`）：**52/52 全部通过**（41 项 Phase 1 回归 + 11 项 Phase 2 闭环/原子双 SHA/P0-1..P0-4/P1-1..P1-3/Schema v4 升级回归；另 6 项真实双 CLI E2E 按环境变量跳过）。
-2. **真机双 CLI 里程碑 1 全闭环基线日志**（`test_06`）：见 [09-phase2-milestone1-live-e2e.log](prestudy/sanitized-logs/09-phase2-milestone1-live-e2e.log)。
+2. 里程碑 1 的双 CLI 真机测试用例为 `test_06`，公开仓库未附本机运行日志。

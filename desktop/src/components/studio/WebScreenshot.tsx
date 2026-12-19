@@ -18,7 +18,7 @@ export function useWebScreenshot(mission: string, candidate: WorkflowCandidateDt
   const id = candidate?.candidate_id;
   const sha = candidate?.candidate_head_sha;
   const key = candidate?.web?.screenshot
-    ? JSON.stringify([mission, id, sha, candidate.web.status]) : null;
+    ? JSON.stringify([mission, id, sha, candidate.web.status, candidate.web.image_sha256]) : null;
   const [image, setImage] = useState<{ key: string; src: string } | null>(null);
 
   useEffect(() => {

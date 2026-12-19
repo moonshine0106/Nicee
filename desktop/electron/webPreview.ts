@@ -1,16 +1,16 @@
 import { BrowserWindow, session, type NativeImage } from "electron";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { checkWebInteractions, type WebInteractionOptions } from "./webInteraction";
 
 export interface WebAccess {
   url: string;
   token: string;
 }
 
-export interface WebCheck extends WebAccess {
+export interface WebCheck extends WebAccess, WebInteractionOptions {
   request: string;
   visual: boolean;
-  animation: boolean;
 }
 
 // No Studio preload, credentials, filesystem access or outbound network in a project window.
@@ -46,7 +46,7 @@ function createPreview(access: WebAccess, visible: boolean, errors: Set<string>)
     width: 1000, height: 680, useContentSize: true, show: visible, autoHideMenuBar: true,
     webPreferences: {
       session: isolated, nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true,
-      backgroundThrottling: false, devTools: false, webviewTag: false,
+      backgroundThrottling: false, devTools: false, webviewTag: false, offscreen: !visible,
     },
   });
   const wc = win.webContents;
@@ -104,26 +104,6 @@ const inspectPage = () => {
   };
 };
 
-const tryInteraction = () => {
-  const slider = document.querySelector<HTMLInputElement>('input[type="range"]:not(:disabled)');
-  if (slider && slider.getBoundingClientRect().width) {
-    const old = slider.value;
-    const min = Number(slider.min || 0);
-    const max = Number(slider.max || 100);
-    slider.valueAsNumber = Number(old) > (max + min) / 2 ? min + (max - min) * 0.25 : max;
-    slider.dispatchEvent(new Event("input", { bubbles: true }));
-    slider.dispatchEvent(new Event("change", { bubbles: true }));
-    return slider.value !== old ? "滑块值可调" : "滑块值未变化";
-  }
-  const play = Array.from(document.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"))
-    .find(b => /开始|播放|启动|play|start/i.test(b.innerText) && b.getBoundingClientRect().width);
-  if (play) {
-    play.click();
-    return "已点击开始或播放";
-  }
-  return "";
-};
-
 function sample(image: NativeImage, rect: PageState["surface"]) {
   const { width, height } = image.getSize();
   const pixels = image.resize({ width: 240, height: 160 }).toBitmap();
@@ -142,6 +122,18 @@ function sample(image: NativeImage, rect: PageState["surface"]) {
     }
   }
   return { samples, colors: colors.size };
+}
+
+function framesChanged(a: number[], b: number[]) {
+  let differences = 0;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] === b[i]) continue;
+    const delta = Math.abs((a[i] & 255) - (b[i] & 255)) +
+      Math.abs(((a[i] >> 8) & 255) - ((b[i] >> 8) & 255)) +
+      Math.abs(((a[i] >> 16) & 255) - ((b[i] >> 16) & 255));
+    if (delta > 24 && ++differences >= 6) return true;
+  }
+  return false;
 }
 
 // Keep text legible at the preview window's width. The worker accepts JPEGs up to 600,000 bytes.
@@ -169,34 +161,43 @@ export async function checkWebPreview(access: WebCheck) {
     const first = await wc.capturePage();
     await delay(500);
     const second = await wc.capturePage();
-    const action = await evaluate(tryInteraction);
-    await delay(400);
-    const last = await wc.capturePage();
     const before = sample(first, state.surface);
     const during = sample(second, state.surface);
-    const after = sample(last, state.surface);
-    const changed = (a: number[], b: number[]) => a.filter((color, i) => color !== b[i]).length >= 4;
-    const moved = changed(before.samples, during.samples);
+    const moved = framesChanged(before.samples, during.samples);
     let screenshot = second;
-    let playing = moved;
-    if (!moved && access.animation && action) {
-      await delay(500);
-      screenshot = await wc.capturePage();
-      playing = changed(after.samples, sample(screenshot, state.surface).samples);
-    }
-    const visible = Math.max(before.colors, during.colors, after.colors) > 1;
+    const observeMotion = async () => {
+      const { surface } = await evaluate(inspectPage);
+      if (!surface) return undefined;
+      const a = sample(await wc.capturePage(), surface);
+      await delay(370);
+      const bFrame = await wc.capturePage();
+      const b = sample(bFrame, surface);
+      await delay(450);
+      const c = sample(await wc.capturePage(), surface);
+      const firstChange = framesChanged(a.samples, b.samples);
+      const secondChange = framesChanged(b.samples, c.samples);
+      if (firstChange && secondChange && !moved) screenshot = bFrame;
+      return firstChange === secondChange ? firstChange : undefined;
+    };
+    const initialMotion = access.playback || (access.animation && !moved)
+      ? (state.surface ? await observeMotion() : undefined) : state.surface ? moved : undefined;
+    const { results: interactions, moving } = await checkWebInteractions(wc, access, observeMotion, initialMotion,
+      () => win.loadURL(access.url));
+    const playing = moved || moving;
+    const visible = Math.max(before.colors, during.colors) > 1 || playing;
     if (!visible || (!state.surface && !state.text && !state.controls && !playing)) errors.add("页面或绘图区域为空白");
     else if (access.visual && !state.surface && !playing) errors.add("未检测到绘图主体，仅有文字、控件或静态背景");
     else verified.push("页面有可见内容");
-    if (playing) verified.push("间隔 500 毫秒的两帧有变化");
+    if (playing) verified.push("间隔采样的两帧有变化");
     else if (access.animation) errors.add("两次采样未检测到动画变化");
-    if (action === "滑块值未变化") errors.add(action);
-    else if (action) verified.push(action);
-    else unverified.push("未找到可自动操作的滑块或开始按钮");
-    if (action === "滑块值可调") unverified.push("滑块对实际速度的影响");
+    for (const interaction of interactions) {
+      if (interaction.kind === "range" && interaction.status === "passed") verified.push("滑块值可调");
+      if (interaction.status === "failed") errors.add(interaction.label + " · " + interaction.detail);
+      if (interaction.status === "unverified") unverified.push(interaction.label + " · " + interaction.detail);
+    }
     if (access.visual || access.animation) unverified.push("主体身份、外观与动作是否符合愿望");
     return { status: errors.size ? "failed" : "passed", verified, unverified, errors: [...errors],
-      image: encodeWebScreenshot(screenshot) };
+      image: encodeWebScreenshot(screenshot), interactions };
   } finally {
     clearTimeout(timer);
     if (!win.isDestroyed()) win.destroy();

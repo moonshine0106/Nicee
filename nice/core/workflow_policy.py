@@ -18,6 +18,7 @@ from nice.config import (
 )
 from nice.core.approval import _matches_protected_pattern, _strip_dot_slash
 from nice.core.rework import review_fields, valid_blockers
+from nice.core.acceptance import normalize_results
 from nice.core.models import CommitDiffBundle, MissionRecord, StagePolicySpec
 
 _VALID_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,80}$")
@@ -485,6 +486,7 @@ def _parse_final_review_json(
     return {
         "verdict": verdict,
         **review_fields(obj),
+        **({"acceptance_results": normalize_results(obj["acceptance_results"])} if "acceptance_results" in obj else {}),
         **({"reason": reason} if reason else {}),
         "approved": is_approved,
         "blocking_issues": list(blocking),

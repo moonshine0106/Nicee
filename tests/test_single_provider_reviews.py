@@ -37,6 +37,7 @@ class TestSingleProviderReviews(unittest.TestCase):
         ], "edges": [{"edge_id": "check", "source_node_id": "write", "target_node_id": "verify"}]}
         mission, _ = self.scheduler.create_workflow_mission(
             repo_root=self.repo, title="Large diff", prompt="Edit app.py", workflow=graph,
+            require_acceptance=True,
             workflow_source="auto_route", gate_commands=[("test", [sys.executable, "-c", "pass"])],
         )
         parts = []
@@ -55,6 +56,12 @@ class TestSingleProviderReviews(unittest.TestCase):
             self.assertIn(digest, prompt)
             parts.append(part)
             result = json.loads(fixture._formal_code_review(candidate).output_text)
+            self.assertIn("acceptance_results", prompt)
+            if len(parts) == 1:
+                result["acceptance_results"] = [{
+                    "requirement": "Edit app.py", "status": "passed", "evidence": "app.py contains the new sample",
+                    "verification": "Read the first diff part",
+                }]
             result["part_sha256"] = "bad" if corrupt and len(parts) > 1 else digest
             return TurnResult(provider=Provider.ANTIGRAVITY, model_profile=ModelProfileName.CUSTOM,
                               native_session_id="fake", status="completed", text=json.dumps(result), duration_s=0.1)
@@ -92,6 +99,7 @@ class TestSingleProviderReviews(unittest.TestCase):
             self.assertEqual(candidate.status, "merged")
             receipt = self.store.get_review_receipt(reviews[0].receipt_id)
             self.assertTrue(receipt.full_diff_reviewed)
+            self.assertEqual(json.loads(receipt.verdict_raw)["acceptance_results"][0]["requirement"], "Edit app.py")
             self.assertEqual(hashlib.sha256("".join(parts).encode()).hexdigest(), receipt.diff_sha256)
 
     def test_protected_truncated_same_provider_review_can_land_only_through_human_path(self):

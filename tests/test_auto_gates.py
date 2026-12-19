@@ -561,6 +561,11 @@ class TestAutoGateEndToEndWorkflow(unittest.TestCase):
                             "request": checks[-1]["request"], "status": "failed" if fail else "passed",
                             "image": "/9j/2Q==", "errors": ["画布空白"] if fail else [],
                             "unverified": ["头盔样式"],
+                            "interactions": [] if fail else [{
+                                "kind": "speed", "status": "passed", "label": "骑行速度",
+                                "action": "拖动滑块", "before": "每秒 20 像素", "after": "每秒 80 像素",
+                                "detail": "三次采样方向一致",
+                            }],
                         })
 
                     sched.web_previews = WebPreviews(respond)
@@ -587,6 +592,7 @@ class TestAutoGateEndToEndWorkflow(unittest.TestCase):
                     repo_root=repo, title="做个小游戏", prompt="画一个鹈鹕骑自行车，要求能自由调节速度，鹈鹕头顶上有个头盔",
                     workflow=graph, gate_commands=gates, gate_source=source,
                     workflow_source="manual" if custom else "auto_route", enforce_generated_policy=not custom,
+                    require_acceptance=custom,
                     models_catalog=catalog,
                 )
 
@@ -600,6 +606,10 @@ class TestAutoGateEndToEndWorkflow(unittest.TestCase):
                         from nice.core.workflow_scheduler import _default_mock_node_executor
                         return await _default_mock_node_executor(scenario="standard")(m, node, sources, cwd)
                     if node.kind == "plan":
+                        if winner:
+                            return WorkflowNodeExecutionResult(output_text=json.dumps({
+                                "summary": "两版共用规划", "acceptance_criteria": ["戴头盔", "可调速"],
+                            }, ensure_ascii=False))
                         return WorkflowNodeExecutionResult(output_text='{"summary":"snake"}')
                     if node.kind == "execute" and node.execution_mode == "modify_code":
                         impl_round += 1
@@ -662,6 +672,9 @@ class TestAutoGateEndToEndWorkflow(unittest.TestCase):
                         if custom:
                             self.assertIn("头盔样式", str(sources))
                             self.assertIn(".jpg", str(sources))
+                            self.assertIn("每秒 80 像素", str(sources))
+                            if winner:
+                                self.assertEqual(diff_src["acceptance_criteria"], ["戴头盔", "可调速"])
                         if rev_round == 1 and scenario != "manual_rework" and not custom:
                             payload = {
                                 "verdict": "REVIEW_FAIL",
@@ -686,6 +699,10 @@ class TestAutoGateEndToEndWorkflow(unittest.TestCase):
                             "verdict": "REVIEW_PASS",
                             "approved": True,
                             "blocking_issues": [],
+                            "acceptance_results": [{
+                                "requirement": item, "status": "passed",
+                                "verification": "核对截图与浏览器速度采样", "evidence": f"{node.node_id} 的截图和速度符合要求",
+                            } for item in diff_src["acceptance_criteria"]],
                             "reviewed_base_sha": base_sha,
                             "reviewed_head_sha": head_sha,
                             "full_diff_reviewed": True,
@@ -709,6 +726,12 @@ class TestAutoGateEndToEndWorkflow(unittest.TestCase):
                             store, mission, done, node_runs=store.list_workflow_node_runs(mid))
                         self.assertEqual(len(dtos), 2)
                         self.assertTrue(all(c["ready_to_merge"] and c["web"]["status"] == "passed" for c in dtos))
+                        for dto in dtos:
+                            rows = dto["acceptance"]
+                            self.assertEqual([row["requirement"] for row in rows[:2]], ["戴头盔", "可调速"])
+                            self.assertTrue(all(row["status"] == "passed" for row in rows))
+                            self.assertIn(dto["node_id"] + "_review", rows[0]["evidence"])
+                            self.assertEqual(rows[-1]["source"], "web")
                         ids = {c["node_id"]: c["candidate_id"] for c in dtos}
                         queued, _ = sched.create_workflow_mission(
                             repo_root=repo, title="next", prompt="next", workflow=graph, gate_source="auto",
@@ -727,7 +750,7 @@ class TestAutoGateEndToEndWorkflow(unittest.TestCase):
                             sched.merge_service.execute_candidate_merge(mid, loser)
                         return
                     self.assertEqual(len(checks), 2 if scenario == "auto_merge" else 1)
-                    self.assertTrue(all(c["animation"] and c["visual"] for c in checks))
+                    self.assertTrue(all(c["animation"] and c["visual"] and c["speed"] for c in checks))
                     self.assertEqual((impl_round, rev_round), (len(checks), 1))
                     self.assertFalse(sched.web_previews.pending)
                     self.assertEqual((repo / "index.html").exists(), scenario == "auto_merge")
@@ -735,6 +758,8 @@ class TestAutoGateEndToEndWorkflow(unittest.TestCase):
                         store, mission, done, node_runs=store.list_workflow_node_runs(mission.mission_id),
                     )[-1]
                     self.assertEqual(dto["web"]["status"], "passed")
+                    self.assertEqual(dto["web"]["interactions"][0]["before"], "每秒 20 像素")
+                    self.assertEqual(dto["acceptance"][0]["status"], "passed")
                     self.assertEqual(dto["ready_to_merge"], scenario == "confirm")
                     cand = store.get_workflow_candidate(dto["candidate_id"])
                     self.assertEqual(store.web_check(cand, "different-gate-receipts"), {})

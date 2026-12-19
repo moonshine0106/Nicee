@@ -111,6 +111,7 @@ async function check() {
     return { ok: true, mission: detail };
   });
   const win = new BrowserWindow({ show: false, width: 1100, height: 800, webPreferences: {
+    offscreen: true, backgroundThrottling: false,
     preload: path.resolve(__dirname, "../dist-electron/electron/preload.js"), sandbox: true, contextIsolation: true } });
   const js = code => win.webContents.executeJavaScript(code);
   const wait = async (pred, label) => {
@@ -384,6 +385,7 @@ async function check() {
   await switchVersion(0);
   await wait(() => panelHas("fix cand_exact"), "older candidate feedback");
   assert.equal(await panelHas(rework), false);
+  assert.equal(await js("!!document.querySelector('.wf-candidate-detail .acceptance-checklist')"), false);
   await switchVersion(1);
   await wait(() => panelHas(rework), "matching review");
   current.reviews[0].diff_sha256 = "0".repeat(64);
@@ -417,6 +419,30 @@ async function check() {
   await wait(() => checkpoints.length === 3, "retry just the review node");
   assert.deepEqual(checkpoints[2], { mission_handle: summary.mission_handle, node_id: "review", attempt_no: 2,
     owner_generation: 1, action: "continue" });
+  Object.assign(run.nodes.at(-1), { error_code: "REVIEW_UNVERIFIED", error_message: "关键要求仍未核实" });
+  detail.summary.pause_reason = "REVIEW_UNVERIFIED";
+  pushDetail();
+  await wait(() => js("document.querySelector('.wf-run-inspector')?.innerText.includes('重新审阅并补证')"), "missing evidence");
+  assert.equal(checkpoints.length, 3);
+  await js("[...document.querySelectorAll('.wf-run-inspector button')].find(b=>b.innerText==='重新审阅并补证').click()");
+  await wait(() => checkpoints.length === 4, "recheck only the current candidate");
+  assert.deepEqual(checkpoints[3], checkpoints[2]);
+  current.reviews = [receipt(current)];
+  current.acceptance = [{ id: "theme", requirement: "刷新后保留主题", status: "failed", source: "review",
+    evidence: "刷新后恢复浅色", verification: "切换主题后刷新页面" }];
+  Object.assign(run.nodes.at(-1), { error_code: "REVIEW_NEEDS_HUMAN", error_message: "需要修改" });
+  pushDetail();
+  await openTab("candidates");
+  await wait(() => js("!!document.querySelector('.wf-candidate-detail .evidence-repair button')"), "repair current criterion");
+  await js("document.querySelector('.wf-candidate-detail .acceptance-checklist summary').click()");
+  assert.equal(checkpoints.length, 4);
+  await js("document.querySelector('.wf-candidate-detail .evidence-repair button').click()");
+  await wait(() => checkpoints.length === 5, "repair just the chosen item");
+  assert.equal(checkpoints[4].action, "rework");
+  assert.equal(checkpoints[4].node_id, "review");
+  assert.match(checkpoints[4].comment, /刷新后保留主题/);
+  delete current.acceptance;
+  await openTab("node");
   run.nodes.at(-1).status = "completed";
   run.status = detail.summary.status = "completed";
   run.target_branch = "main";
@@ -453,23 +479,48 @@ async function check() {
 
   // The finished page must expose the preview and both actions without opening a candidate tab.
   const webActions = [];
+  let refreshedScreenshot = false;
   ipcMain.handle("nice:web-result", (_, handle, id, action) => {
     webActions.push([handle, id, action]);
     if (action === "image") {
       if (id === "missing_b") return { ok: false };
-      const width = id === "cand_variant_b" ? 6 : 4;
+      const width = id === "cand_variant_b" ? 6 : refreshedScreenshot && id === current.candidate_id ? 5 : 4;
       return { ok: true, image: require("electron").nativeImage
         .createFromBitmap(Buffer.alloc(width * 16, 255), { width, height: 4 }).toJPEG(80).toString("base64") };
     }
     return { ok: true };
   });
-  current.web = { status: "passed", method: "loopback", entry: "index.html", errors: [],
-    screenshot: true, verified: ["两帧有变化"], unverified: ["头盔"] };
+  current.acceptance = [
+    { id: "speed", requirement: "速度随滑块改变", status: "passed", source: "web",
+      evidence: "低速和高速帧推进量不同。\n低速 1，高速 4。", verification: "分别拖到低速和高速，观察固定时长。" },
+    { id: "appearance", requirement: "保留头盔外观", status: "unverified", source: "review",
+      evidence: "代码中保留了头盔，但外观需人工核对。", verification: "看截图里的主体。" },
+    { id: "theme", requirement: "主题可切换", status: "failed", source: "web",
+      evidence: "切换前后背景色相同。", verification: "点击主题按钮。" },
+  ];
+  current.web = { status: "failed", method: "loopback", entry: "index.html", errors: ["主题实测 · 背景没有变化"], screenshot: true,
+    image_sha256: "1".repeat(64), verified: ["两帧有变化"], unverified: ["头盔"], interactions: [
+      { kind: "speed", label: "动画调速", status: "passed", action: "将滑块从最低拖到最高",
+        before: "每秒前进 1 格", after: "每秒前进 4 格", detail: "推进量增大" },
+      { kind: "theme", label: "主题实测", status: "failed", action: "点击主题切换",
+        before: "白色", after: "白色", detail: "背景没有变化" },
+    ] };
   await switchVersion(0);
   await openTab("node");
   pushDetail();
   await wait(() => js("document.querySelector('.web-result img')?.naturalWidth === 4"), "finished web preview");
   assert.match(await js("document.querySelector('.web-result').innerText"), /两帧有变化[\s\S]*未验证[\s\S]*头盔/);
+  const checklist = () => js("document.querySelector('.acceptance-checklist')?.innerText");
+  assert.match(await checklist(), /版本 2 · dddddddd/);
+  assert.match(await checklist(), /通过 1\s+未通过 1\s+待验证 1/);
+  assert.match(await checklist(), /保留头盔外观\s+模型审阅\s+待验证/);
+  await js("document.querySelector('.acceptance-checklist summary').click()");
+  assert.match(await checklist(), /浏览器实测[^]*低速 1，高速 4。[^]*分别拖到低速和高速/);
+  const interactions = () => js("document.querySelector('.web-interaction-evidence')?.innerText");
+  await js("document.querySelector('.web-interaction-evidence summary').click()");
+  assert.match(await interactions(), /将滑块从最低拖到最高[^]*每秒前进 1 格[^]*每秒前进 4 格[^]*推进量增大/);
+  assert.match(await interactions(), /主题实测\s+未通过/);
+  assert.doesNotMatch(await js("document.querySelector('.web-result').innerText"), /主题实测 · 背景没有变化/);
   const openShot = async index => {
     await js("document.querySelectorAll('.web-thumbnail')[" + index + "].focus(); document.activeElement.click()");
     await wait(() => js("!!document.querySelector('.screenshot-dialog[open] img')"), "open screenshot");
@@ -489,6 +540,19 @@ async function check() {
     await wait(() => js("!!document.querySelector('.web-result button:enabled')"), label);
   }
   assert.deepEqual(webActions, ["image", "open", "folder"].map(action => [summary.mission_handle, current.candidate_id, action]));
+  refreshedScreenshot = true;
+  current.web.image_sha256 = "2".repeat(64);
+  pushDetail();
+  await wait(() => js("document.querySelector('.web-result img')?.naturalWidth === 5"), "same candidate with refreshed screenshot");
+  await openTab("candidates");
+  await switchVersion(1);
+  await wait(() => panelHas("动画调速"), "current web evidence in candidate panel");
+  await switchVersion(0);
+  await wait(() => js("document.querySelector('[aria-label=切换候选版本]')?.value === 'cand_exact'"), "legacy history without receipt");
+  assert.equal(await js("!!document.querySelector('.wf-candidate-detail .acceptance-checklist')"), false);
+  assert.equal(await panelHas("动画调速"), false);
+  assert.equal(await js("!!document.querySelector('.web-thumbnail')"), false);
+  await openTab("node");
   const wishes = [];
   ipcMain.handle("nice:submit-wish", (_, ...args) => {
     wishes.push(args);
@@ -522,6 +586,16 @@ async function check() {
   pushDetail();
   await wait(() => js("document.querySelector('.delivery-answer strong')?.textContent === '答复'"), "render answer without candidates");
   assert.equal(await js("!!document.querySelector('.delivery-actions')"), false);
+  const plan = { ...spec, node_id: "plan", kind: "plan", title: "计划", execution_mode: undefined };
+  run.snapshot = { format_version: 2, nodes: [plan], edges: [] };
+  run.nodes = [
+    { ...run.nodes[0], ...plan, attempt_no: 1, output_json: { acceptance_criteria: ["已被替换的旧要求"] } },
+    { ...run.nodes[0], ...plan, attempt_no: 2, output_json: { acceptance_criteria: ["保留键盘操作", "保留键盘操作", 42] } },
+  ];
+  pushDetail();
+  await wait(async () => (await checklist())?.includes("保留键盘操作"), "plan criteria before a candidate exists");
+  assert.match(await checklist(), /待验证 1\s+保留键盘操作\s+任务计划\s+待验证/);
+  assert.doesNotMatch(await checklist(), /已被替换|42/);
   run.snapshot = prevGraph;
   run.status = summary.status = "queued";
   run.dependency = { mission_id: "parent", title: "上一项", status: "running" };
@@ -538,10 +612,14 @@ async function check() {
   run.nodes = run.snapshot.nodes.map(n => ({ ...n, id: n.node_id, mission_id: summary.mission_id,
     attempt_no: 1, status: "completed", output_text: "", output_json: {}, input_sources: [] }));
   run.candidates = ["variant_a", "variant_b"].map(id => ({ ...current, node_id: id, candidate_id: "cand_" + id,
-    ready_to_merge: true, status: "ready_to_merge", reviews: [{ ...receipt(current), verdict: "approved" }] }));
+    ready_to_merge: true, status: "ready_to_merge", reviews: [{ ...receipt(current), verdict: "approved" }],
+    acceptance: [{ ...current.acceptance[0], requirement: `${id} 调速` }],
+    web: { ...current.web, interactions: [{ ...current.web.interactions[0], label: `${id} 实测` }] } }));
   pushDetail();
   await wait(() => js("document.querySelectorAll('.variant-card img').length === 2"), "both variant previews");
   assert.deepEqual(webActions.slice(-2).map(row => row[1]).sort(), ["cand_variant_a", "cand_variant_b"]);
+  assert.deepEqual(await js("[...document.querySelectorAll('.variant-card .evidence-label')].map(e => e.textContent)"),
+    ["variant_a 实测", "variant_a 调速", "variant_b 实测", "variant_b 调速"]);
   // Browsing both screenshots must not select a candidate, fetch again, or run either version.
   const beforeGallery = webActions.length;
   await openShot(1);
@@ -561,6 +639,9 @@ async function check() {
   assert.equal(await js("!!document.querySelector('.variant-card[data-selected=true], .wf-candidate-detail')"), false);
   await js("document.querySelectorAll('.variant-card > button')[1].click()");
   await wait(() => panelHas("确认合并方案 B"), "select B");
+  assert.ok(await panelHas("variant_b 调速"));
+  assert.ok(await panelHas("variant_b 实测"));
+  assert.equal(await panelHas("variant_a 实测"), false);
   await js("document.querySelectorAll('.variant-card > button')[0].click()");
   await wait(() => panelHas("确认合并方案 A"), "switch to A");
   // A retry may restart version numbering. Inspecting B must not change the recorded winner.

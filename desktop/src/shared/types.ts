@@ -427,14 +427,38 @@ export interface AutoGateDetectionDto {
   detected_stack: string;
 }
 
+export type VerificationStatus = "passed" | "failed" | "unverified";
+
+export interface AcceptanceCriterionDto {
+  id: string;
+  requirement: string;
+  status: VerificationStatus;
+  source: "review" | "plan" | "user" | "web";
+  evidence: string;
+  verification: string;
+}
+
+export interface WebInteractionDto {
+  kind: "speed" | "playback" | "theme" | "persistTheme" | "range";
+  label: string;
+  status: VerificationStatus;
+  action: string;
+  before: string;
+  after: string;
+  detail: string;
+}
+
 export interface WorkflowCandidateDto {
+  acceptance?: AcceptanceCriterionDto[];
   web?: {
     status: "passed" | "failed" | "unknown";
     entry?: string;
     method?: "loopback";
     screenshot?: boolean;
+    image_sha256?: string;
     verified?: string[];
     unverified?: string[];
+    interactions?: WebInteractionDto[];
     errors: string[];
   };
   same_provider_review?: boolean;

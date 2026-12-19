@@ -34,6 +34,8 @@ from nice.config import (
 from nice.core.approval import _matches_protected_pattern, _strip_dot_slash
 from nice.core.budget import PAUSE_REASON_QUOTA_EXHAUSTED, BudgetManager, make_budget_scope_key
 from nice.core.rework import review_instructions
+from nice.core.acceptance import review_checklist_instructions
+from nice.core.candidate_acceptance import enforce_checklist, load_checklist, review_record
 from nice.core.workflow_changes import exhausted_quota
 from nice.core.web_preview import WebPreviews, needs_check, web_evidence
 from nice.core.workflow_policy import (
@@ -1430,6 +1432,10 @@ async def run_candidate_review(
                 pass
             break
     criteria = review_instructions(mode, previous) + web_evidence(store, cand)
+    checklist = load_checklist(store, wf_run, cand)
+    criteria += "\n" + review_checklist_instructions(checklist.items)
+    if segmented:
+        criteria += "\n本次分段审阅只填写在本段可以判断的条目，关联证据在其他段的条目暂时省略。最终汇总后逐项核对。"
 
     async def review_turn(part_no: int, part: str, part_sha: str) -> tuple[str, dict[str, Any], list[AdapterEvent]]:
         turn_events: list[AdapterEvent] = []
@@ -1651,6 +1657,7 @@ async def run_candidate_review(
                         "Check related code in the worktree where needed. Respond with JSON only, echo both commits "
                         "and the part digest.\n"
                         '{"verdict":"REVIEW_PASS|REVIEW_FAIL|REVIEW_BLOCK","approved":true,"blocking_issues":[],'
+                        '"acceptance_results":[{"requirement":"...","status":"passed|failed|unverified","evidence":"...","verification":"..."}],'
                         '"reviewed_base_sha":"...","reviewed_head_sha":"...","part_sha256":"...","full_diff_reviewed":true}\n'
                         f"Diff part:\n{part}"
                     )
@@ -1676,7 +1683,9 @@ async def run_candidate_review(
                             )
                         ) + diff_bundle.unified_diff + "\n"
                         + ("For a partial-only pass, set full_diff_reviewed to false.\n" if allow_partial else "")
-                        + 'Respond ONLY with JSON: {"verdict":"REVIEW_PASS|REVIEW_FAIL|REVIEW_BLOCK","approved":true,"blocking_issues":[],"reviewed_base_sha":"...","reviewed_head_sha":"...","full_diff_reviewed":true}'
+                        + 'Respond ONLY with JSON: {"verdict":"REVIEW_PASS|REVIEW_FAIL|REVIEW_BLOCK","approved":true,"blocking_issues":[],'
+                        '"acceptance_results":[{"requirement":"...","status":"passed|failed|unverified","evidence":"...","verification":"..."}],'
+                        '"reviewed_base_sha":"...","reviewed_head_sha":"...","full_diff_reviewed":true}'
                     )
 
                 prompt = criteria + "\n" + prompt
@@ -1829,7 +1838,8 @@ async def run_candidate_review(
         return raw_text, parsed, turn_events
 
     part_digests = []
-    collected = {key: [] for key in ("blocking_issues", "suggestions", "unverified", "acceptance_criteria", "resolved_ids")}
+    collected = {key: [] for key in ("blocking_issues", "suggestions", "unverified", "acceptance_criteria",
+                                     "resolved_ids", "acceptance_results")}
     failures = []
     for index, part in enumerate(parts, 1):
         digest = hashlib.sha256(part.encode("utf-8")).hexdigest()
@@ -1847,6 +1857,8 @@ async def run_candidate_review(
 
     if segmented:
         parsed = {**(failures[-1] if failures else parsed), **collected}
+    parsed = enforce_checklist(parsed, checklist)
+    if segmented:
         raw_text = json.dumps(parsed, ensure_ascii=False)
     full_reviewed = bool(parsed["approved"] and parsed["full_diff_reviewed"])
     if parsed["approved"] and diff_bundle.diff_truncated:
@@ -1882,7 +1894,7 @@ async def run_candidate_review(
         full_diff_reviewed=full_reviewed,
         reviewer_profile=profile,
         verdict=parsed["verdict"],
-        verdict_raw=scrub_secret_text(raw_text, max_len=32_000),
+        verdict_raw=review_record(raw_text, parsed),
         gate_ids=tuple(g.gate_id for g in ordered_gates),
         status="valid" if parsed["approved"] else "rejected",
     )

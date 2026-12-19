@@ -2270,6 +2270,12 @@ class TestWorkflowPhaseC(unittest.TestCase):
                                     "verdict": "REVIEW_PASS",
                                     "approved": True,
                                     "blocking_issues": [],
+                                    "acceptance_results": [{
+                                        "requirement": srv._store.get_mission(mid).goal,
+                                        "status": "passed",
+                                        "evidence": "Three plan attempts, manual checkpoint and one deferred gate recorded",
+                                        "verification": "Read the persisted attempts and the passing gate receipt",
+                                    }],
                                     "reviewed_base_sha": cand_fresh.target_base_commit_sha,
                                     "reviewed_head_sha": cand_fresh.candidate_head_sha,
                                     "full_diff_reviewed": True,

@@ -24,9 +24,10 @@ import { GateCommandEditor } from "./GateCommandEditor";
 import { ModelSpeechFeed } from "./ModelSpeechFeed";
 import { CandidateDiff, matchesCandidate, type DiffState } from "./CandidateDiff";
 import { StudioNotice } from "../ui/StudioNotice";
-import { VariantComparison } from "./VariantComparison";
+import { VariantComparison, comparisonVersions } from "./VariantComparison";
 import { useWebScreenshot } from "./WebScreenshot";
 import { WebResult } from "./WebResult";
+import { AcceptanceChecklist, WebInteractionEvidence } from "./AcceptanceEvidence";
 import { DeliverySummary } from "./DeliverySummary";
 import { deliveryResult, reviewMatchesRevision } from "../../shared/delivery";
 import { TaskBill } from "./TaskBill";
@@ -225,7 +226,12 @@ export function WorkflowRunView({
 
   const delivery = completed && inspectorView === "node" ? deliveryResult(workflowRun, hasInflightMerge) : null;
   const preview = delivery ? delivery.candidate : selectedCandidate;
-  const screenshot = useWebScreenshot(activeMission.summary.mission_handle, competition ? null : preview);
+  const variants = competition ? comparisonVersions(candidates) : null;
+  const historicalVariant = variants && inspectorView === "candidates" && selectedCandidate &&
+    selectedCandidate.candidate_id !== variants.a?.candidate_id && selectedCandidate.candidate_id !== variants.b?.candidate_id
+    ? selectedCandidate : null;
+  const historicalSide = historicalVariant?.node_id === "variant_a" ? "A" : historicalVariant?.node_id === "variant_b" ? "B" : undefined;
+  const screenshot = useWebScreenshot(activeMission.summary.mission_handle, variants ? historicalVariant : preview, historicalSide);
 
   const canEditCandidate = selectedCandidate?.status === "active" || selectedCandidate?.status === "ready_to_merge";
   const latestReview = selectedCandidate?.reviews.at(-1);
@@ -332,6 +338,12 @@ export function WorkflowRunView({
 
   // Follow the active node until the user selects a specific one.
   const latestNodeRuns = useMemo(() => Array.from(nodeRunById.values()), [nodeRunById]);
+  const plannedAcceptance = candidates.length === 0 ? [...new Set(latestNodeRuns.flatMap(node => {
+    const criteria = node.output_json?.acceptance_criteria;
+    return node.kind === "plan" && node.status === "completed" && Array.isArray(criteria)
+      ? criteria.filter((item): item is string => typeof item === "string" && !!item.trim()).map(item => item.trim())
+      : [];
+  }))] : [];
   const progress = useMemo(() => runProgress(graph.nodes, nodeRunById), [graph.nodes, nodeRunById]);
   const currentNode = progress.current;
   function inspectNode(id: string | null) {
@@ -420,7 +432,8 @@ export function WorkflowRunView({
   const candidateReview = selectedSpec?.kind === "review" && selectedSpec.review_target === "candidate_diff";
   const retryL2Review = candidateReview && isL2ReviewBlock(selectedRun?.error_code);
   const retryTimedOutReview = selectedSpec?.kind === "review" && selectedRun?.error_code === "REVIEW_TIMEOUT";
-  const blockedReview = !retryTimedOutReview && !retryL2Review && selectedRun?.review_verdict !== "approved" &&
+  const retryEvidence = candidateReview && selectedRun?.error_code === "REVIEW_UNVERIFIED";
+  const blockedReview = !retryEvidence && !retryTimedOutReview && !retryL2Review && selectedRun?.review_verdict !== "approved" &&
     (candidateReview || ["REVIEW_REASON_CONFLICT", "REVIEW_UNVERIFIED"].includes(selectedRun?.error_code ?? "") ||
       (selectedSpec?.review_target === "plan" && graph.nodes.some(n => n.execution_mode === "modify_code")));
   const awaitingL2Decision = latestNodeRuns.some(n => n.status === "awaiting_human" && isL2GatePauseNode(n));
@@ -429,6 +442,8 @@ export function WorkflowRunView({
     [latestNodeRuns],
   );
   const timedOutReview = awaitingHumanNodes.find(n => n.kind === "review" && n.error_code === "REVIEW_TIMEOUT");
+  const missingEvidence = awaitingHumanNodes.some(n =>
+    nodeById.get(n.node_id)?.review_target === "candidate_diff" && n.error_code === "REVIEW_UNVERIFIED");
   const issues = latestReview?.blocking_issues ?? [];
   const pausedReviews = awaitingHumanNodes.filter(n =>
     n.kind === "review" && nodeById.get(n.node_id)?.review_target === "candidate_diff" &&
@@ -439,6 +454,22 @@ export function WorkflowRunView({
     && canEditCandidate && reviewMatchesRevision(selectedCandidate, workflowRun)
     ? pausedReviews[0] : null;
   const completedCount = progress.completed;
+  function repairFor(candidate: WorkflowCandidateDto) {
+    if (effectiveBusy || hasInflightMerge || workflowRun.status !== "paused_for_human" ||
+        !canRetryGates(candidate)) return;
+    const matches = awaitingHumanNodes.filter(n =>
+      n.mission_id === candidate.mission_id && n.candidate_id === candidate.candidate_id &&
+      n.candidate_head_sha === candidate.candidate_head_sha &&
+      (n.kind === "execute" && n.node_id === candidate.node_id && n.attempt_no === candidate.attempt_no &&
+        !candidate.gates_passed && ["L2_SELF_HEAL_EXHAUSTED", "QUALITY_GATE_CODE_FAILURE"].includes(n.error_code ?? "") ||
+        n.kind === "review" && nodeById.get(n.node_id)?.review_target === "candidate_diff" &&
+        n.error_code !== "REVIEW_TIMEOUT" && candidate.reviews.at(-1)?.verdict !== "approved" &&
+        reviewMatchesRevision(candidate, workflowRun)));
+    if (matches.length !== 1) return;
+    const [node] = matches;
+    return (requirement: string) => void handleConfirmCheckpoint(node.node_id, node.attempt_no, "rework",
+      "请优先修复这项验收失败，并复查其他要求。验收项为 " + requirement);
+  }
   const isRunning = workflowRun.status === "running" || activeMission.summary.status === "running";
   const book = workflowRun.rework;
   const activeFix = book?.entries.find(entry => latestNodeRuns.some(n => n.id === entry.id && n.status === "running"));
@@ -641,7 +672,7 @@ export function WorkflowRunView({
               <span>继续审阅</span>
             </button>
           )}
-          {((workflowRun.status === "paused_for_human" && !awaitingL2Decision && !timedOutReview) || hasInflightMerge) && (
+          {((workflowRun.status === "paused_for_human" && !awaitingL2Decision && !timedOutReview && !missingEvidence) || hasInflightMerge) && (
             <button
               type="button"
               className="btn-primary"
@@ -685,19 +716,22 @@ export function WorkflowRunView({
             inspectNode(node.node_id);
             requestAnimationFrame(() => document.getElementById(baseId + "-output")?.scrollIntoView({ block: "start" }));
           }} />}
-        {competition && (candidates.length > 0 || !isRunning) && <VariantComparison candidates={candidates} mission={activeMission.summary.mission_handle}
-          busy={effectiveBusy} selectedId={selectedCandidate?.candidate_id ?? null} onSelect={id => {
+        {variants && (candidates.length > 0 || !isRunning) && <VariantComparison versions={variants} mission={activeMission.summary.mission_handle}
+          busy={effectiveBusy} selectedId={selectedCandidate?.candidate_id ?? null} showEvidence={inspectorView === "node"}
+          repairFor={repairFor} onSelect={id => {
             setSelectedCandidateId(id);
             setInspectorView("candidates");
             requestAnimationFrame(() => document.getElementById(baseId + "-candidate-panel")?.scrollIntoView({ block: "nearest" }));
           }} />}
-        {!competition && preview?.web && <WebResult
-          key={preview.candidate_id + preview.web.status}
+        {!competition && inspectorView !== "candidates" && preview?.web && <WebResult
+          key={`${preview.candidate_id}:${preview.candidate_head_sha}`}
           candidate={preview} mission={activeMission.summary.mission_handle} shot={screenshot}
           confirm={(preview.status === "active" || preview.status === "ready_to_merge") &&
             graph.delivery_mode !== "candidate" && preview.ready_to_merge && !hasInflightMerge && !isRunning
             ? () => void handleConfirmCandidateMerge(preview) : undefined}
           busy={effectiveBusy} />}
+        {inspectorView === "node" && !competition && preview && <AcceptanceChecklist candidate={preview} onRepair={repairFor(preview)} />}
+        {candidates.length === 0 && <AcceptanceChecklist planned={plannedAcceptance} />}
       </div>
       {completed && wishForm}
       {!!workflowRun.requirements?.length && <div className="run-bill">
@@ -851,6 +885,7 @@ export function WorkflowRunView({
                         onChange={(e) => setCheckpointComment(e.target.value)}
                       />}
                       {retryL2Review && <p>请在「候选与合并」运行门禁。通过后若仍暂停，可在这里重新启动审阅。</p>}
+                      {retryEvidence && <p>可让审阅模型重新核对当前版本，复用已通过的测试。确认需要改代码时，再填写修改要求并点「再修一次」。</p>}
                       {blockedReview && candidateReview && <p>候选审阅尚未通过。请在「候选与合并」中检查门禁和正式审阅结果，不能手动确认完成。</p>}
                       {blockedReview && !candidateReview && <p>审阅尚未通过，请核对阻断项和未验证项。</p>}
                       <div className="wf-checkpoint-actions">
@@ -862,7 +897,7 @@ export function WorkflowRunView({
                             onClick={() => void handleConfirmCheckpoint(selectedSpec.node_id, selectedRun.attempt_no, "continue")}
                           >
                             <NiceIcon icon={Play} />
-                            <span>{retryTimedOutReview ? "继续审阅" : retryL2Review ? "重新核验并启动审阅" : graph.edges.some((e) => e.source_node_id === selectedSpec.node_id) ? "确认并继续下游" : "确认完成"}</span>
+                            <span>{retryEvidence ? "重新审阅并补证" : retryTimedOutReview ? "继续审阅" : retryL2Review ? "重新核验并启动审阅" : graph.edges.some((e) => e.source_node_id === selectedSpec.node_id) ? "确认并继续下游" : "确认完成"}</span>
                           </button>
                         )}
                         {!retryTimedOutReview && selectedSpec.kind === "review" &&
@@ -933,7 +968,7 @@ export function WorkflowRunView({
                     <button type="button" className="btn-secondary is-danger-text" disabled={effectiveBusy}
                       onClick={() => void handleConfirmCheckpoint(selectedSpec.node_id, selectedRun.attempt_no, "abort")}>结束并保留版本</button>
                   )}
-                  {selectedRun.error_message && !retryTimedOutReview && !nodeGateFailure && !(isNodeGateBlock && nodeCandidate?.gates_passed) && (
+                  {selectedRun.error_message && !retryTimedOutReview && !retryEvidence && !nodeGateFailure && !(isNodeGateBlock && nodeCandidate?.gates_passed) && (
                     <div className="wf-run-error-block" role="status">
                       <span className="wf-field-label">
                         错误信息{selectedRun.error_code ? ` (${selectedRun.error_code})` : ""}
@@ -1258,6 +1293,12 @@ export function WorkflowRunView({
                       </button>
                     )}
                   </div>
+
+                  <AcceptanceChecklist candidate={selectedCandidate} onRepair={repairFor(selectedCandidate)} />
+                  {selectedCandidate.web && (!competition || historicalVariant ? <WebResult
+                    key={`${selectedCandidate.candidate_id}:${selectedCandidate.candidate_head_sha}`}
+                    candidate={selectedCandidate} shot={screenshot} mission={activeMission.summary.mission_handle} busy={effectiveBusy} />
+                    : <WebInteractionEvidence candidate={selectedCandidate} />)}
 
                   <div className="wf-candidate-results">
                     <span className={selectedCandidate.gates_passed ? "text-ok" : "text-muted"}>

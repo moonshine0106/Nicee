@@ -1,4 +1,4 @@
-# Nice Studio v0.5.0 架构与工作流规范
+# Nice Studio v0.6.0 架构与工作流规范
 
 > 本文说明当前源码的桌面架构。操作示例见[工作台图解](studio-guide.md)。开发入口见[源码导航](../AGENTS.md)。当前项目策略的撤销何时生效，见 [Phase 4E 授权截止点](phase4e-authorization-cutoff.md)。
 
@@ -67,6 +67,13 @@
 | 严格 | 3 | 2 | 4 |
 
 双方案共用规划与方案审阅，再拆成两条实现和终审分支。每个候选各自关联测试、审阅和网页检查记录。选中方案只进入检查，合并仍须核验对应提交的证据。
+
+### 逐项验收与网页交互
+
+1. [候选清单](../nice/core/candidate_acceptance.py)从实现节点当轮保存的输入中提取上游规划要求，再加入截至这轮已交给该节点的追加要求。没有规划条目时使用原始任务目标。这样另一条分支或后续轮次的追加要求不会改写旧版本。
+2. [网页预览](../nice/core/web_preview.py)从候选提交读取静态资源，按任务描述选择内置检查。[Electron 交互检查](../desktop/electron/webInteraction.ts)记录键鼠操作前后的运动、画面或配色。缺少可靠观测时保留待验证状态。
+3. 新桌面任务要求终审逐项提供依据和核对方法。缺项或结论矛盾会阻止直接通过。补证复用原候选和有效测试。合并前[合并服务](../nice/core/workflow_merge.py)再次检查对应版本的审阅记录。
+4. [证据汇总](../nice/core/acceptance.py)区分任务计划、用户要求、模型审阅和浏览器实测。[验收面板](../desktop/src/components/studio/AcceptanceEvidence.tsx)按版本显示清单与交互记录。可用[阅读器示例](acceptance-0.6.md)核对界面。
 
 ### 候选审阅超时与恢复
 

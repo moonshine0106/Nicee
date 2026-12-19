@@ -43,6 +43,7 @@ from nice.core.models import (
     utc_now_iso,
 )
 from nice.core.rework import ReworkLimitReached, available, ledger, limits
+from nice.core.acceptance import normalize_requirements
 from nice.adapters.base import MissionError
 from nice.core.scrubbing import scrub_secret_text
 
@@ -2724,6 +2725,8 @@ class NiceStore:
                     clean_entry["candidate_id"] = str(entry["candidate_id"])
                 if entry.get("candidate_head_sha"):
                     clean_entry["candidate_head_sha"] = str(entry["candidate_head_sha"])
+                if "planned_requirements" in entry:
+                    clean_entry["planned_requirements"] = normalize_requirements(entry["planned_requirements"])
                 raw_summary = str(entry.get("summary") or "")
                 if raw_summary:
                     clean_entry["summary"] = scrub_secret_text(raw_summary, max_len=2000)
@@ -3607,14 +3610,14 @@ class NiceStore:
                 (candidate.candidate_id, candidate.candidate_head_sha, gates_sha, json.dumps(report, ensure_ascii=False)),
             )
 
-    def mission_web_checks(self, mission_id: str) -> dict[tuple[str, str], dict]:
+    def mission_web_checks(self, mission_id: str) -> dict[tuple[str, str, str], dict]:
         with self._lock:
             rows = self._conn.execute(
-                """SELECT w.candidate_id, w.head_sha, w.report_json FROM workflow_web_checks w
+                """SELECT w.candidate_id, w.head_sha, w.gates_sha, w.report_json FROM workflow_web_checks w
                    JOIN workflow_candidates c ON c.candidate_id = w.candidate_id WHERE c.mission_id = ?""",
                 (mission_id,),
             ).fetchall()
-        return {(row["candidate_id"], row["head_sha"]): json.loads(row["report_json"]) for row in rows}
+        return {(row["candidate_id"], row["head_sha"], row["gates_sha"]): json.loads(row["report_json"]) for row in rows}
 
     def web_check(self, candidate: WorkflowCandidateRecord, gates_sha: str | None = None) -> dict:
         with self._lock:
@@ -4058,7 +4061,7 @@ class NiceStore:
                  AND r.status = 'valid' AND r.verdict = 'approved' AND r.full_diff_reviewed = 1
                  AND m.status = w.status AND (
                      (m.status = 'failed' AND m.pause_reason = 'WORKFLOW_NODE_FAILED')
-                     OR (m.status = 'paused_for_human' AND m.pause_reason = 'REVIEW_TIMEOUT')
+                     OR (m.status = 'paused_for_human' AND m.pause_reason IN ('REVIEW_TIMEOUT','REVIEW_UNVERIFIED'))
                  )""",
             (approval_id,),
         ).fetchone()
@@ -4071,7 +4074,7 @@ class NiceStore:
             return False
         node = unfinished[0]
         if row["run_status"] == "paused_for_human":
-            if node.status != "awaiting_human" or node.error_code != "REVIEW_TIMEOUT":
+            if node.status != "awaiting_human" or node.error_code not in ("REVIEW_TIMEOUT", "REVIEW_UNVERIFIED"):
                 return False
         elif node.status != "failed":
             return False

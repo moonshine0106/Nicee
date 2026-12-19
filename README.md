@@ -1,8 +1,12 @@
-# Nice Studio
+# Nice Studio 0.6.0
 
-**本地多智能体协作桌面工作台** — 让不同的 AI 在同一条工作流里分工协作、互审代码、跑通测试再合并。
+**本地多智能体协作桌面工作台**。让不同的 AI 分工规划、写代码和审阅，在合并前逐项核对需求。
 
 `Windows x64 便携版` · `Electron + React` · `纯 Python 3.13 标准库（零第三方依赖）` · `本机 CLI`
+
+[下载 Windows x64 便携版](https://github.com/moonshine0106/Nicee/releases/download/v0.6.0/Nice-0.6.0-Windows-x64.zip) · [发布说明与校验文件](https://github.com/moonshine0106/Nicee/releases/tag/v0.6.0) · [第一次使用](docs/studio-guide.md) · [逐项验收](docs/acceptance-0.6.md)
+
+**v0.6.0 新增需求验收清单和网页交互实测。** 比如你要求阅读器记住夜间模式，Nice 会在支持的静态网页上点击开关、比较配色，再刷新一次。打开验收记录，就能分清是切换没有生效，还是刷新后丢了设置。
 
 > **说明**：此项目仅为本人做着自用，功能上已被成熟产品吊打。
 
@@ -18,11 +22,10 @@
 
 - **安排分工**。写下目标，附上截图或文本，给规划、方案审阅、实现和终审分别选模型。也可以在画布上并行收集两份意见，再汇总给执行模型。
 - **跟进任务**。代码在独立 Git 工作树里修改。运行时可以看模型发言、追加要求，或用 `Ctrl + K` 找回最近的任务。
+- **核对需求**。逐条查看证据和验证方式。静态网页支持实测动画调速、播放或暂停、主题切换和刷新后的配色。不能确认的交互会标为「待验证」。
 - **决定交付方式**。可以让满足条件的改动自动合并，也可以先保留候选。想比较两种实现时，使用双方案竞选，检查两边的测试、审阅和网页预览后再选一个合并。
 
-[图解一次完整任务](docs/studio-guide.md) · [从源码启动](#从源码开发与打包) · [下载 v0.5.0 Windows x64 便携版](https://github.com/moonshine0106/Nicee/releases/download/v0.5.0/Nice-0.5.0-Windows-x64.zip)
-
-> **v0.5.0** 已包含新版模型面板、双方案对比和附件功能。下载后完整解压到新目录，双击 `Nice.exe`。可在[发布页](https://github.com/moonshine0106/Nicee/releases/tag/v0.5.0)核对 ZIP 的 SHA-256。
+[图解一次完整任务](docs/studio-guide.md) · [从源码启动](#从源码开发与打包)
 
 ---
 
@@ -55,11 +58,23 @@
 首页使用四阶段流程时，点「配置模型」或任一阶段，可以调整供应商、模型和推理档位。也可以从供应商的模型列表中点「分配」选择阶段。点「应用到草稿」后修改才生效，已保存的预设保持不变。自定义流程请在「编辑画布」中逐个配置节点。
 
 ### 使用步骤
-1. 从 [GitHub Releases](https://github.com/moonshine0106/Nicee/releases) 下载便携 ZIP，或按下方步骤从最新源码自行打包。
+1. 从 [v0.6.0 发布页](https://github.com/moonshine0106/Nicee/releases/tag/v0.6.0) 下载 `Nice-0.6.0-Windows-x64.zip`。如需校验，在下载目录用 PowerShell 运行 `Get-FileHash .\Nice-0.6.0-Windows-x64.zip -Algorithm SHA256`，与同名 `.sha256` 文件中的值核对。
 2. **完整解压整个压缩包**（保留完整目录结构，不要单独拖出 `Nice.exe`），双击 `Nice.exe` 启动 **Nice Studio**。
 3. **选择工作区**。点「新建项目」选择空文件夹，Nice 会初始化本地 `main` 分支并创建初始提交。已有 Git 项目可点「绑定仓库」，之后可用「切换仓库」更换项目。
 4. **输入目标，启动任务**。测试命令可以全部留空。模型还在扫描时，点「扫描后启动」或按 Ctrl + Enter，扫描成功后会自动启动一次。取消等待、修改目标或更改测试命令都会取消这次排队，草稿保留。
-5. **查看结果**。先看「交付概览」，再进「候选与合并」检查差异。默认自动路线和按需生成的流程通常在验收通过后自动合并。自定义流程请核对画布顶部的交付方式。双方案需要你选定一个版本并确认合并。
+5. **查看结果**。在「需求验收清单」展开各项，进「候选与合并」看代码差异。默认自动路线和按需生成的流程通常会在满足条件后自动合并。想亲自确认，请在启动前核对交付方式。双方案需要你选定一个版本并确认合并。
+
+### 怎样看懂验收结果？
+
+清单会显示版本号和提交编号。先核对当前版本，再展开某项查看「证据」和「验证方式」。网页有实测记录时，展开「网页交互实测」还能看到操作前后的变化。双方案各有一份记录，切换版本和查看证据不会调用模型。
+
+| 看到的情况 | 下一步 |
+| --- | --- |
+| 通过 | 看证据来自模型审阅还是浏览器实测。比如切换配色成功后，仍要单独核对阅读位置。 |
+| 待验证 | 先查缺少哪条证据。终审因证据不足而暂停时，可点「重新审阅并补证」，沿用当前代码和有效测试。 |
+| 未通过 | 先看失败原因。允许返工时，可点「针对这项再修一次」，让执行模型带着这条反馈修改并重新验证。 |
+
+补证和返工都会调用模型。网页实测面向可以直接打开的静态页面，依赖后端或构建步骤的项目请另配测试。参见[验收示例与支持范围](docs/acceptance-0.6.md)。
 
 ### 测试命令可以一直留空吗？
 
@@ -98,7 +113,7 @@ npm run start
 npm run package:win
 ```
 
-`npm run package:win` 会自动清空并重编 Electron 主进程与 Vite 前端、拉取并校验 SHA-256 固定的嵌入式 Python 3.13.17、裁剪语言包（仅保留 `zh-CN.pak` 与 `en-US.pak`）、收集第三方许可证至 `resources/licenses/`，并输出高压缩比便携包 `dist/Nice-0.5.0-Windows-x64.zip`。
+`npm run package:win` 会重新编译 Electron 主进程与 Vite 前端，下载嵌入式 Python 3.13.17 并核对 SHA-256，保留 `zh-CN.pak` 和 `en-US.pak` 两种语言包，收集第三方许可证到 `resources/licenses/`，生成 `dist/Nice-0.6.0-Windows-x64.zip`。
 
 ---
 
@@ -125,7 +140,7 @@ npm run test:fast
 npm run test:all
 
 # 对解压后的便携包运行独立冒烟
-node dist-electron/tests/electron-smoke.js ..\dist\Nice-0.5.0-Windows-x64\Nice.exe
+node dist-electron/tests/electron-smoke.js ..\dist\Nice-0.6.0-Windows-x64\Nice.exe
 ```
 
 按模块过滤或调整并发数：
@@ -174,6 +189,9 @@ Nice/
 │       ├── workflow_planner.py        # 路线推荐与按需 DAG 规划
 │       ├── workflow_scheduler.py      # 统一 DAG 调度器（并发、返工、检查点、恢复）
 │       ├── workflow_candidates.py     # 隔离 worktree 候选提交、L2 门禁归因与 L3 审查
+│       ├── acceptance.py              # 逐项验收结果与证据来源
+│       ├── candidate_acceptance.py    # 将需求绑定到实现轮次，检查终审依据
+│       ├── web_preview.py             # 从候选提交读取静态网页，收集实测结果
 │       ├── workflow_merge.py          # 双 ref / 双 SHA CAS 原子合并服务 (L4)
 │       ├── workflow_policy.py         # 风控分级、受保护路径与固定 SHA diff 校验
 │       ├── quality_gate.py            # 双档质量门禁执行器（本地工作树 / 严格断网沙箱）
@@ -215,6 +233,7 @@ Nice/
   - [docs/architecture-v0.4.md](docs/architecture-v0.4.md) — 工作流、审阅重试、合并与桌面显示的实现说明
   - [docs/workflow-studio-acceptance.md](docs/workflow-studio-acceptance.md) — Windows 桌面操作与验收清单
 - **版本演进**：
+  - `v0.6.0` 新增[需求验收清单、网页交互实测与版本证据](docs/acceptance-0.6.md)。证据不足时可重新审阅，明确失败时可指定一项返工。
   - `v0.5.0` 支持按阶段配置模型、添加附件、排队执行任务和对比两套实现。新版工作台可搜索任务历史、在画布中撤销和重做，并在交付概览检查网页预览与验收结果。
   - `v0.4.0`：收敛为纯桌面 **Nice Studio**，补充按需 DAG 规划、任务账单与配额观测、项目级预授权策略、极简模型发言流，以及双档 L2 质量门禁（默认本地工作树门禁，严格断网按需启用）。
   - `v0.3.0`：统一编排至 `WorkflowDagScheduler`，新增方案自动返工闭环与人工暂停检查点。

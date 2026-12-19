@@ -48,7 +48,7 @@
 
 ### 3.2 真机双 CLI 端到端测试（`NICE_RUN_LIVE_E2E=1 python -m unittest tests/test_e2e_live.py -v`）
 - **结果**：**5/5 全部通过**（耗时 `112.918s`，全程在独立临时 Git linked worktree 中运行，且实测验证 `codex 0.173.0` 严格锁定 `approvalsReviewer="user"` 与完整 `SandboxPolicy`）。
-- **脱敏原始日志**：[docs/prestudy/sanitized-logs/08-phase1-final-live-e2e.log](prestudy/sanitized-logs/08-phase1-final-live-e2e.log)
+- 公开仓库仅保留本阶段的测试结论，未附本机运行日志。
 
 ---
 

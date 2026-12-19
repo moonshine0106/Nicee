@@ -125,6 +125,8 @@ from nice.core.workflow_planner import (
     validate_generated_workflow_policy,
 )
 from nice.core.web_preview import WebPreviews, web_evidence
+from nice.core.acceptance import normalize_requirements, review_checklist_instructions
+from nice.core.candidate_acceptance import enforce_checklist, load_checklist, mock_results, review_record
 from nice.core.project_context import input_context, prepare_inputs
 from nice.core.workflow_changes import change_targets, exhausted_quota, request_text, review_pool, with_requirements
 from nice.core.rework import (
@@ -235,7 +237,11 @@ def _build_node_prompt(
         role_desc = "执行节点（只读问答模式）：基于任务目标、仓库上下文与上游输出回答问题或给出验证方案，不得修改工作区文件。"
     else:
         role_desc = {
-            "plan": "规划节点：阅读任务目标与仓库上下文。用 JSON 给出 summary、target_paths、steps、risk_notes、declared_protected_paths 和验收步骤。",
+            "plan": (
+                "规划节点：阅读任务目标与仓库上下文。用 JSON 给出 summary、target_paths、steps、risk_notes、"
+                "declared_protected_paths 和 acceptance_criteria 字符串数组。把本次用户要求拆成最多 20 条可单独验证的"
+                "验收条件，覆盖明确约束和预期效果，每条用一句话。不要添加建议、实现步骤或用户没有要求的功能。"
+            ),
             "review": f"审阅节点（审阅目标：{node.review_target or 'auto'}）：严格检查上下文，给出结构化审阅结论与问题列表。",
             "summarize": "汇总节点：综合各上游节点的结论、建议与分歧，给出清晰的汇总意见与下一步建议。",
         }.get(node.kind, "工作流节点")
@@ -315,17 +321,20 @@ def _build_node_prompt(
         candidate = next((src for src in input_sources if src.get("kind") == "candidate_diff"), None)
         plans = _plan_sources(input_sources)
         if candidate:
+            sections.append(review_checklist_instructions(candidate.get("acceptance_criteria", [])))
             sections.append(
                 "# 输出格式要求\n仅返回 JSON，包含 verdict（REVIEW_PASS、REVIEW_FAIL 或 REVIEW_BLOCK）、"
                 "approved（布尔值）、blocking_issues（数组）、reviewed_base_sha、reviewed_head_sha "
-                "及 full_diff_reviewed（布尔值）。只有审完给定双 SHA 的完整 diff 才可通过。"
+                "及 full_diff_reviewed（布尔值）、acceptance_results（逐项证据数组）。"
+                "只有审完给定双 SHA 的完整 diff 且每一项都有依据时才可通过。"
             )
         elif node.review_target == "plan" and plans:
             sections.append(
                 f"# 待审方案 SHA-256\n{_hash_plan_sources(plans)}\n"
                 "仅返回 JSON，包含 verdict（APPROVED、NEEDS_REVISION 或 BLOCKED）、"
                 "canonical_plan_sha256（照填上面的 SHA）、blocking_issues（数组）、"
-                "p0_count、p1_count（非负整数）和 summary。只有没有阻断项时才可通过。"
+                "p0_count、p1_count（非负整数）和 summary。核对验收条件是否覆盖了用户的明确要求，"
+                "排除擅自增加的目标。只有没有阻断项时才可通过。"
             )
         else:
             sections.append(
@@ -485,6 +494,7 @@ def _default_mock_node_executor(
                 if m_base and m_head:
                     formal_payload = {
                         "verdict": "REVIEW_PASS",
+                        "acceptance_results": mock_results(cand_diff_src.get("acceptance_criteria", [])),
                         "approved": True,
                         "blocking_issues": [],
                         "reviewed_base_sha": m_base.group(1),
@@ -712,6 +722,7 @@ class WorkflowDagScheduler:
         wish_text: str | None = None,
         serial: bool = False,
         attachments: list | None = None,
+        require_acceptance: bool = False,
         max_concurrency: int = 2,
         mock_mode: bool = False,
         gate_commands: Sequence[tuple[str, str | Sequence[str]] | dict[str, Any]] = (),
@@ -842,6 +853,7 @@ class WorkflowDagScheduler:
             "rework_limits": effective_limits(graph, automatic, self._max_l2_self_heal_rounds, self._max_l3_rework_rounds),
             "auto_rework": automatic,
             "web_acceptance": self.web_previews is not None,
+            "require_acceptance": require_acceptance,
             "change_targets": change_targets(graph),
             "review_pool": review_pool(models_catalog),
             **({"parent_mission_id": parent_mission_id, "wish_text": wish_text} if parent_mission_id else {}),
@@ -2584,6 +2596,8 @@ class WorkflowDagScheduler:
                 raise MissionError("STALE_CANDIDATE", "候选已变化，请重新核对版本。")
             info = json.loads(cur_nr.output_json or "{}")
             feedback = str(info.get("l2_failure_summary") or cur_nr.error_message)
+            if comment.strip():
+                feedback += "\n[人工补充意见]\n" + scrub_secret_text(comment.strip(), max_len=2000)
             retry = self._retry_paused_write(mission, spec, cur_nr, candidate_id=candidate.candidate_id,
                                              manual_feedback=feedback)
             woke = self._wake_active_loop(mission_id, node_id)
@@ -2730,7 +2744,10 @@ class WorkflowDagScheduler:
                 "woke_active_loop": woke_rework,
             }
 
-        if cur_nr.error_code in ("REVIEW_REASON_CONFLICT", "REVIEW_UNVERIFIED"):
+        candidate_review = spec.kind == "review" and spec.review_target == "candidate_diff"
+        if cur_nr.error_code == "REVIEW_REASON_CONFLICT" or (
+            cur_nr.error_code == "REVIEW_UNVERIFIED" and not candidate_review
+        ):
             raise MissionError(cur_nr.error_code, "审阅依据不足，请先核实问题或重新审阅。")
 
         # A checked plan can only unlock writes after its formal review passed.
@@ -2741,9 +2758,8 @@ class WorkflowDagScheduler:
                 raise MissionError("PLAN_APPROVAL_REQUIRED", "方案尚未通过审阅，请打回重做或终止任务。")
 
         # A checkpoint can acknowledge a passed candidate review, never stand in for one.
-        candidate_review = spec.kind == "review" and spec.review_target == "candidate_diff"
         retry_review = (candidate_review and cur_nr.error_code in (
-            "GATES_NOT_CONFIGURED", "L2_GATE_EVIDENCE_INVALID",
+            "GATES_NOT_CONFIGURED", "L2_GATE_EVIDENCE_INVALID", "REVIEW_UNVERIFIED",
         )) or (spec.kind == "review" and cur_nr.error_code == "REVIEW_TIMEOUT")
         if candidate_review and cur_nr.review_verdict != "approved" and not retry_review:
             raise MissionError("CANDIDATE_REVIEW_NOT_APPROVED", "候选审阅尚未通过。请按暂停原因处理，不能将此节点手动确认为完成。")
@@ -3315,6 +3331,16 @@ class WorkflowDagScheduler:
                                 "incremental_plan_review": inc_ctx,
                             }
                         )
+            if child_id in write_nodes and sources:
+                # Freeze exactly the plans that reached this writer. Later attempts and parallel branches
+                # must not change the requirements on an existing candidate or a manual re-review.
+                planned = normalize_requirements([
+                    item for nid, result in node_outputs.items()
+                    if node_by_id[nid].kind == "plan" and child_id in compute_downstream_nodes(graph, nid)
+                    for item in normalize_requirements(result.output_json.get("acceptance_criteria"))
+                ])
+                if planned:
+                    sources[0]["planned_requirements"] = planned
             return sources
 
         # Independent branches also need the reader's summary. Delay their roots
@@ -3814,6 +3840,7 @@ class WorkflowDagScheduler:
                                         details = {}  # Stored raw verdicts may be truncated.
                                     rev_out_json = {
                                         **review_fields(details),
+                                        "acceptance_results": details.get("acceptance_results", []),
                                         **({"reason": "REVIEW_UNVERIFIED"} if details.get("unverified") else
                                            {"reason": "REVIEW_REASON_CONFLICT"} if rev_ev.verdict == "needs_human"
                                            and details.get("verdict") == "REVIEW_FAIL" else {}),
@@ -3871,6 +3898,7 @@ class WorkflowDagScheduler:
                                     "source_node_id": review_cand.node_id,
                                     "title": f"候选diff ({review_cand.branch_name})",
                                     "kind": "candidate_diff",
+                                    "acceptance_criteria": load_checklist(self.store, latest_wf, review_cand).items,
                                     "summary": (
                                         f"base={review_cand.target_base_commit_sha}, head={review_cand.candidate_head_sha}, "
                                         f"diff_sha256={review_diff.diff_sha256}\n{review_diff.diff_stat}"
@@ -4739,6 +4767,7 @@ class WorkflowDagScheduler:
                                 expected_base_sha=review_cand.target_base_commit_sha,
                                 expected_head_sha=review_cand.candidate_head_sha,
                             )
+                            parsed_rev = enforce_checklist(parsed_rev, load_checklist(self.store, latest_wf, review_cand))
                             if parsed_rev["approved"] and not parsed_rev["full_diff_reviewed"]:
                                 raise MissionError("FORMAL_REVIEW_REQUIRED", "审阅结果未确认完整 diff。")
                         except MissionError as exc:
@@ -4794,7 +4823,7 @@ class WorkflowDagScheduler:
                                     full_diff_reviewed=bool(parsed_rev["full_diff_reviewed"]),
                                     reviewer_profile=prof,
                                     verdict=parsed_rev["verdict"],
-                                    verdict_raw=scrub_secret_text(res.output_text, max_len=32_000),
+                                    verdict_raw=review_record(res.output_text, parsed_rev),
                                     gate_ids=tuple(g.gate_id for g in ordered_g),
                                     status="valid" if parsed_rev["approved"] else "rejected",
                                 )
@@ -4847,7 +4876,9 @@ class WorkflowDagScheduler:
                                         },
                                     )
                         except MissionError as exc:
-                            res = replace(res, output_json={**res.output_json, "formal_review_error": exc.code})
+                            res = replace(res, review_verdict="needs_human",
+                                          output_json={**res.output_json, "approved": False, "reason": exc.code,
+                                                       "formal_review_error": exc.code, "summary": str(exc)})
 
                 # Phase 4C: attach validated HandoffArtifact v1 and clean read-only session reuse binding
                 handoff_files: list[str] = []

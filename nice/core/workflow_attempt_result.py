@@ -8,6 +8,7 @@ import json
 from typing import Any
 
 from nice.adapters.base import MissionError
+from nice.core.acceptance import normalize_requirements
 from nice.core.models import WORKFLOW_REVIEW_VERDICTS
 from nice.core.scrubbing import scrub_secret_text
 from nice.core.workflow_graph import WorkflowNodeSpec
@@ -146,6 +147,14 @@ def classify_node_attempt_output(
         )
 
     res = replace(res, output_text=scrub_secret_text(res.output_text))
+    if spec.kind == "plan":
+        try:
+            plan = extract_single_json_object(res.output_text)
+        except MissionError:
+            plan = res.output_json
+        criteria = normalize_requirements(plan.get("acceptance_criteria"))
+        if criteria:
+            res = replace(res, output_json={**res.output_json, "acceptance_criteria": criteria})
     high_risk_plan_checkpoint = False
     if spec.kind == "review" and spec.review_target == "plan" and (
         has_plan_gate or spec.rework_target_node_id

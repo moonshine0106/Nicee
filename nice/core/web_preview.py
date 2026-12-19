@@ -25,6 +25,43 @@ MIME = {".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
         ".html": "text/html", ".htm": "text/html", ".svg": "image/svg+xml"}
 
 
+def interaction_goals(goal: str) -> dict[str, bool]:
+    """Request bounded built-in probes only. Never turn model text into executable steps."""
+    parts = re.split(r"[。！？!?\n；;]", goal.lower())
+    def requested(pattern: str) -> bool:
+        return any(re.search(pattern, part) and not re.search(
+            r"(?:不要|无需|不必|不需要|不用|禁止|do not |don't |without ).{0,12}(?:" + pattern + ")", part,
+        ) for part in parts)
+
+    theme = requested(r"夜间模式|暗色模式|亮色模式|深色模式|浅色模式|主题切换|切换.{0,6}主题|明暗切换|"
+                      r"(?:dark|light|night) (?:theme|mode)|theme (?:toggle|switch)|(?:toggle|switch) (?:the )?theme")
+    return {
+        "animation": requested(r"动画|动效|骑行|骑自行车|animate|animation"),
+        "visual": requested(r"画|绘制|游戏|骑自行车|\bgame\b|canvas|draw"),
+        "speed": requested(r"调速|变速|倍速|(?:调|改变|控制|滑块|拖动|快慢).{0,10}速度|速度.{0,8}(?:调|滑|控制|改变)|"
+                           r"speed (?:control|slider|range)|(?:change|adjust|control|vary).{0,12}speed"),
+        "playback": requested(r"暂停|开始播放|播放按钮|停止播放|\bpause\b|\bplay button\b"),
+        "theme": theme,
+        "persistTheme": theme and requested(r"记住|保存主题|刷新.{0,16}(?:保持|保留|仍|不变)|持久化|remember|persist|survive.{0,8}reload"),
+    }
+
+
+def interaction_records(raw: object) -> list[dict[str, str]]:
+    records = []
+    if not isinstance(raw, list):
+        return records
+    for item in raw[:8]:
+        if not isinstance(item, dict) or item.get("kind") not in ("range", "speed", "playback", "theme", "persistTheme"):
+            continue
+        row = {key: scrub_secret_text(item[key].strip(), max_len=300) if isinstance(item.get(key), str) else ""
+               for key in ("label", "action", "before", "after", "detail")}
+        status = item.get("status")
+        if status not in ("passed", "failed") or not all(row[k] for k in ("action", "before", "after")):
+            status = "unverified"
+        records.append(dict(row, kind=item["kind"], status=status))
+    return records
+
+
 def needs_check(run, candidate) -> bool:
     if not json.loads(run.snapshot_json).get("web_acceptance"):
         return False
@@ -169,14 +206,25 @@ class WebPreviews:
         future = self.pending[request] = asyncio.get_running_loop().create_future()
         try:
             self.emit({"event": "web_check", "payload": {**preview.access, "request": request,
-                       "animation": bool(re.search(r"动画|动效|骑行|骑自行车|animate|animation", mission.goal, re.I)),
-                       "visual": bool(re.search(r"画|绘制|游戏|骑自行车|game|canvas|draw", mission.goal, re.I))}})
+                       **interaction_goals(mission.goal)}})
             result = await asyncio.wait_for(future, timeout=30)
             status = result.get("status")
             report = {"status": status if status in ("passed", "failed") else "unknown",
                       "entry": preview.entry, "method": "loopback"}
             for key in ("verified", "unverified", "errors"):
-                report[key] = [scrub_secret_text(str(item), max_len=300) for item in result.get(key, [])[:10]]
+                values = result.get(key)
+                report[key] = [scrub_secret_text(item, max_len=300) for item in values[:10]
+                               if isinstance(item, str)] if isinstance(values, list) else []
+            records = interaction_records(result.get("interactions"))
+            if records:
+                report["interactions"] = records
+            for row in records:
+                if row["status"] == "failed":
+                    report["status"] = "failed"
+                    if not report["errors"]:
+                        report["errors"].append(row["detail"] or row["label"] or "交互检查未通过")
+            if report["errors"] and report["status"] == "passed":
+                report["status"] = "failed"
             if result.get("image"):
                 image = base64.b64decode(result["image"], validate=True)
                 if not image.startswith(b"\xff\xd8") or len(image) > 600_000:
@@ -185,7 +233,8 @@ class WebPreviews:
                 path.parent.mkdir(exist_ok=True)
                 path.write_bytes(image)
                 report["screenshot"] = True
-            elif status == "passed":
+                report["image_sha256"] = hashlib.sha256(image).hexdigest()
+            elif report["status"] == "passed":
                 report.update(status="unknown", errors=["未取得网页截图。"])
             return report
         finally:
@@ -204,4 +253,9 @@ def web_evidence(store, candidate) -> str:
     for key, label in (("errors", "错误"), ("verified", "已验证"), ("unverified", "请核对")):
         if report.get(key):
             details.append(label + "：" + "、".join(report[key]))
+    for row in report.get("interactions", []):
+        details.append(f"浏览器实测 {row['label']} [{row['status']}] {row['action']}，"
+                       f"操作前 {row['before']}，操作后 {row['after']}。{row['detail']}")
+    if report.get("interactions"):
+        details.append("不得用控件值或无关画面变化推断功能已实现。缺少可复核的行为证据时将对应要求列为未验证。")
     return "\n" + "\n".join(details)

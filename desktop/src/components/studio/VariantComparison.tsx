@@ -1,4 +1,5 @@
 import type { WorkflowCandidateDto } from "../../shared/types";
+import { AcceptanceChecklist } from "./AcceptanceEvidence";
 import { gateFailureTitle } from "./gateFailureTitle";
 import { WebResult } from "./WebResult";
 import { useWebScreenshot } from "./WebScreenshot";
@@ -11,6 +12,13 @@ function latestVariant(candidates: WorkflowCandidateDto[], id: string, decided: 
     ?? (decided ? versions[0] : undefined);
 }
 
+export function comparisonVersions(candidates: WorkflowCandidateDto[]) {
+  const decided = candidates.some(c => c.status === "merged");
+  const a = latestVariant(candidates, "variant_a", decided);
+  const b = latestVariant(candidates, "variant_b", decided);
+  return { decided, a, b };
+}
+
 function resultText(c: WorkflowCandidateDto) {
   if (!c.gates_passed) return c.gate_failure ? gateFailureTitle(c.gate_failure.error_code) : "待验证";
   const review = c.reviews.at(-1);
@@ -19,16 +27,15 @@ function resultText(c: WorkflowCandidateDto) {
   return review.verdict === "approved" ? "测试和审阅通过" : "测试通过 · 审阅未通过";
 }
 
-export function VariantComparison({ candidates, mission, busy, selectedId, onSelect }: {
-  candidates: WorkflowCandidateDto[];
+export function VariantComparison({ versions: { decided, a, b }, mission, busy, selectedId, onSelect, showEvidence, repairFor }: {
+  versions: ReturnType<typeof comparisonVersions>;
   mission: string;
   busy: boolean;
   selectedId: string | null;
   onSelect: (id: string) => void;
+  showEvidence: boolean;
+  repairFor: (candidate: WorkflowCandidateDto) => ((requirement: string) => void) | undefined;
 }) {
-  const decided = candidates.some(c => c.status === "merged");
-  const a = latestVariant(candidates, "variant_a", decided);
-  const b = latestVariant(candidates, "variant_b", decided);
   const shotA = useWebScreenshot(mission, a, "A");
   const shotB = useWebScreenshot(mission, b, "B");
   return (
@@ -45,8 +52,9 @@ export function VariantComparison({ candidates, mission, busy, selectedId, onSel
                 {decided ? "查看" : "选择并检查"}{label}
               </button>
               <p className="text-muted">{resultText(c)} · {c.files_changed.length} 个文件 · <code>{c.candidate_head_sha.slice(0, 8)}</code></p>
-              {c.web && <WebResult key={c.candidate_id + c.web.status} candidate={c} mission={mission}
-                shot={i === 0 ? shotA : shotB} other={i === 0 ? shotB : shotA} busy={busy} />}
+              {c.web && <WebResult key={`${c.candidate_id}:${c.candidate_head_sha}`} candidate={c} mission={mission}
+                shot={i === 0 ? shotA : shotB} other={i === 0 ? shotB : shotA} busy={busy} showInteractions={showEvidence} />}
+              {showEvidence && <AcceptanceChecklist candidate={c} onRepair={repairFor(c)} />}
             </>}
           </section>
         );
