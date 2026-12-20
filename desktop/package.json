@@ -1,6 +1,6 @@
 {
   "name": "nice-studio-mygo",
-  "version": "0.9.6",
+  "version": "0.9.7",
   "private": true,
   "description": "Nice Studio for Windows · React UI for the MyGo desktop",
   "scripts": {

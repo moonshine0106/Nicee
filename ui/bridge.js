@@ -2,7 +2,7 @@
   "use strict";
 
   const appName = "Nice Studio · MyGo";
-  const version = "0.9.6";
+  const version = "0.9.7";
   const themeKey = "nice-mygo-090-theme";
   const darkQuery = "(prefers-color-scheme: dark)";
   const themes = { system: darkQuery, light: "not all", dark: "all" };

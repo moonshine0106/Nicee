@@ -1,12 +1,12 @@
-# Nice Studio 0.9.6 上手指南
+# Nice Studio 0.9.7 上手指南
 
 第一次试用时，建议先用一个空目录做小项目。下面的例子从一个按钮开始，能直接检查点击、刷新和清零是否生效。
 
-[下载便携包](https://github.com/moonshine0106/Nicee/releases/download/v0.9.6/Nice-0.9.6-MyGo-Windows-x64.zip) · [安装、升级和模型设置](使用说明.md) · [返回首页](../README.md)
+[下载便携包](https://github.com/moonshine0106/Nicee/releases/download/v0.9.7/Nice-0.9.7-MyGo-Windows-x64.zip) · [安装、升级和模型设置](使用说明.md) · [返回首页](../README.md)
 
 ## 准备工作
 
-1. 安装 Git for Windows，确认电脑有 WebView2 Runtime。要做下面的网页示例，还需 Chrome 或 Edge。把压缩包完整解压到独立目录，再打开 `Nice.exe`。如果只下载了 GitHub 自动生成的 Source code，请回到 [Release](https://github.com/moonshine0106/Nicee/releases/tag/v0.9.6) 下载文件名以 `Windows-x64.zip` 结尾的附件。
+1. 安装 Git for Windows，确认电脑有 WebView2 Runtime。要做下面的网页示例，还需 Chrome 或 Edge。把压缩包完整解压到独立目录，再打开 `Nice.exe`。如果只下载了 GitHub 自动生成的 Source code，请回到 [Release](https://github.com/moonshine0106/Nicee/releases/tag/v0.9.7) 下载文件名以 `Windows-x64.zip` 结尾的附件。
 2. 点击左侧「新建项目」，选择一个空文件夹。已有项目用「绑定仓库」，选择项目根目录。项目请放在 Nice 安装目录和用户数据目录之外。
 3. 打开右上角「模型与供应商」，检查模型是否可用。首页显示预设名称时，本机可能还没有对应的命令行工具或账号。先在本机完成登录，再点「重新扫描」。只使用 Codex 等其他工具时，先按[模型设置](使用说明.md#选择模型和项目)启动 Nice。
 
