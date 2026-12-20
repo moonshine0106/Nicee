@@ -232,6 +232,13 @@ export interface ModelSpeechPage {
 }
 
 export interface MissionEventDto {
+  model_activity?: {
+    node_id: string; attempt_no: number; title?: string; native_model?: string;
+    phase?: "waiting_for_model" | "active" | "waiting_for_approval" | "extended";
+    action?: "retry" | "pause" | "preserve";
+    failure?: "idle_timeout" | "hard_timeout" | "transport_interrupted";
+    reason?: string; elapsed_s?: number; idle_s?: number; idle_timeout_s?: number; hard_timeout_s?: number;
+  };
   seq: string;
   mission_handle: string;
   stage_id: StageId;
@@ -455,6 +462,15 @@ export interface WebInteractionDto {
   detail: string;
 }
 
+export interface WebStepDto {
+  index: number;
+  action: "input" | "click" | "key" | "range" | "reload" | "capture" | "assert";
+  status: VerificationStatus;
+  target: string;
+  expected: string;
+  actual: string;
+}
+
 export interface WorkflowCandidateDto {
   acceptance?: AcceptanceCriterionDto[];
   web?: {
@@ -463,6 +479,9 @@ export interface WorkflowCandidateDto {
     method?: "loopback";
     screenshot?: boolean;
     image_sha256?: string;
+    before_image_sha256?: string;
+    steps?: WebStepDto[];
+    step_count?: number;
     verified?: string[];
     unverified?: string[];
     interactions?: WebInteractionDto[];
@@ -609,6 +628,7 @@ export interface WorkflowRunDetailDto {
   gate_commands?: Array<{ gate_index: number; gate_name: string; argv: string[] }>;
   gate_commands_sha256?: string;
   gate_source?: GateSource;
+  gate_kind?: "web" | "auto" | "custom";
   candidates?: WorkflowCandidateDto[];
   nodes: WorkflowNodeRunDto[];
   created_at: string;
@@ -766,6 +786,7 @@ export interface LaunchMissionRequest {
   review_mode?: ReviewMode;
   gate_mode?: GateMode;
   gate_source?: GateSource;
+  gate_kind?: "web" | "auto" | "custom";
   auto_route_mode?: AutoRouteMode;
   workspace_handle: string;
   goal: string;
@@ -850,7 +871,7 @@ export interface WorkflowRouteWarningDto {
 }
 
 export interface WorkflowRoutePreviewDto {
-  template_id: "lean" | "standard" | "deep" | "readonly" | "generated" | string;
+  template_id: "micro" | "lean" | "standard" | "deep" | "readonly" | "competition" | "generated" | string;
   source: string;
   risk_level: "low" | "medium" | "high" | string;
   is_high_risk: boolean;
@@ -981,7 +1002,7 @@ export interface NiceDesktopApi {
 
   // Mission Studio APIs
   selectWorkspaceDialog: (mode?: "open" | "create") => Promise<SelectWorkspaceOutcome>;
-  webResult: (mission: string, candidate: string, action: "open" | "image" | "folder", expectedHead?: string) =>
+  webResult: (mission: string, candidate: string, action: "open" | "image" | "beforeImage" | "folder", expectedHead?: string) =>
     Promise<{ ok: boolean; image?: string; error?: BridgeErrorPayload }>;
   openWorkspace: (workspaceHandle: string) => Promise<{ ok: boolean; error?: BridgeErrorPayload }>;
   discoverModels: (workspaceHandle: string | null, background?: boolean) => Promise<{ ok: boolean; discovery?: ModelDiscoveryDto; error?: BridgeErrorPayload }>;

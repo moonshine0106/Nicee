@@ -2,7 +2,7 @@ import { useState } from "react";
 import { FolderOpen, Play } from "reicon-react";
 import type { WorkflowCandidateDto } from "../../shared/types";
 import { NiceIcon } from "../ui/NiceIcon";
-import { WebScreenshot, type ScreenshotState } from "./WebScreenshot";
+import { useWebScreenshot, WebScreenshot, type ScreenshotState } from "./WebScreenshot";
 import { WebInteractionEvidence } from "./AcceptanceEvidence";
 
 export function WebResult({ candidate, mission, confirm, busy, shot, other, showInteractions = true }: {
@@ -15,6 +15,7 @@ export function WebResult({ candidate, mission, confirm, busy, shot, other, show
   showInteractions?: boolean;
 }) {
   const web = candidate.web!;
+  const before = useWebScreenshot(mission, candidate, undefined, true, true);
   const recordedInteractions = new Set(web.interactions?.map(check => `${check.label} · ${check.detail}`));
   const errors = web.errors.filter(message => !recordedInteractions.has(message));
   const unverified = web.unverified?.filter(message => !recordedInteractions.has(message));
@@ -38,10 +39,14 @@ export function WebResult({ candidate, mission, confirm, busy, shot, other, show
 
   return (
     <section aria-label="网页成果" className="web-result">
-      <WebScreenshot shot={shot} other={other} />
+      {before ? <div className="web-step-images">
+        <figure><WebScreenshot shot={before} other={shot} /><figcaption>操作前</figcaption></figure>
+        <figure><WebScreenshot shot={shot} other={before} /><figcaption>操作后</figcaption></figure>
+      </div> : <WebScreenshot shot={shot} other={other} />}
       <div>
         <strong>{web.status === "passed"
-          ? web.interactions?.some(check => check.status === "unverified") ? "网页已运行 · 有交互待验证" : "网页检查通过"
+          ? web.interactions?.some(check => check.status === "unverified") || web.steps?.some(s => s.status === "unverified")
+            ? "网页已运行 · 有交互待验证" : "网页检查通过"
           : web.status === "failed" ? "网页检查未通过" : "网页待核实"}</strong>
         <span className="text-muted"> · {candidate.status === "merged" ? "已合并" : "候选版本"} {candidate.version_no}</span>
         {web.entry && <p className="text-muted">本地 HTTP 服务 · <code>{web.entry}</code></p>}

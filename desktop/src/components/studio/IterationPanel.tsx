@@ -8,7 +8,7 @@ const resultNames = { passed: "上次通过", failed: "上次未通过", unverif
 const policyNames = { keep: "必须保留", flexible: "允许调整", retired: "已废弃" };
 const recommendationNames = { keep: "沿用", replace: "替换", retire: "废弃" };
 const deliveryLabels: Record<string, string> = {
-  auto_merge: "满足条件后自动合并", candidate: "只保留候选", confirm: "手动确认合并", competition: "手动选版合并",
+  auto_merge: "手动确认合并", candidate: "只保留候选", confirm: "手动确认合并", competition: "手动选版合并",
 };
 
 export function IterationPanel({ summary, run, source, onSource, wish, setWish, submit, busy, error, inputRef }: {

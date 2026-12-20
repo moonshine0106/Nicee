@@ -28,6 +28,8 @@ import { CandidateDiff, matchesCandidate, type DiffState } from "./CandidateDiff
 import { StudioNotice } from "../ui/StudioNotice";
 import { VariantComparison, comparisonVersions } from "./VariantComparison";
 import { useWebScreenshot } from "./WebScreenshot";
+import { ModelActivity } from "./ModelActivity";
+import { canRestartModel } from "../../shared/modelActivity";
 import { WebResult } from "./WebResult";
 import { AcceptanceChecklist, WebInteractionEvidence } from "./AcceptanceEvidence";
 import { DeliverySummary } from "./DeliverySummary";
@@ -447,6 +449,7 @@ export function WorkflowRunView({
   const candidateReview = selectedSpec?.kind === "review" && selectedSpec.review_target === "candidate_diff";
   const retryL2Review = candidateReview && isL2ReviewBlock(selectedRun?.error_code);
   const retryTimedOutReview = selectedSpec?.kind === "review" && selectedRun?.error_code === "REVIEW_TIMEOUT";
+  const restartModel = canRestartModel(selectedRun?.error_code);
   const retryEvidence = candidateReview && selectedRun?.error_code === "REVIEW_UNVERIFIED";
   const microCheckpoint = workflowRun.iteration?.route === "micro" && selectedSpec?.kind === "execute"
     && selectedSpec.pause_after_complete && !selectedRun?.error_code;
@@ -741,6 +744,8 @@ export function WorkflowRunView({
         </div>
       </div>
 
+      <ModelActivity mission={activeMission.summary.mission_handle} events={liveEvents}
+        nodes={nodeRunById} running={isRunning} />
       <div className={delivery ? "delivery-sheet" : "delivery-inline"}
         hidden={completed && inspectorView !== "node" && inspectorView !== "candidates"}>
         {delivery && <DeliverySummary run={workflowRun} result={delivery} busy={effectiveBusy}
@@ -924,12 +929,12 @@ export function WorkflowRunView({
 
                   {selectedRun.status === "awaiting_human" && !isNodeGateBlock && selectedRun.error_code !== "PROVIDER_QUOTA_EXHAUSTED" && (
                     <div className="wf-checkpoint-box" role="region" aria-label="人工确认检查点">
-                      <span className="wf-field-label">{retryTimedOutReview ? "审阅已暂停" : "等待人工确认"}</span>
+                      <span className="wf-field-label">{restartModel ? "模型调用已暂停" : retryTimedOutReview ? "审阅已暂停" : "等待人工确认"}</span>
                       <p className="wf-run-error-text">
                         {microCheckpoint ? "微调和测试已完成。可以先检查本版，也可以继续独立审阅。审阅通过后仍需确认合并。"
                           : selectedRun.error_message || "请审阅节点输出和暂停原因，再选择处理方式。"}
                       </p>
-                      {!retryTimedOutReview && <textarea
+                      {!retryTimedOutReview && !restartModel && <textarea
                         className="nice-textarea"
                         rows={2}
                         maxLength={2000}
@@ -950,7 +955,7 @@ export function WorkflowRunView({
                             onClick={() => void handleConfirmCheckpoint(selectedSpec.node_id, selectedRun.attempt_no, "continue")}
                           >
                             <NiceIcon icon={Play} />
-                            <span>{microCheckpoint ? "继续独立审阅 · 预计 1 次" : retryEvidence ? "重新审阅并补证" : retryTimedOutReview ? "继续审阅" : retryL2Review ? "重新核验并启动审阅" : graph.edges.some((e) => e.source_node_id === selectedSpec.node_id) ? "确认并继续下游" : "确认完成"}</span>
+                            <span>{restartModel ? "重新运行此节点" : microCheckpoint ? "继续独立审阅 · 预计 1 次" : retryEvidence ? "重新审阅并补证" : retryTimedOutReview ? "继续审阅" : retryL2Review ? "重新核验并启动审阅" : graph.edges.some((e) => e.source_node_id === selectedSpec.node_id) ? "确认并继续下游" : "确认完成"}</span>
                           </button>
                         )}
                         {!retryTimedOutReview && selectedSpec.kind === "review" &&

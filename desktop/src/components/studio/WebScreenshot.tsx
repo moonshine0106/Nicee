@@ -15,11 +15,12 @@ interface Screenshot {
 
 // A refreshed task may replace a candidate while its screenshot is still loading.
 export function useWebScreenshot(mission: string, candidate: WorkflowCandidateDto | null | undefined,
-  variant?: "A" | "B", exactRevision = false) {
+  variant?: "A" | "B", exactRevision = false, before = false) {
   const id = candidate?.candidate_id;
   const sha = candidate?.candidate_head_sha;
-  const key = candidate?.web?.screenshot
-    ? JSON.stringify([mission, id, sha, candidate.web.status, candidate.web.image_sha256]) : null;
+  const web = candidate?.web;
+  const key = (before ? web?.before_image_sha256 : web?.screenshot)
+    ? JSON.stringify([mission, id, sha, web?.status, before, before ? web?.before_image_sha256 : web?.image_sha256]) : null;
   const [image, setImage] = useState<{ key: string; src: string } | null>(null);
 
   useEffect(() => {
@@ -28,8 +29,8 @@ export function useWebScreenshot(mission: string, candidate: WorkflowCandidateDt
     let active = true;
     async function load(key: string, id: string) {
       try {
-        const result = exactRevision
-          ? await window.niceDesktop.webResult(mission, id, "image", sha)
+        const result = exactRevision || before
+          ? await window.niceDesktop.webResult(mission, id, before ? "beforeImage" : "image", sha)
           : await window.niceDesktop.webResult(mission, id, "image");
         if (!active) return;
         if (!result.ok || !result.image) throw new Error("Missing screenshot");
@@ -43,10 +44,10 @@ export function useWebScreenshot(mission: string, candidate: WorkflowCandidateDt
     }
     void load(key, id);
     return () => { active = false; };
-  }, [mission, id, key, sha, exactRevision]);
+  }, [mission, id, key, sha, exactRevision, before]);
 
   if (!key || !sha) return null;
-  return { key, variant, label: variant ? `方案 ${variant}` : "网页", revision: sha.slice(0, 8),
+  return { key, variant, label: before ? "操作前" : variant ? `方案 ${variant}` : "网页", revision: sha.slice(0, 8),
     src: image?.key === key ? image.src : undefined };
 }
 

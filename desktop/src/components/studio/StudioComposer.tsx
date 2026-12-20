@@ -30,6 +30,7 @@ interface StudioComposerProps {
   onGoalChange: (goal: string) => void;
   onPauseAfterPlanChange: (checked: boolean) => void;
   onReviewModeChange: (mode: MissionStudioState["activeWorkflow"]["review_mode"]) => void;
+  onGateKindChange: (kind: MissionStudioState["gateKind"]) => void;
   onStrictGatesChange: (strict: boolean) => void;
   onGateCommandsChange: (commands: string[][]) => void;
   onPreviewWorkflowRoute?: () => Promise<void>;
@@ -60,6 +61,7 @@ export function StudioComposer({
   onGoalChange,
   onPauseAfterPlanChange,
   onReviewModeChange,
+  onGateKindChange,
   onStrictGatesChange,
   onGateCommandsChange,
   onPreviewWorkflowRoute,
@@ -91,7 +93,7 @@ export function StudioComposer({
     } finally { setReading(false); }
   }
   const commandCount = draftTestSettings(studio.gateCommands).gate_commands.length;
-  const gateLabel = commandCount ? `手动测试 · ${commandCount} 条` : "自动测试";
+  const gateLabel = studio.gateKind === "web" ? "网页验收" : studio.gateKind === "auto" ? "自动检测" : "自定义测试 · " + commandCount + " 条";
   const revealOptions = (selector: string) => {
     if (!options.current) return;
     options.current.open = true;
@@ -184,7 +186,7 @@ export function StudioComposer({
               <NiceIcon icon={Nodes} />
               {autoRoute ? "自动编排" : "编辑工作流"}
             </button>
-            <button type="button" className="composer-tool" onClick={() => revealOptions(".gate-toolbar input")}>
+            <button type="button" className="composer-tool" onClick={() => revealOptions(".gate-choice button[aria-pressed=true]")}>
               <NiceIcon icon={ShieldCheck} />
               {gateLabel}{studio.gateMode === "strict_offline" ? " · 严格断网" : ""}
               <NiceIcon icon={ChevronDown} />
@@ -195,7 +197,8 @@ export function StudioComposer({
               title="Ctrl / ⌘ + Enter" onClick={() => void onLaunchMission()}>
               <NiceIcon icon={Play} />
               {studio.busyAction === "wait_for_models" ? "取消等待" : studio.workspace.discovery_pending
-                ? "扫描后启动" : studio.busyAction === "launch_mission" ? "正在启动…" : "启动协作任务"}
+                ? "扫描后启动" : studio.busyAction === "launch_mission" ? "正在启动…" :
+                  studio.routePreview?.template_id === "competition" ? "确认启动双方案" : "启动协作任务"}
             </button>
           ) : (
             <button type="button" className="btn-primary-pill" disabled={isBusy}
@@ -216,7 +219,7 @@ export function StudioComposer({
             </button>
           </div>
         </div>
-        {!autoRoute && studio.activeWorkflow.delivery_mode === "competition" && (
+        {!studio.routePreview && !autoRoute && studio.activeWorkflow.delivery_mode === "competition" && (
           <p className="text-muted">双方案竞选 · 预计 6 次模型调用，返工另计。两个版本分别测试、终审，由你选择一个合并。</p>
         )}
         {isStandardGraph ? (
@@ -317,7 +320,7 @@ export function StudioComposer({
 
           <div className="advanced-options-panel">
             {!autoRoute && studio.activeWorkflow.delivery_mode && <p className="text-muted">
-              交付方式 · {({ auto_merge: "测试和独立审阅通过后自动合并", confirm: "审阅后确认合并", candidate: "仅生成候选", competition: "双方案 · 手动选一个合并" })[studio.activeWorkflow.delivery_mode]}
+              交付方式 · {({ auto_merge: "完整审阅后确认合并", confirm: "审阅后确认合并", candidate: "仅生成候选", competition: "双方案 · 手动选一个合并" })[studio.activeWorkflow.delivery_mode]}
             </p>}
             <div className="goal-composer-bar">
               <label htmlFor={baseId + "-review-mode"}>验收标准</label>
@@ -424,34 +427,27 @@ export function StudioComposer({
           </div>
 
           <div className="gate-body">
-            <GateCommandEditor
-              baseId={baseId}
-              commands={studio.gateCommands}
-              onChange={onGateCommandsChange}
-              disabled={isBusy}
-              toolbar={
-                <>
-                  <strong>{gateLabel}</strong>
-                  {studio.gateCommands.length > 0 && (
-                    <button type="button" className="btn-inline-link" disabled={isBusy}
-                      onClick={() => onGateCommandsChange([])}>
-                      恢复自动测试
-                    </button>
-                  )}
-                  <label className="checkbox-inline" title="本地模式使用候选工作树，测试仍以当前用户权限运行，可以联网。">
-                    <input type="checkbox" checked={studio.gateMode === "strict_offline"} disabled={isBusy}
-                      onChange={(e) => onStrictGatesChange(e.target.checked)} />
-                    <span>严格断网门禁</span>
-                  </label>
-                </>
-              }
-            >
-              <p className="wf-field-hint">
-                {commandCount
-                  ? "本次只运行你指定的测试命令。恢复自动测试会清空下方命令。"
-                  : "无需填写命令。代码写好后，Nice 会自动查找并运行测试。找不到测试时，会让执行模型补写一次。"}
-              </p>
-
+            <div className="gate-choice" role="group" aria-label="验收方式">
+              {(["web", "auto", "custom"] as const).map((kind) => (
+                <button key={kind} type="button" disabled={isBusy} aria-pressed={studio.gateKind === kind}
+                  onClick={() => onGateKindChange(kind)}>
+                  {{web: "网页验收", auto: "自动检测", custom: "自定义测试"}[kind]}
+                </button>
+              ))}
+              <label className="checkbox-inline" title="默认在候选工作树中以当前用户权限执行，允许联网。">
+                <input type="checkbox" checked={studio.gateMode === "strict_offline"} disabled={isBusy}
+                  onChange={(e) => onStrictGatesChange(e.target.checked)} />
+                <span>严格断网</span>
+              </label>
+            </div>
+            <p className="wf-field-hint">
+              {{web: "适合静态网页。后台浏览器会打开页面并截图。可以在愿望末尾另起一行写网页操作步骤。",
+                auto: "从项目中查找测试并运行。仅在信任项目代码时使用，本地模式允许联网。",
+                custom: "逐项填写程序和参数。启动时会请你确认实际执行的命令。"}[studio.gateKind]}
+            </p>
+            {studio.gateKind === "custom" && (
+              <GateCommandEditor baseId={baseId} commands={studio.gateCommands} onChange={onGateCommandsChange} disabled={isBusy} />
+            )}
               {studio.gateMode === "strict_offline" && studio.workspace?.gate_environment?.strict_offline_ready === false && (
                 <p role="status" className="text-warn">
                   {studio.workspace.gate_environment.strict_offline_network_policy === "unverified_firewall_disabled"
@@ -459,7 +455,6 @@ export function StudioComposer({
                     : studio.workspace.gate_environment.strict_offline_reason || "严格断网门禁环境未就绪。"}
                 </p>
               )}
-            </GateCommandEditor>
           </div>
         </details>
       </div>

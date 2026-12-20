@@ -343,11 +343,10 @@ export function WorkflowEditor({
         </div>
 
         <div className="wf-editor-bar-right" inert={isBusy}>
-          <select aria-label="交付方式" disabled={graph.delivery_mode === "competition"} title="自动合并需要测试和独立审阅通过" className="nice-select" value={graph.delivery_mode ?? ""}
+          <select aria-label="交付方式" disabled={graph.delivery_mode === "competition"} title="通过验收和完整审阅后，由你确认合并" className="nice-select" value={graph.delivery_mode === "auto_merge" ? "confirm" : graph.delivery_mode ?? ""}
             onChange={e => setGraph({ ...graph, delivery_mode: (e.target.value || undefined) as WorkflowGraphDto["delivery_mode"] })}>
             {graph.delivery_mode === "competition" && <option value="competition">双方案 · 手动选一个合并</option>}
-            <option value="">沿用原交付方式</option>
-            <option value="auto_merge">验收后自动合并</option>
+            <option value="">按工作流交付，合并前确认</option>
             <option value="confirm">审阅后确认合并</option>
             <option value="candidate">仅生成候选</option>
           </select>

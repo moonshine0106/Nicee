@@ -20,7 +20,8 @@ export async function runWorkflowRoute(
     goal: state.goal,
     allow_write: true,
     pause_after_plan_approved: state.pauseAfterPlanApproved,
-    gate_commands: draftTestSettings(state.gateCommands).gate_commands,
+    ...draftTestSettings(state.gateCommands, state.gateKind),
+    gate_mode: state.gateMode,
   };
   const gateSnapshot = JSON.stringify(state.gateCommands);
   const code = preview ? "ROUTE_PREVIEW_FAILED" : "PLANNER_GENERATION_FAILED";
@@ -47,7 +48,7 @@ export async function runWorkflowRoute(
     const busyAction = current.busyAction === action ? null : current.busyAction;
     if (current.workspace?.workspace_handle !== request.workspace_handle ||
         current.goal !== request.goal || current.pauseAfterPlanApproved !== request.pause_after_plan_approved ||
-        JSON.stringify(current.gateCommands) !== gateSnapshot) {
+        current.gateKind !== state.gateKind || current.gateMode !== state.gateMode || JSON.stringify(current.gateCommands) !== gateSnapshot) {
       return busyAction === current.busyAction ? current : { ...current, busyAction };
     }
     if (route) return { ...applyRoutePreviewLoaded(current, route), busyAction };

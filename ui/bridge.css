@@ -1,0 +1,114 @@
+html[data-nice-mygo] .titlebar {
+  padding-inline-end: 24px;
+}
+
+.nice-inbox, .gate-choice button {
+  background: var(--bg-subtle); border: 1px solid var(--border-hairline); cursor: pointer;
+  border-radius: 7px; padding: 5px 10px; font: inherit; color: inherit;
+  -webkit-app-region: no-drag; --mygo-app-region: no-drag;
+}
+.gate-choice {display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:10px}
+.gate-choice button[aria-pressed="true"], .nice-inbox {color:#fff;background:#25725a;border-color:transparent}
+.gate-choice label {margin-left:auto}
+.nice-mygo-label {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-xs);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: var(--fs-caption);
+  white-space: nowrap;
+}
+
+.nice-mygo-status {
+  display: flex;
+  flex: none;
+  gap: var(--sp-2);
+  color: var(--text-secondary);
+  font-size: var(--fs-caption);
+  white-space: nowrap;
+}
+
+html:not([data-nice-workspace]):not([data-nice-openkodo]) .nice-mygo-status,
+html:not([data-nice-workspace]) .nice-mygo-candidate,
+html:not([data-nice-openkodo]) .nice-mygo-openkodo {
+  display: none;
+}
+
+html[data-nice-workspace][data-nice-openkodo] .nice-mygo-openkodo::before {
+  content: "·";
+  margin-inline-end: var(--sp-2);
+}
+
+@media (max-width: 1020px) {
+  html[data-nice-mygo] .titlebar {
+    gap: var(--sp-2);
+    padding-inline: 16px;
+  }
+  html[data-nice-mygo] .titlebar-brand {
+    gap: var(--sp-2);
+  }
+}
+
+.nice-project-button {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+  padding: 3px 9px;
+  font: inherit;
+  color: var(--text-primary);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.nice-project-button[hidden], .nice-project [hidden] { display:none; }
+.nice-project {
+  color-scheme: light;
+  --paper:#fff;
+  --ink:#222720;
+  --soft:#57625d;
+  --line:#dce3dd;
+  --mark:#17634d;
+  margin:auto;
+  padding:24px 26px;
+  color:var(--ink);
+  background:var(--paper);
+  max-width:min(510px,93vw);
+  width:100%;
+  max-height:90vh;
+  overflow:auto;
+  border:1px solid var(--line);
+  border-radius:18px;
+  box-shadow:0 16px 72px #131b192e;
+  font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;
+}
+.nice-project::backdrop {background:#141a2859}
+.nice-project header,.nice-project footer,.nice-project .limits {display:flex;align-items:center;gap:12px}
+.nice-project header {justify-content:space-between}
+.nice-project h2 {font-size:20px;margin:0}
+.nice-project p {margin:9px 0 14px}
+.nice-project .scope {margin-top:2px;overflow-wrap:anywhere;font-size:13px;color:var(--soft)}
+.nice-project label {font-weight:600;display:block;flex:1;min-width:0}
+.nice-project :is(input,select,textarea) {box-sizing:border-box;width:100%;margin-top:6px;padding:8px 10px;color:inherit;background:var(--paper);border:1px solid var(--line);border-radius:7px;font:inherit;font-weight:400}
+.nice-project textarea {resize:vertical;font:14px/1.5 Consolas,monospace}
+.nice-project :is(small,.terms,ul) {display:block;color:var(--soft);font-size:13px;overflow-wrap:anywhere}
+.nice-project .limits {margin:15px 0;align-items:start}
+.nice-project .legacy-history ol {max-height:180px;overflow:auto;overflow-wrap:anywhere;font-size:13px}
+.nice-project .legacy-history li {margin:6px 0}
+.nice-project ul {padding-inline-start:20px;margin-top:5px}
+.nice-project summary {cursor:pointer}
+.nice-project footer {justify-content:flex-end;padding-top:14px;border-top:1px solid var(--line)}
+.nice-project button {cursor:pointer;background:transparent;border:1px solid var(--line);color:inherit;padding:7px 16px;border-radius:8px;font:inherit}
+.nice-project button.close {border:0;font-size:22px;line-height:1;padding:4px 7px}
+.nice-project button.apply {background:var(--mark);color:white;border:0}
+.nice-project button.danger {background:#a83d34}
+.nice-project button:disabled {opacity:.55;cursor:default}
+.nice-project .feedback {color:#b74131}
+@media (prefers-color-scheme: dark) {
+  .nice-project {color-scheme:dark;--paper:#222625;--ink:#f1f5f3;--soft:#c1cac6;--line:#444c49;--mark:#217356}
+  .nice-project .feedback {color:#ffaea5}
+}
+@media (max-width: 1120px) {
+  .nice-mygo-status .nice-mygo-openkodo {display:none}
+}

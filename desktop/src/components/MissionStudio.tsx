@@ -42,6 +42,7 @@ interface MissionStudioProps {
   onGoalChange: (goal: string) => void;
   onPauseAfterPlanChange: (checked: boolean) => void;
   onReviewModeChange: (mode: MissionStudioState["activeWorkflow"]["review_mode"]) => void;
+  onGateKindChange: (kind: MissionStudioState["gateKind"]) => void;
   onStrictGatesChange: (strict: boolean) => void;
   onGateCommandsChange: (commands: string[][]) => void;
   onPreviewWorkflowRoute?: () => Promise<void>;
@@ -73,6 +74,7 @@ export function MissionStudio({
   onGoalChange,
   onPauseAfterPlanChange,
   onReviewModeChange,
+  onGateKindChange,
   onStrictGatesChange,
   onGateCommandsChange,
   onPreviewWorkflowRoute,
@@ -249,6 +251,7 @@ export function MissionStudio({
               onGoalChange={onGoalChange}
               onPauseAfterPlanChange={onPauseAfterPlanChange}
               onReviewModeChange={onReviewModeChange}
+              onGateKindChange={onGateKindChange}
               onStrictGatesChange={onStrictGatesChange}
               onGateCommandsChange={onGateCommandsChange}
               onPreviewWorkflowRoute={onPreviewWorkflowRoute}

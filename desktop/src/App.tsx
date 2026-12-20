@@ -272,7 +272,7 @@ export function App() {
       stage_models: launchStageModels,
       review_mode: snap.activeWorkflow.review_mode ?? "standard",
       pause_after_plan_approved: snap.pauseAfterPlanApproved,
-      ...draftTestSettings(snap.gateCommands),
+      ...draftTestSettings(snap.gateCommands, snap.gateKind),
       gate_mode: snap.gateMode,
       ...(useAutoTemplateRoute
         ? { auto_route_mode: "template" as const }
@@ -288,6 +288,10 @@ export function App() {
         : {}),
     });
     if (!res.ok) {
+      if (res.error?.code === "COMPETITION_PREVIEW_REQUIRED") {
+        await runWorkflowRoute("preview_route", window.niceDesktop, snap, routeRequestSeqRef, setStudio);
+        return;
+      }
       setStudio((cur) => ({
         ...cur,
         busyAction: null,
@@ -414,6 +418,10 @@ export function App() {
           onReviewModeChange={(review_mode) => setStudio(cur => ({
             ...cur, activeWorkflow: { ...cur.activeWorkflow, review_mode },
           }))}
+          onGateKindChange={(gateKind) => {
+            routeRequestSeqRef.current += 1;
+            setStudio((cur) => applyGateCommandsChange({ ...cur, gateKind }, cur.gateCommands));
+          }}
           onStrictGatesChange={(strict) => setStudio((cur) => ({
             ...cur, busyAction: cur.busyAction === "wait_for_models" ? null : cur.busyAction,
             gateMode: strict ? "strict_offline" : "local",

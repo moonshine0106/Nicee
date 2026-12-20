@@ -76,9 +76,16 @@ export function AcceptanceChecklist({ candidate, planned = [], onRepair }: {
   </section>;
 }
 
+const actions = { input: "输入", click: "点击", key: "按键", range: "调节滑块", reload: "刷新页面", capture: "记录", assert: "检查" };
+const targets: Record<string, string> = {
+  "@speed": "速度", "@reset": "重置", "@reading": "阅读位置", "@chapter": "章节", "@theme": "切换主题",
+  "@todoInput": "待办内容", "@todoAdd": "添加待办", "@todoItem": "待办条目", "@todoDone": "完成状态",
+};
+
 export function WebInteractionEvidence({ candidate }: { candidate: WorkflowCandidateDto }) {
   const interactions = candidate.web?.interactions;
-  if (!interactions?.length) return null;
+  const steps = candidate.web?.steps;
+  if (!interactions?.length && !steps?.length) return null;
   return <section className="web-interaction-evidence evidence-panel" aria-label="网页交互实测"
     key={`${candidate.candidate_id}:${candidate.candidate_head_sha}`}>
     <header className="evidence-header">
@@ -86,7 +93,23 @@ export function WebInteractionEvidence({ candidate }: { candidate: WorkflowCandi
       <RevisionLabel candidate={candidate} />
     </header>
     <ul className="evidence-list">
-      {interactions.map(check => <li key={check.kind}>
+      {steps?.length ? <li>
+        <details open={steps.some(s => s.status !== "passed") || undefined}>
+          <summary>
+            <NiceIcon icon={ChevronRight} />
+            <span className="evidence-label">操作记录 · 已执行 {steps.length} / {candidate.web?.step_count ?? steps.length} 步</span>
+            <EvidenceStatus status={steps[steps.length - 1].status} />
+          </summary>
+          <ol className="web-step-list">
+            {steps.map(s => <li key={s.index}>
+              <strong>{actions[s.action]} {targets[s.target] ?? s.target}</strong>
+              <EvidenceStatus status={s.status} />
+              <div>预期　{s.expected}</div><div>实际　{s.actual}</div>
+            </li>)}
+          </ol>
+        </details>
+      </li> : null}
+      {interactions?.map((check, index) => <li key={check.kind + index}>
         <details>
           <summary>
             <NiceIcon icon={ChevronRight} />

@@ -96,6 +96,7 @@ export interface MissionStudioState {
   pauseAfterPlanApproved: boolean;
   gateCommands: string[][];
   gateMode: GateMode;
+  gateKind: "web" | "auto" | "custom";
   routePreview: WorkflowRoutePreviewDto | null;
   workflowSource: WorkflowSourceKind;
   hasCustomWorkflowConfig: boolean;
@@ -149,7 +150,7 @@ export function createInitialMissionState(): MissionStudioState {
     goal: "",
     pauseAfterPlanApproved: false,
     gateCommands: [],
-    gateMode: "local",
+    gateMode: "local", gateKind: "web",
     routePreview: null,
     workflowSource: "manual",
     hasCustomWorkflowConfig: false,
@@ -248,7 +249,7 @@ export function applyWorkspaceBound(
     ...reset,
     ...(state.workspace?.workspace_handle === workspace.workspace_handle
       ? {}
-      : { gateMode: "local", missions: [], selectedMissionHandle: null, activeMissionDetail: null, liveEvents: [], pendingDialog: null }),
+      : { gateMode: "local", gateKind: "web", missions: [], selectedMissionHandle: null, activeMissionDetail: null, liveEvents: [], pendingDialog: null }),
     routePreview: null,
     workflowSource: "manual",
     hasCustomWorkflowConfig: state.workflowSource === "manual" ? state.hasCustomWorkflowConfig : false,
@@ -283,9 +284,9 @@ export function applyPauseAfterPlanChange(
 }
 
 // Blank draft rows are placeholders. Preserve every argument on a real command.
-export function draftTestSettings(rows: string[][]) {
+export function draftTestSettings(rows: string[][], kind: MissionStudioState["gateKind"] = rows.length ? "custom" : "web") {
   const commands = rows.filter(row => row.some(arg => arg.trim() !== ""));
-  return { gate_commands: commands, gate_source: commands.length ? "manual" : "auto" } as const;
+  return { gate_kind: kind, gate_commands: kind === "custom" ? commands : [], gate_source: kind === "auto" ? "auto" : "manual" } as const;
 }
 
 export function applyGateCommandsChange(

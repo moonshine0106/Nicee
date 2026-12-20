@@ -1,0 +1,20 @@
+.nice-project .policy-gates {
+  display: grid;
+  gap: 10px;
+  margin: 14px 0;
+  padding: 8px 12px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  min-inline-size: 0;
+}
+
+.nice-project .policy-gates legend {
+  padding-inline: 5px;
+  color: var(--soft);
+  font-size: 13px;
+}
+
+.nice-project .policy-gates small {
+  margin-top: 2px;
+  font-weight: 400;
+}
