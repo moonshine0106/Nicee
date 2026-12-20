@@ -1,7 +1,5 @@
 import type {
-  CandidateSourcePolicy,
   ExecuteNodeMode,
-  GatePolicy,
   MissionPreset,
   ModelProvider,
   ReviewNodeTarget,
@@ -17,21 +15,12 @@ import type {
 } from "./types";
 import { ACTIVE_PROVIDERS, isValidModelId } from "./types";
 
-export const WORKFLOW_NODE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
-export const WORKFLOW_EDGE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 export const WORKFLOW_GRID_SNAP = 16;
-export const MAX_WORKFLOW_NODES = 32;
-export const MAX_WORKFLOW_EDGES = 96;
 export const MAX_REWORK_ROUNDS = 5;
 export const DEFAULT_REWORK_ROUNDS = 2;
 
 const VALID_PROVIDERS = new Set<string>(ACTIVE_PROVIDERS);
 const VALID_REASONING = new Set(["off", "low", "medium", "high", "xhigh", "max", "ultra"]);
-const VALID_NODE_KINDS = new Set<WorkflowNodeKind>(["plan", "execute", "review", "summarize"]);
-const VALID_EXECUTION_MODES = new Set<ExecuteNodeMode>(["answer", "modify_code"]);
-const VALID_REVIEW_TARGETS = new Set<ReviewNodeTarget>(["auto", "plan", "candidate_diff", "review_feedback"]);
-const VALID_CANDIDATE_SOURCE_POLICIES = new Set<CandidateSourcePolicy>(["auto", "base", "explicit"]);
-const VALID_GATE_POLICIES = new Set<GatePolicy>(["run", "defer"]);
 
 export interface WorkflowNodeMeta {
   kind: WorkflowNodeKind;
@@ -133,6 +122,10 @@ export function cloneWorkflowGraph(graph: WorkflowGraphDto): WorkflowGraphDto {
   };
 }
 
+function templateFields(node_id: string, kind: WorkflowNodeKind, title: string, model: StageModelSelection) {
+  return { node_id, kind, title, model: cloneStageModel(model), instructions: "" };
+}
+
 /**
  * Deterministic v1 -> v2 linear template mapping preserving all 4 models and reasoning levels.
  */
@@ -143,39 +136,23 @@ export function stageModelsToWorkflowGraph(
     format_version: 2,
     nodes: [
       {
-        node_id: "node_plan",
-        kind: "plan",
-        title: "需求规划",
-        model: cloneStageModel(stageModels.plan),
-        instructions: "",
+        ...templateFields("node_plan", "plan", "需求规划", stageModels.plan),
         position: { x: 16, y: 128 },
       },
       {
-        node_id: "node_plan_review",
-        kind: "review",
-        title: "方案审阅",
-        model: cloneStageModel(stageModels.plan_review),
-        instructions: "",
+        ...templateFields("node_plan_review", "review", "方案审阅", stageModels.plan_review),
         review_target: "plan",
         rework_target_node_id: "node_plan",
         max_rework_rounds: DEFAULT_REWORK_ROUNDS,
         position: { x: 224, y: 128 },
       },
       {
-        node_id: "node_implement",
-        kind: "execute",
-        title: "实现与门禁",
-        model: cloneStageModel(stageModels.implement),
-        instructions: "",
+        ...templateFields("node_implement", "execute", "实现与门禁", stageModels.implement),
         execution_mode: "modify_code",
         position: { x: 432, y: 128 },
       },
       {
-        node_id: "node_code_review",
-        kind: "review",
-        title: "核验与合并",
-        model: cloneStageModel(stageModels.code_review),
-        instructions: "",
+        ...templateFields("node_code_review", "review", "核验与合并", stageModels.code_review),
         review_target: "candidate_diff",
         position: { x: 640, y: 128 },
       },
@@ -238,11 +215,7 @@ export function createWorkflowFromTemplate(
       format_version: 2,
       nodes: [
         {
-          node_id: "node_exec_1",
-          kind: "execute",
-          title: "快速执行",
-          model: cloneStageModel(stageModels.implement),
-          instructions: "",
+          ...templateFields("node_exec_1", "execute", "快速执行", stageModels.implement),
           execution_mode: "modify_code",
           position: { x: 160, y: 128 },
         },
@@ -277,45 +250,28 @@ export function createWorkflowFromTemplate(
       format_version: 2,
       nodes: [
         {
-          node_id: "node_plan_1",
-          kind: "plan",
-          title: "规划",
-          model: cloneStageModel(stageModels.plan),
-          instructions: "",
+          ...templateFields("node_plan_1", "plan", "规划", stageModels.plan),
           position: { x: 16, y: 144 },
         },
         {
-          node_id: "node_review_arch",
-          kind: "review",
-          title: "审阅 · 实现可行性",
-          model: cloneStageModel(stageModels.plan_review),
+          ...templateFields("node_review_arch", "review", "审阅 · 实现可行性", stageModels.plan_review),
           instructions: "检查架构边界与实现可行性",
           review_target: "plan",
           position: { x: 224, y: 48 },
         },
         {
-          node_id: "node_review_test",
-          kind: "review",
-          title: "审阅 · 测试覆盖",
-          model: cloneStageModel(stageModels.code_review),
+          ...templateFields("node_review_test", "review", "审阅 · 测试覆盖", stageModels.code_review),
           instructions: "检查边界条件与回归测试覆盖",
           review_target: "plan",
           position: { x: 224, y: 240 },
         },
         {
-          node_id: "node_summarize_1",
-          kind: "summarize",
-          title: "汇总两份意见",
-          model: cloneStageModel(stageModels.plan),
+          ...templateFields("node_summarize_1", "summarize", "汇总两份意见", stageModels.plan),
           instructions: "综合两份审阅结论，给出可执行指令",
           position: { x: 432, y: 144 },
         },
         {
-          node_id: "node_exec_1",
-          kind: "execute",
-          title: "执行",
-          model: cloneStageModel(stageModels.implement),
-          instructions: "",
+          ...templateFields("node_exec_1", "execute", "执行", stageModels.implement),
           execution_mode: "modify_code",
           position: { x: 640, y: 144 },
         },
@@ -408,12 +364,7 @@ export function isStandardFourStageGraph(graph: WorkflowGraphDto): boolean {
   );
 }
 
-export function hasModifyCodeExecuteNode(graph: WorkflowGraphDto): boolean {
-  return graph.nodes.some((node) => node.kind === "execute" && node.execution_mode === "modify_code");
-}
-
-export function isWorkflowRunnable(graph: WorkflowGraphDto): { runnable: boolean; reason: string | null } {
-  const validation = validateWorkflowGraph(graph);
+export function workflowReadiness(validation: WorkflowValidationResult): { runnable: boolean; reason: string | null } {
   if (!validation.runnable) {
     const firstIssue = validation.issues[0];
     return {
@@ -422,10 +373,6 @@ export function isWorkflowRunnable(graph: WorkflowGraphDto): { runnable: boolean
     };
   }
   return { runnable: true, reason: null };
-}
-
-export function isPhaseBRunnable(graph: WorkflowGraphDto): { runnable: boolean; reason: string | null } {
-  return isWorkflowRunnable(graph);
 }
 
 export function getTerminalWorkflowNodes(graph: WorkflowGraphDto): WorkflowNodeDto[] {
@@ -439,33 +386,6 @@ const STAGE_TO_NODE_ID: Record<StageId, string> = {
   implement: "node_implement",
   code_review: "node_code_review",
 };
-
-/**
- * Verifies that for standard 4-stage workflows, the legacy `stage_models` slots
- * match the authoritative workflow nodes exactly (no split-brain launch parameters).
- */
-export function hasConflictingStageModels(
-  graph: WorkflowGraphDto,
-  stageModels: Record<StageId, StageModelSelection>,
-): boolean {
-  if (!isStandardFourStageGraph(graph)) {
-    return false;
-  }
-  const byId = new Map(graph.nodes.map((n) => [n.node_id, n]));
-  for (const stageId of Object.keys(STAGE_TO_NODE_ID) as StageId[]) {
-    const node = byId.get(STAGE_TO_NODE_ID[stageId]);
-    const slot = stageModels[stageId];
-    if (!node || !slot) return true;
-    if (
-      node.model.provider !== slot.provider ||
-      node.model.native_model !== slot.native_model ||
-      node.model.reasoning_level !== slot.reasoning_level
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
 
 /**
  * Updates ONLY the target stage node's model selection in a standard 4-stage graph,
@@ -488,6 +408,46 @@ export function updateStageNodeModelInGraph(
   };
 }
 
+// Direct parents come first so existing default selections stay stable.
+export function upstreamIds(graph: WorkflowGraphDto, id: string): Set<string> {
+  const valid = new Set(graph.nodes.map(n => n.node_id));
+  const result = new Set<string>();
+  const queue = [id];
+  for (const target of queue) {
+    for (const { source_node_id: source, target_node_id } of graph.edges) {
+      if (target_node_id !== target || source === id || !valid.has(source) || result.has(source)) continue;
+      result.add(source);
+      queue.push(source);
+    }
+  }
+  return result;
+}
+
+// Preserve an explicit source or rework target while another path still reaches it.
+export function removeFromGraph(graph: WorkflowGraphDto, kind: "node" | "edge", id: string): WorkflowGraphDto {
+  const next = {
+    ...graph,
+    nodes: graph.nodes.filter(n => kind !== "node" || n.node_id !== id),
+    edges: graph.edges.filter(e => kind === "edge" ? e.edge_id !== id : e.source_node_id !== id && e.target_node_id !== id),
+  };
+  next.nodes = next.nodes.map(node => {
+    if (!node.selected_source_node_ids && !node.rework_target_node_id) return node;
+    const upstream = upstreamIds(next, node.node_id);
+    const copy = { ...node };
+    if (node.selected_source_node_ids) {
+      const selected = node.selected_source_node_ids.filter(source => upstream.has(source));
+      copy.selected_source_node_ids = selected.length ? selected : undefined;
+      if (!selected.length && copy.candidate_source_policy === "explicit") copy.candidate_source_policy = "auto";
+    }
+    if (node.rework_target_node_id && !upstream.has(node.rework_target_node_id)) {
+      delete copy.rework_target_node_id;
+      delete copy.max_rework_rounds;
+    }
+    return copy;
+  });
+  return next;
+}
+
 /**
  * Validates DAG structure, cycle edges, self-loops, dangling/duplicate edges, and node models.
  * Returns exact offending node_ids and edge_ids so the canvas can highlight them directly.
@@ -497,30 +457,24 @@ export function validateWorkflowGraph(graph: WorkflowGraphDto): WorkflowValidati
   const errorNodeSet = new Set<string>();
   const errorEdgeSet = new Set<string>();
 
+  function addIssue(code: WorkflowValidationIssue["code"], message: string, node_ids: string[] = [], edge_ids: string[] = []) {
+    issues.push({ code, message, node_ids, edge_ids });
+    // Dangling and duplicate edges give context about endpoints without marking the nodes invalid.
+    if (code !== "DANGLING_EDGE" && code !== "DUPLICATE_EDGE") node_ids.forEach(id => errorNodeSet.add(id));
+    edge_ids.forEach(id => errorEdgeSet.add(id));
+  }
   const nodeMap = new Map<string, WorkflowNodeDto>();
 
   for (const node of graph.nodes) {
     if (nodeMap.has(node.node_id)) {
-      issues.push({
-        code: "DUPLICATE_NODE_ID",
-        message: `存在重复节点 ID：${node.node_id}`,
-        node_ids: [node.node_id],
-        edge_ids: [],
-      });
-      errorNodeSet.add(node.node_id);
+      addIssue("DUPLICATE_NODE_ID", `存在重复节点 ID：${node.node_id}`, [node.node_id]);
     } else {
       nodeMap.set(node.node_id, node);
     }
 
     const title = node.title.trim();
     if (title.length === 0 || title.length > 80) {
-      issues.push({
-        code: "INVALID_NODE_TITLE",
-        message: `节点「${node.node_id}」名称需为 1–80 字`,
-        node_ids: [node.node_id],
-        edge_ids: [],
-      });
-      errorNodeSet.add(node.node_id);
+      addIssue("INVALID_NODE_TITLE", `节点「${node.node_id}」名称需为 1–80 字`, [node.node_id]);
     }
 
     if (
@@ -528,13 +482,7 @@ export function validateWorkflowGraph(graph: WorkflowGraphDto): WorkflowValidati
       !isValidModelId(node.model.native_model) ||
       !VALID_REASONING.has(node.model.reasoning_level)
     ) {
-      issues.push({
-        code: "INVALID_NODE_MODEL",
-        message: `节点「${title || node.node_id}」模型配置不完整`,
-        node_ids: [node.node_id],
-        edge_ids: [],
-      });
-      errorNodeSet.add(node.node_id);
+      addIssue("INVALID_NODE_MODEL", `节点「${title || node.node_id}」模型配置不完整`, [node.node_id]);
     }
   }
 
@@ -544,25 +492,12 @@ export function validateWorkflowGraph(graph: WorkflowGraphDto): WorkflowValidati
   for (const edge of graph.edges) {
     if (edge.source_node_id === edge.target_node_id) {
       const nodeTitle = nodeMap.get(edge.source_node_id)?.title || edge.source_node_id;
-      issues.push({
-        code: "SELF_LOOP",
-        message: `节点「${nodeTitle}」不能连接到自身`,
-        node_ids: [edge.source_node_id],
-        edge_ids: [edge.edge_id],
-      });
-      errorNodeSet.add(edge.source_node_id);
-      errorEdgeSet.add(edge.edge_id);
+      addIssue("SELF_LOOP", `节点「${nodeTitle}」不能连接到自身`, [edge.source_node_id], [edge.edge_id]);
       continue;
     }
 
     if (!nodeMap.has(edge.source_node_id) || !nodeMap.has(edge.target_node_id)) {
-      issues.push({
-        code: "DANGLING_EDGE",
-        message: `连线「${edge.edge_id}」指向了不存在的节点`,
-        node_ids: [edge.source_node_id, edge.target_node_id].filter((id) => nodeMap.has(id)),
-        edge_ids: [edge.edge_id],
-      });
-      errorEdgeSet.add(edge.edge_id);
+      addIssue("DANGLING_EDGE", `连线「${edge.edge_id}」指向了不存在的节点`, [edge.source_node_id, edge.target_node_id].filter((id) => nodeMap.has(id)), [edge.edge_id]);
       continue;
     }
 
@@ -570,14 +505,7 @@ export function validateWorkflowGraph(graph: WorkflowGraphDto): WorkflowValidati
     if (seenEdgePairs.has(pairKey)) {
       const srcTitle = nodeMap.get(edge.source_node_id)?.title || edge.source_node_id;
       const dstTitle = nodeMap.get(edge.target_node_id)?.title || edge.target_node_id;
-      issues.push({
-        code: "DUPLICATE_EDGE",
-        message: `存在重复连线：${srcTitle} → ${dstTitle}`,
-        node_ids: [edge.source_node_id, edge.target_node_id],
-        edge_ids: [seenEdgePairs.get(pairKey)!, edge.edge_id],
-      });
-      errorEdgeSet.add(seenEdgePairs.get(pairKey)!);
-      errorEdgeSet.add(edge.edge_id);
+      addIssue("DUPLICATE_EDGE", `存在重复连线：${srcTitle} → ${dstTitle}`, [edge.source_node_id, edge.target_node_id], [seenEdgePairs.get(pairKey)!, edge.edge_id]);
       continue;
     }
 
@@ -586,48 +514,29 @@ export function validateWorkflowGraph(graph: WorkflowGraphDto): WorkflowValidati
   }
 
   for (const node of graph.nodes) {
+    if (node.candidate_source_policy !== "explicit" && node.selected_source_node_ids?.length) {
+      addIssue("INVALID_CANDIDATE_SOURCE", "指定候选来源前请先选择指定上游模式", [node.node_id]);
+    }
+    if (node.candidate_source_policy !== "explicit" && !node.rework_target_node_id) continue;
+    const upstream = upstreamIds(graph, node.node_id);
     if (node.candidate_source_policy === "explicit") {
       const sel = node.selected_source_node_ids ?? [];
       if (sel.length === 0) {
-        issues.push({
-          code: "INVALID_CANDIDATE_SOURCE",
-          message: `执行节点「${node.title || node.node_id}」选择指定上游候选时，至少需要选定 1 个上游节点`,
-          node_ids: [node.node_id],
-          edge_ids: [],
-        });
-        errorNodeSet.add(node.node_id);
+        addIssue("INVALID_CANDIDATE_SOURCE", `执行节点「${node.title || node.node_id}」选择指定上游候选时，至少需要选定 1 个上游节点`, [node.node_id]);
       }
       for (const sid of sel) {
-        if (!seenEdgePairs.has(`${sid}->${node.node_id}`)) {
+        if (!upstream.has(sid)) {
           const srcTitle = nodeMap.get(sid)?.title || sid;
-          issues.push({
-            code: "INVALID_CANDIDATE_SOURCE",
-            message: `执行节点「${node.title || node.node_id}」指定的上游「${srcTitle}」不是直接父节点`,
-            node_ids: [node.node_id],
-            edge_ids: [],
-          });
-          errorNodeSet.add(node.node_id);
+          addIssue("INVALID_CANDIDATE_SOURCE", `执行节点「${node.title || node.node_id}」指定的上游「${srcTitle}」不在当前节点的上游`, [node.node_id]);
         }
       }
     }
     if (node.rework_target_node_id) {
       if (node.kind !== "review") {
-        issues.push({
-          code: "INVALID_REWORK_TARGET",
-          message: `仅审阅节点支持配置打回重做目标`,
-          node_ids: [node.node_id],
-          edge_ids: [],
-        });
-        errorNodeSet.add(node.node_id);
-      } else if (!seenEdgePairs.has(`${node.rework_target_node_id}->${node.node_id}`)) {
+        addIssue("INVALID_REWORK_TARGET", `仅审阅节点支持配置打回重做目标`, [node.node_id]);
+      } else if (!upstream.has(node.rework_target_node_id)) {
         const srcTitle = nodeMap.get(node.rework_target_node_id)?.title || node.rework_target_node_id;
-        issues.push({
-          code: "INVALID_REWORK_TARGET",
-          message: `审阅节点「${node.title || node.node_id}」指定的打回重做目标「${srcTitle}」不是直接上游节点`,
-          node_ids: [node.node_id],
-          edge_ids: [],
-        });
-        errorNodeSet.add(node.node_id);
+        addIssue("INVALID_REWORK_TARGET", `审阅节点「${node.title || node.node_id}」指定的打回重做目标「${srcTitle}」不在当前节点的上游`, [node.node_id]);
       }
     }
   }
@@ -669,9 +578,6 @@ export function validateWorkflowGraph(graph: WorkflowGraphDto): WorkflowValidati
       cycleEdgeIds.push(edge.edge_id);
       cycleNodeIds.add(edge.source_node_id);
       cycleNodeIds.add(edge.target_node_id);
-      errorEdgeSet.add(edge.edge_id);
-      errorNodeSet.add(edge.source_node_id);
-      errorNodeSet.add(edge.target_node_id);
       if (!sampleCyclePath) {
         sampleCyclePath = [edge.source_node_id, ...backPath];
       }
@@ -682,12 +588,8 @@ export function validateWorkflowGraph(graph: WorkflowGraphDto): WorkflowValidati
     const readablePath = (sampleCyclePath ?? [])
       .map((id) => nodeMap.get(id)?.title || id)
       .join(" → ");
-    issues.push({
-      code: "CYCLE",
-      message: readablePath ? `检测到环路：${readablePath}` : "工作流中存在环路，请断开循环连线",
-      node_ids: Array.from(cycleNodeIds),
-      edge_ids: cycleEdgeIds,
-    });
+    addIssue("CYCLE", readablePath ? `检测到环路：${readablePath}` : "工作流中存在环路，请断开循环连线",
+      Array.from(cycleNodeIds), cycleEdgeIds);
   }
 
   if (graph.delivery_mode === "competition") {
@@ -697,19 +599,11 @@ export function validateWorkflowGraph(graph: WorkflowGraphDto): WorkflowValidati
         && nodeMap.get(id + "_review")?.kind === "review" && nodeMap.get(id + "_review")?.review_target === "candidate_diff")
       && graph.edges.length === competitionLinks.length && competitionLinks.every(([from, to]) =>
         graph.edges.some(e => e.source_node_id === from && e.target_node_id === to));
-    if (!matches) issues.push({
-      code: "INVALID_COMPETITION", message: "双方案需要共用规划和方案审阅，A、B 分别实现并单独终审。请恢复双方案模板。",
-      node_ids: [], edge_ids: [],
-    });
+    if (!matches) addIssue("INVALID_COMPETITION", "双方案需要共用规划和方案审阅，A、B 分别实现并单独终审。请恢复双方案模板。");
   }
   const hasStructuralErrors = issues.length > 0;
   if (graph.nodes.length === 0) {
-    issues.push({
-      code: "EMPTY_GRAPH",
-      message: "空白画布可继续编辑或保存，至少添加一个节点后才能运行",
-      node_ids: [],
-      edge_ids: [],
-    });
+    addIssue("EMPTY_GRAPH", "空白画布可继续编辑或保存，至少添加一个节点后才能运行");
   }
 
   return {
@@ -753,7 +647,7 @@ export function analyzeWorkflowAdvisories(graph: WorkflowGraphDto): WorkflowAdvi
   const isWriteNode = (node: WorkflowNodeDto | undefined): node is WorkflowNodeDto =>
     Boolean(node && node.kind === "execute" && node.execution_mode === "modify_code");
 
-  // Mirrors Python `collect_effective_candidate_ids_for_node` across read-only intermediate nodes.
+  // Walk through read-only nodes until reaching the first writer on each path.
   const collectEffectiveWriteNodeIds = (nodeId: string, visited = new Set<string>()): string[] => {
     if (visited.has(nodeId)) return [];
     visited.add(nodeId);
@@ -769,7 +663,6 @@ export function analyzeWorkflowAdvisories(graph: WorkflowGraphDto): WorkflowAdvi
     return out;
   };
 
-  // Mirrors Python `resolve_upstream_candidates_for_write_node`.
   const upstreamWriteIdsByNode = new Map<string, string[]>();
   const downstreamWriteIdsByNode = new Map<string, string[]>();
   for (const node of nodeById.values()) {
@@ -784,9 +677,10 @@ export function analyzeWorkflowAdvisories(graph: WorkflowGraphDto): WorkflowAdvi
     if (policy === "base") {
       upstreamWrites = [];
     } else {
+      const upstream = upstreamIds(graph, node.node_id);
       const sourceIds =
         policy === "explicit"
-          ? (node.selected_source_node_ids ?? []).filter((sid) => seenPairs.has(`${sid}->${node.node_id}`))
+          ? (node.selected_source_node_ids ?? []).filter((sid) => upstream.has(sid))
           : (parentsById.get(node.node_id) ?? []);
       const acc: string[] = [];
       for (const sid of sourceIds) {
@@ -920,320 +814,4 @@ export function analyzeWorkflowAdvisories(graph: WorkflowGraphDto): WorkflowAdvi
   }
 
   return advisories;
-}
-
-export type WorkflowParseResult =
-  | { ok: true; graph: WorkflowGraphDto }
-  | { ok: false; code: string; message: string };
-
-/**
- * Strict, non-throwing runtime validator for untrusted IPC / JSON workflow payloads.
- * Never coerces missing/invalid execution_mode or review_target into another execution intent.
- */
-export function parseWorkflowGraphDetailed(value: unknown): WorkflowParseResult {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return { ok: false, code: "INVALID_ARGS", message: "工作流对象格式无效。" };
-  }
-  const raw = value as Record<string, unknown>;
-  const delivery = raw.delivery_mode;
-  if (delivery !== undefined && delivery !== "auto_merge" && delivery !== "confirm" && delivery !== "candidate" && delivery !== "competition") {
-    return { ok: false, code: "INVALID_ARGS", message: "交付方式无效。" };
-  }
-  const mode = raw.review_mode;
-  if (mode !== undefined && mode !== "standard" && mode !== "light" && mode !== "strict") {
-    return { ok: false, code: "INVALID_ARGS", message: "验收模式无效。" };
-  }
-  if (raw.format_version !== 2) {
-    return { ok: false, code: "INVALID_ARGS", message: "工作流仅支持 format_version=2。" };
-  }
-  if (!Array.isArray(raw.nodes) || !Array.isArray(raw.edges)) {
-    return { ok: false, code: "INVALID_ARGS", message: "工作流缺少有效的 nodes 或 edges 数组。" };
-  }
-  if (raw.nodes.length > MAX_WORKFLOW_NODES) {
-    return { ok: false, code: "INVALID_ARGS", message: `节点数量不能超过 ${MAX_WORKFLOW_NODES} 个。` };
-  }
-  if (raw.edges.length > MAX_WORKFLOW_EDGES) {
-    return { ok: false, code: "INVALID_ARGS", message: `连线数量不能超过 ${MAX_WORKFLOW_EDGES} 条。` };
-  }
-
-  const nodes: WorkflowNodeDto[] = [];
-  for (let i = 0; i < raw.nodes.length; i++) {
-    const item = raw.nodes[i];
-    if (!item || typeof item !== "object" || Array.isArray(item)) {
-      return { ok: false, code: "INVALID_ARGS", message: `第 ${i + 1} 个节点格式无效。` };
-    }
-    const obj = item as Record<string, unknown>;
-    if (typeof obj.node_id !== "string" || !WORKFLOW_NODE_ID_RE.test(obj.node_id)) {
-      return { ok: false, code: "INVALID_ARGS", message: `第 ${i + 1} 个节点的 node_id 不合法。` };
-    }
-    if (typeof obj.kind !== "string" || !VALID_NODE_KINDS.has(obj.kind as WorkflowNodeKind)) {
-      return { ok: false, code: "INVALID_ARGS", message: `节点「${obj.node_id}」类型无效。` };
-    }
-    if (typeof obj.title !== "string") {
-      return { ok: false, code: "INVALID_ARGS", message: `节点「${obj.node_id}」缺少名称。` };
-    }
-    const title = obj.title.trim();
-    if (title.length === 0 || title.length > 80) {
-      return { ok: false, code: "INVALID_ARGS", message: `节点「${obj.node_id}」名称需为 1–80 字。` };
-    }
-
-    if (!obj.model || typeof obj.model !== "object" || Array.isArray(obj.model)) {
-      return { ok: false, code: "INVALID_ARGS", message: `节点「${title}」缺少模型配置。` };
-    }
-    const m = obj.model as Record<string, unknown>;
-    if (typeof m.provider !== "string" || !VALID_PROVIDERS.has(m.provider)) {
-      return { ok: false, code: "INVALID_ARGS", message: `节点「${title}」的 Provider 无效。` };
-    }
-    if (!isValidModelId(m.native_model)) {
-      return { ok: false, code: "INVALID_ARGS", message: `节点「${title}」的模型 ID 不合法。` };
-    }
-    if (typeof m.reasoning_level !== "string" || !VALID_REASONING.has(m.reasoning_level)) {
-      return { ok: false, code: "INVALID_ARGS", message: `节点「${title}」的推理档位无效。` };
-    }
-
-    if (obj.instructions !== undefined && typeof obj.instructions !== "string") {
-      return { ok: false, code: "INVALID_ARGS", message: `节点「${title}」的任务说明必须为文本。` };
-    }
-    const instructions = typeof obj.instructions === "string" ? obj.instructions : "";
-    if (instructions.length > 2000) {
-      return { ok: false, code: "INVALID_ARGS", message: `节点「${title}」的任务说明不能超过 2000 字。` };
-    }
-
-    if (!obj.position || typeof obj.position !== "object" || Array.isArray(obj.position)) {
-      return { ok: false, code: "INVALID_ARGS", message: `节点「${title}」缺少坐标信息。` };
-    }
-    const pos = obj.position as Record<string, unknown>;
-    if (typeof pos.x !== "number" || typeof pos.y !== "number" || !Number.isFinite(pos.x) || !Number.isFinite(pos.y)) {
-      return { ok: false, code: "INVALID_ARGS", message: `节点「${title}」的坐标无效。` };
-    }
-
-    const kind = obj.kind as WorkflowNodeKind;
-    let execution_mode: ExecuteNodeMode | undefined;
-    let review_target: ReviewNodeTarget | undefined;
-    let candidate_source_policy: CandidateSourcePolicy | undefined;
-    let selected_source_node_ids: string[] | undefined;
-    let gate_policy: GatePolicy | undefined;
-    let pause_after_complete: boolean | undefined;
-    let rework_target_node_id: string | undefined;
-    let max_rework_rounds: number | undefined;
-
-    if (obj.pause_after_complete !== undefined) {
-      if (typeof obj.pause_after_complete !== "boolean") {
-        return { ok: false, code: "INVALID_ARGS", message: `节点「${title}」的 pause_after_complete 必须为布尔值。` };
-      }
-      if (obj.pause_after_complete) {
-        pause_after_complete = true;
-      }
-    }
-
-    const hasCandPolicy = obj.candidate_source_policy !== undefined;
-    const hasSelectedSources = obj.selected_source_node_ids !== undefined;
-    const hasGatePolicy = obj.gate_policy !== undefined;
-    if (obj.auto_rework !== undefined && (obj.kind !== "review" || typeof obj.auto_rework !== "boolean")) {
-      return { ok: false, code: "INVALID_ARGS", message: "自动重做开关无效。" };
-    }
-    const hasReworkTarget = obj.rework_target_node_id !== undefined && obj.rework_target_node_id !== "";
-    const hasMaxRework = obj.max_rework_rounds !== undefined;
-
-    if (kind === "execute") {
-      if (typeof obj.execution_mode !== "string" || !VALID_EXECUTION_MODES.has(obj.execution_mode as ExecuteNodeMode)) {
-        return {
-          ok: false,
-          code: "INVALID_ARGS",
-          message: `执行节点「${title}」必须明确指定有效的 execution_mode（answer 或 modify_code）。`,
-        };
-      }
-      if (obj.review_target !== undefined || hasReworkTarget || hasMaxRework) {
-        return { ok: false, code: "INVALID_ARGS", message: `执行节点「${title}」携带了不匹配的审阅专属字段。` };
-      }
-      execution_mode = obj.execution_mode as ExecuteNodeMode;
-      if (execution_mode === "modify_code") {
-        if (hasCandPolicy) {
-          if (
-            typeof obj.candidate_source_policy !== "string" ||
-            !VALID_CANDIDATE_SOURCE_POLICIES.has(obj.candidate_source_policy as CandidateSourcePolicy)
-          ) {
-            return {
-              ok: false,
-              code: "INVALID_ARGS",
-              message: `执行节点「${title}」的 candidate_source_policy 无效。`,
-            };
-          }
-          candidate_source_policy = obj.candidate_source_policy as CandidateSourcePolicy;
-        }
-        if (hasSelectedSources) {
-          if (
-            !Array.isArray(obj.selected_source_node_ids) ||
-            !obj.selected_source_node_ids.every(
-              (sid) => typeof sid === "string" && WORKFLOW_NODE_ID_RE.test(sid),
-            )
-          ) {
-            return {
-              ok: false,
-              code: "INVALID_ARGS",
-              message: `执行节点「${title}」的 selected_source_node_ids 格式无效。`,
-            };
-          }
-          selected_source_node_ids = Array.from(new Set(obj.selected_source_node_ids));
-        }
-        if (candidate_source_policy === "explicit" && (!selected_source_node_ids || selected_source_node_ids.length === 0)) {
-          return {
-            ok: false,
-            code: "INVALID_ARGS",
-            message: `执行节点「${title}」选择指定上游候选时，至少需要选定 1 个上游节点。`,
-          };
-        }
-        if (candidate_source_policy !== "explicit" && selected_source_node_ids && selected_source_node_ids.length > 0) {
-          return {
-            ok: false,
-            code: "INVALID_ARGS",
-            message: `执行节点「${title}」仅在 candidate_source_policy='explicit' 时可指定 selected_source_node_ids。`,
-          };
-        }
-        if (hasGatePolicy) {
-          if (typeof obj.gate_policy !== "string" || !VALID_GATE_POLICIES.has(obj.gate_policy as GatePolicy)) {
-            return {
-              ok: false,
-              code: "INVALID_ARGS",
-              message: `执行节点「${title}」的 gate_policy 无效（仅支持 run 或 defer）。`,
-            };
-          }
-          gate_policy = obj.gate_policy as GatePolicy;
-        }
-      } else if (hasCandPolicy || hasSelectedSources || hasGatePolicy) {
-        return {
-          ok: false,
-          code: "INVALID_ARGS",
-          message: `问答执行节点「${title}」不能携带代码候选来源或门禁策略配置。`,
-        };
-      }
-    } else if (kind === "review") {
-      if (typeof obj.review_target !== "string" || !VALID_REVIEW_TARGETS.has(obj.review_target as ReviewNodeTarget)) {
-        return {
-          ok: false,
-          code: "INVALID_ARGS",
-          message: `审阅节点「${title}」必须明确指定有效的 review_target。`,
-        };
-      }
-      if (obj.execution_mode !== undefined || hasCandPolicy || hasSelectedSources || hasGatePolicy) {
-        return { ok: false, code: "INVALID_ARGS", message: `审阅节点「${title}」携带了不匹配的专属字段。` };
-      }
-      review_target = obj.review_target as ReviewNodeTarget;
-      if (hasReworkTarget) {
-        if (typeof obj.rework_target_node_id !== "string" || !WORKFLOW_NODE_ID_RE.test(obj.rework_target_node_id)) {
-          return { ok: false, code: "INVALID_ARGS", message: `审阅节点「${title}」的 rework_target_node_id 格式无效。` };
-        }
-        if (obj.rework_target_node_id === obj.node_id) {
-          return { ok: false, code: "INVALID_ARGS", message: `审阅节点「${title}」的打回重做目标不能指向自身。` };
-        }
-        rework_target_node_id = obj.rework_target_node_id;
-      }
-      if (hasMaxRework) {
-        if (!rework_target_node_id) {
-          return {
-            ok: false,
-            code: "INVALID_ARGS",
-            message: `审阅节点「${title}」仅在指定打回重做目标时才可设置 max_rework_rounds。`,
-          };
-        }
-        if (
-          typeof obj.max_rework_rounds !== "number" ||
-          !Number.isInteger(obj.max_rework_rounds) ||
-          obj.max_rework_rounds < 1 ||
-          obj.max_rework_rounds > MAX_REWORK_ROUNDS
-        ) {
-          return {
-            ok: false,
-            code: "INVALID_ARGS",
-            message: `审阅节点「${title}」的 max_rework_rounds 必须为 1–${MAX_REWORK_ROUNDS} 的整数。`,
-          };
-        }
-        max_rework_rounds = obj.max_rework_rounds;
-      } else if (rework_target_node_id) {
-        max_rework_rounds = DEFAULT_REWORK_ROUNDS;
-      }
-    } else {
-      if (
-        obj.execution_mode !== undefined ||
-        obj.review_target !== undefined ||
-        hasCandPolicy ||
-        hasSelectedSources ||
-        hasGatePolicy ||
-        hasReworkTarget ||
-        hasMaxRework
-      ) {
-        return { ok: false, code: "INVALID_ARGS", message: `节点「${title}」携带了不匹配的专属字段。` };
-      }
-    }
-
-    nodes.push({
-      node_id: obj.node_id,
-      kind,
-      title,
-      model: {
-        provider: m.provider as StageModelSelection["provider"],
-        native_model: m.native_model,
-        reasoning_level: m.reasoning_level,
-        ...(typeof m.is_custom === "boolean" ? { is_custom: m.is_custom } : {}),
-      },
-      instructions,
-      ...(execution_mode ? { execution_mode } : {}),
-      ...(review_target ? { review_target } : {}),
-      ...(candidate_source_policy ? { candidate_source_policy } : {}),
-      ...(selected_source_node_ids && selected_source_node_ids.length > 0 ? { selected_source_node_ids } : {}),
-      ...(gate_policy ? { gate_policy } : {}),
-      ...(pause_after_complete ? { pause_after_complete } : {}),
-      ...(obj.auto_rework === false ? { auto_rework: false } : {}),
-      ...(rework_target_node_id ? { rework_target_node_id } : {}),
-      ...(max_rework_rounds !== undefined ? { max_rework_rounds } : {}),
-      position: {
-        x: Math.min(4000, Math.max(0, Math.round(pos.x))),
-        y: Math.min(4000, Math.max(0, Math.round(pos.y))),
-      },
-    });
-  }
-
-  const edges: WorkflowEdgeDto[] = [];
-  for (let i = 0; i < raw.edges.length; i++) {
-    const item = raw.edges[i];
-    if (!item || typeof item !== "object" || Array.isArray(item)) {
-      return { ok: false, code: "INVALID_ARGS", message: `第 ${i + 1} 条连线格式无效。` };
-    }
-    const obj = item as Record<string, unknown>;
-    if (typeof obj.edge_id !== "string" || !WORKFLOW_EDGE_ID_RE.test(obj.edge_id)) {
-      return { ok: false, code: "INVALID_ARGS", message: `第 ${i + 1} 条连线的 edge_id 不合法。` };
-    }
-    if (typeof obj.source_node_id !== "string" || !WORKFLOW_NODE_ID_RE.test(obj.source_node_id)) {
-      return { ok: false, code: "INVALID_ARGS", message: `连线「${obj.edge_id}」的 source_node_id 不合法。` };
-    }
-    if (typeof obj.target_node_id !== "string" || !WORKFLOW_NODE_ID_RE.test(obj.target_node_id)) {
-      return { ok: false, code: "INVALID_ARGS", message: `连线「${obj.edge_id}」的 target_node_id 不合法。` };
-    }
-    edges.push({
-      edge_id: obj.edge_id,
-      source_node_id: obj.source_node_id,
-      target_node_id: obj.target_node_id,
-    });
-  }
-
-  const parsed: WorkflowGraphDto = {
-    format_version: 2, nodes, edges,
-    ...(mode ? { review_mode: mode } : {}),
-    ...(delivery ? { delivery_mode: delivery } : {}),
-  };
-  const validation = validateWorkflowGraph(parsed);
-  if (!validation.validForSave) {
-    const firstErr = validation.issues.find((item) => item.code !== "EMPTY_GRAPH");
-    return {
-      ok: false,
-      code: "INVALID_ARGS",
-      message: firstErr?.message ?? "工作流图结构校验未通过。",
-    };
-  }
-  return { ok: true, graph: parsed };
-}
-
-export function parseWorkflowGraph(value: unknown): WorkflowGraphDto | null {
-  const res = parseWorkflowGraphDetailed(value);
-  return res.ok ? res.graph : null;
 }

@@ -10,6 +10,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"nice.studio/mygo/internal/gitexec"
+	"nice.studio/mygo/internal/gitmerge"
 )
 
 func flowFixture(t *testing.T, repo, state string, instance int64) *Server {
@@ -355,5 +358,129 @@ func TestFlowInvalidGraph(t *testing.T) {
 	g["edges"] = append(arr(g["edges"]), Obj{"edge_id": "loop", "source_node_id": "node_final_review", "target_node_id": "node_plan"})
 	if _, e := parseFlowGraph(g, true, true); e == nil {
 		t.Fatal("cycle accepted")
+	}
+}
+
+func TestFlowIndirectReviewRework(t *testing.T) {
+	for _, mode := range []string{"auto", "manual", "parallel"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			s := flowFixture(t, t.TempDir(), t.TempDir(), 1)
+			models, err := s.flowModels(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			graph := flowTemplate("deep", models, false)
+			nodes := arr(graph["nodes"])
+			review := obj(nodes[3])
+			review["rework_target_node_id"] = "node_plan"
+			review["auto_rework"] = mode != "manual"
+			if mode == "parallel" {
+				// A nested side branch must survive both automatic and manual rework.
+				side := Obj{"node_id": "side", "kind": "summarize", "model": models[0], "title": "独立汇总"}
+				graph["nodes"] = append([]any{side}, nodes...)
+				graph["edges"] = append(arr(graph["edges"]), Obj{"edge_id": "to_side", "source_node_id": "node_plan_review", "target_node_id": "side"})
+			}
+			d, err := s.flow(ctx, "start_mission", Obj{"goal": "整理演示文件", "workflow": graph, "allow_write": true, "max_concurrency": 1, "mock_scenario": "code_rework_once"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mid := str(obj(d["summary"])["mission_id"])
+			if mode != "auto" {
+				d = awaitFlow(t, s, mid, "paused_for_human")
+				_, err = s.flow(ctx, "confirm_workflow_checkpoint", Obj{"mission_id": mid, "node_id": "node_final_review", "owner_generation": obj(d["summary"])["owner_generation"], "attempt_no": 1, "action": "rework"})
+				if mode == "parallel" {
+					if errorCode(err) != "REVIEW_REWORK_BLOCKED_BY_PARALLEL_BRANCH" {
+						t.Fatal("parallel work not protected", err)
+					}
+					rows, e := s.rows("SELECT node_id,status,attempt_no FROM workflow_node_runs WHERE mission_id=?", mid)
+					if e != nil || len(rows) != 5 {
+						t.Fatal("unexpected branch resets", rows, e)
+					}
+					for _, row := range rows {
+						if row["node_id"] == "side" && row["status"] != "completed" {
+							t.Fatal(row)
+						}
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			awaitFlow(t, s, mid, "completed")
+			rows, e := s.rows("SELECT node_id,status FROM workflow_node_runs WHERE mission_id=? AND attempt_no=2", mid)
+			if e != nil || len(rows) != 4 {
+				t.Fatal("expected a second attempt for all four nodes", rows, e)
+			}
+			for _, row := range rows {
+				if row["status"] != "completed" {
+					t.Fatal(row)
+				}
+			}
+		})
+	}
+}
+
+func TestCandidateStatusGuards(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := flowFixture(t, t.TempDir(), t.TempDir(), 1)
+	d, err := s.flow(ctx, "start_mission", Obj{"goal": "整理演示文件", "allow_write": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mid := str(obj(d["summary"])["mission_id"])
+	d = awaitFlow(t, s, mid, "completed")
+	c, err := s.candidateRow(mid, str(firstFlowCandidate(d)["candidate_id"]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := str(c["worktree_path"])
+	check := func(want string) {
+		t.Helper()
+		if got := s.verifyCandidate(ctx, c); errorCode(got) != want {
+			t.Fatal(want, got)
+		}
+	}
+	check("")
+	head := c["candidate_head_sha"]
+	c["candidate_head_sha"] = strings.Repeat("0", 40)
+	check("STALE_CANDIDATE")
+	c["candidate_head_sha"] = head
+	const name = "# 模拟头.txt"
+	if err = os.WriteFile(filepath.Join(dir, name), []byte("file"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check("DIRTY_CANDIDATE")
+	if _, err = s.git(ctx, dir, "add", "--", name); err != nil {
+		t.Fatal(err)
+	}
+	check("DIRTY_CANDIDATE")
+	if _, err = s.git(ctx, s.repo, "config", "--local", "nice.check", "changed"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.git(ctx, s.repo, "rev-parse", "HEAD"); errorCode(err) != "GIT_CONFIG_CHANGED" {
+		t.Fatal("changed config", err)
+	}
+	if _, err = s.runner(ctx, s.repo); errorCode(err) != "GIT_CONFIG_CHANGED" {
+		t.Fatal("multi-step config", err)
+	}
+}
+
+func TestGitConfigChangedDuringOperation(t *testing.T) {
+	s := flowFixture(t, t.TempDir(), t.TempDir(), 1)
+	run := func(g *gitexec.Runner) (*gitmerge.Result, error) {
+		g.Frozen.Config = "stale"
+		_, err := g.Run("status")
+		return nil, fmt.Errorf("git status: %w", err)
+	}
+	_, first := gitOperation(s, t.Context(), s.repo, "test.git", run)
+	_, second := s.mergeOperation(t.Context(), s.repo, "test.merge", run)
+	for _, err := range []error{first, second} {
+		if errorCode(err) != "GIT_CONFIG_CHANGED" {
+			t.Errorf("got %s for %v", errorCode(err), err)
+		}
 	}
 }

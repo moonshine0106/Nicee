@@ -44,9 +44,14 @@ func TestMyGoLiveApprovalRechecksPendingAfterNativeConsent(t *testing.T) {
 	})
 	c.repo, c.live.handle = `D:\approval-fixture`, "w_test"
 	c.live.missions = map[string]struct{}{missionID: {}}
-	req := object{"mission_id": missionID, "mission_handle": missionID, "approval_handle": original,
-		"owner_generation": float64(1), "operation_summary_sha256": strings.ToUpper(hash), "decision": "approve",
-		"human_confirmed_native_dialog": true, "approved": true, "command": "bogus"}
+	req := desktopRequest(t, "resolveApproval")
+	req["human_confirmed_native_dialog"], req["approved"], req["command"] = true, true, "bogus"
+	req["mission_handle"] = "stale"
+	response, err := c.Call("resolveApproval", object{"args": []any{req}})
+	if err != nil || asObject(response)["approved"] != false || asObject(response)["ok"] != false || mutations != 0 {
+		t.Fatal("stale approval did not fail closed", response, err)
+	}
+	req["mission_handle"] = missionID
 	if got := c.resolveLiveApproval(req); got["error"].(*bridgeError).Code != "NATIVE_CONFIRMATION_REQUIRED" {
 		t.Fatalf("renderer flag bypassed native guard: %v", got)
 	}

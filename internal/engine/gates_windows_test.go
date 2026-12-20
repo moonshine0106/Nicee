@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"nice.studio/mygo/internal/approval"
 )
 
 func TestGateToolIsolation(t *testing.T) {
@@ -35,7 +37,32 @@ func TestGateBrowserRequiredForCustomChecks(t *testing.T) {
 			t.Fatal(row.files)
 		}
 	}
-	if !needsBrowser([]Obj{{"argv": []string{"nice:check-web"}}}, Obj{"files_changed_json": `["a.js"]`}) {
+	if !needsBrowser([]approval.Gate{approval.NewGate(0, "gate_0", []string{"nice:check-web"})}, Obj{"files_changed_json": `["a.js"]`}) {
 		t.Fatal("explicit web check required")
+	}
+}
+
+func TestGateRecordCompatibility(t *testing.T) {
+	const args = `["go","test","<&>中文"]`
+	expected := digest(`[{"gate_index":0,"gate_name":"gate_0","argv":` + args + `}]`)
+	legacy := Obj{"gate_index": 0, "gate_name": "gate_0", "argv": []string{"go", "test", "<&>中文"}, "argv_json": args, "argv_sha256": digest(args)}
+	gates, hash, err := normalizeGates([]any{legacy})
+	if err != nil || hash != expected || jsonText(gates) != jsonText([]Obj{legacy}) {
+		t.Fatal(hash, err)
+	}
+	if parsed, ok := approval.ParseGates(jsonText(gates), hash); !ok || len(parsed) != 1 || parsed[0].JSON != args {
+		t.Fatal(parsed)
+	}
+	for k, v := range (Obj{"extra": true, "argv_json": "[]", "argv_sha256": "", "gate_index": 1, "argv": []any{"go", nil}}) {
+		old := legacy[k]
+		legacy[k] = v
+		if _, ok := approval.ParseGates(jsonText([]Obj{legacy}), hash); ok {
+			t.Fatalf("accepted modified %s", k)
+		}
+		if old == nil {
+			delete(legacy, k)
+		} else {
+			legacy[k] = old
+		}
 	}
 }

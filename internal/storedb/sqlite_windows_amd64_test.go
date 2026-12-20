@@ -72,6 +72,27 @@ func TestValues(t *testing.T) {
 	}
 }
 
+func TestEach(t *testing.T) {
+	db := testDB(t, ":memory:")
+	wantCode(t, db.Each("PRAGMA query_only=ON", nil), sqliteUsage)
+	if execute(t, db, "PRAGMA query_only").Rows[0][0] != int64(0) {
+		t.Fatal("nil visitor changed connection state")
+	}
+	stop := errors.New("stop")
+	var rows []any
+	err := db.Each("SELECT ? UNION ALL SELECT 2 UNION ALL SELECT 3", func(row []any) error {
+		rows = append(rows, row[0])
+		if len(rows) == 2 {
+			return stop
+		}
+		return nil
+	}, 1)
+	if !errors.Is(err, stop) || !reflect.DeepEqual(rows, []any{int64(1), int64(2)}) {
+		t.Fatal(rows, err)
+	}
+	execute(t, db, "SELECT 1")
+}
+
 func TestStatements(t *testing.T) {
 	db := testDB(t, ":memory:")
 	execute(t, db, "CREATE TABLE data(id INTEGER PRIMARY KEY, v TEXT UNIQUE)")
@@ -83,6 +104,9 @@ func TestStatements(t *testing.T) {
 		{"-- only comment", nil, 21},
 		{"/* initial */ PRAGMA query_only=ON; SELECT 1", nil, 21},
 		{"PRAGMA query_only=ON", []any{1}, 25},
+		{"EXPLAIN PRAGMA query_only=ON; SELECT 1", nil, 21},
+		{"/* before */ explain/**/query -- note\n plan PrAgMa query_only=ON; SELECT 1", nil, 21},
+		{"EXPLAIN PRAGMA query_only=ON", []any{1}, 25},
 		{"INSERT INTO data VALUES(1,'x'); /*tail*/ DELETE FROM data", nil, 21},
 		{"INSERT INTO data VALUES(1,'x')\x00; SELECT 1", nil, 21},
 		{"INSERT INTO data VALUES(1,?)", nil, 25},
@@ -100,28 +124,28 @@ func TestStatements(t *testing.T) {
 	if execute(t, db, "PRAGMA query_only").Rows[0][0] != int64(0) {
 		t.Fatal("rejected PRAGMA changed connection state")
 	}
+	execute(t, db, "EXPLAIN QUERY PLAN SELECT ? FROM data", 1)
+	execute(t, db, "EXPLAIN PRAGMA table_info('table;name')")
 	execute(t, db, "PRAGMA table_info('table;name'); -- tail")
 	if len(execute(t, db, "SELECT * FROM data").Rows) != 0 {
 		t.Fatal("rejected statement was executed")
 	}
-	var traced []string
-	db.SetTrace(func(sql string) { traced = append(traced, sql) })
 	const insert = "/* comment */ -- header\n INSERT INTO data VALUES(?,?); -- tail"
 	const id = int64(9007199254740993)
 	r := execute(t, db, insert, id, "secret;")
-	db.SetTrace(nil)
-	if r.RowCount != 1 || r.LastRowID != id || !reflect.DeepEqual(traced, []string{insert}) {
-		t.Fatalf("counters or trace: %+v %v", r, traced)
+	if r.RowCount != 1 || execute(t, db, "SELECT id FROM data").Rows[0][0] != id {
+		t.Fatalf("insert failed: %+v", r)
 	}
 	for sql, n := range map[string]int64{
 		"SELECT ';' AS a; /* ; */":           -1,
 		"PRAGMA user_version":                -1,
+		"EXPLAIN DELETE FROM data":           -1,
 		"CREATE TABLE more(x)":               -1,
 		"UPDATE data SET v='new' WHERE id=0": 0,
 		"DELETE FROM data WHERE id>0":        1,
 	} {
 		r = execute(t, db, sql)
-		if r.RowCount != n || r.LastRowID != id {
+		if r.RowCount != n {
 			t.Fatalf("%s: %+v", sql, r)
 		}
 	}
@@ -177,26 +201,13 @@ func TestNoAdditionalFiles(t *testing.T) {
 	execute(t, db, "INSERT INTO data VALUES(1)")
 }
 
-func TestBackupAndReadOnly(t *testing.T) {
+func TestReadOnly(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "原库.db")
-	tmp := filepath.Join(dir, "快照 %23#测试.tmp")
-	db := testDB(t, path)
-	execute(t, db, "PRAGMA journal_mode=WAL")
-	execute(t, db, "PRAGMA wal_autocheckpoint=0")
+	archive := filepath.Join(dir, "归档 %23#测试.db")
+	db := testDB(t, archive)
 	execute(t, db, "CREATE TABLE data(x)")
 	execute(t, db, "INSERT INTO data VALUES(42)")
-	execute(t, db, "PRAGMA locking_mode=EXCLUSIVE")
-	execute(t, db, "BEGIN EXCLUSIVE")
-	wantCode(t, db.Backup(tmp), 5)
-	execute(t, db, "COMMIT")
-	if err := db.Backup(tmp); err != nil {
-		t.Fatal(err)
-	}
-	execute(t, db, "DELETE FROM data")
-	wantCode(t, db.Backup(tmp), 14)
-	archive := filepath.Join(dir, "归档 %23#测试.db")
-	if err := os.Rename(tmp, archive); err != nil {
+	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
 	for _, immutable := range []bool{true, false} {
@@ -229,6 +240,66 @@ func TestBackupAndReadOnly(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_, err := OpenReadOnly(tmp, 0, true)
+	_, err := OpenReadOnly(filepath.Join(dir, "missing.db"), 0, true)
 	wantCode(t, err, 14)
+}
+
+func TestRecoveryAndNestedTx(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.db")
+	if db, err := OpenExisting(missing, 100); err == nil {
+		db.Close()
+		t.Fatal("recreated database")
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	db := testDB(t, ":memory:")
+	execute(t, db, "CREATE TABLE counts(n INTEGER)")
+	if err := db.Tx(func(db *DB) error {
+		if _, err := db.Execute("INSERT INTO counts VALUES(1)"); err != nil {
+			return err
+		}
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("missing panic")
+				}
+			}()
+			db.Tx(func(db *DB) error {
+				execute(t, db, "INSERT INTO counts VALUES(2)")
+				panic("interrupted")
+			})
+		}()
+		if !db.InTransaction() {
+			t.Fatal("outer transaction lost")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows := execute(t, db, "SELECT n FROM counts").Maps()
+	if len(rows) != 1 || rows[0]["n"] != int64(1) || db.InTransaction() {
+		t.Fatal(rows)
+	}
+}
+
+func TestReadTxRequiresSelectAndReleasesSession(t *testing.T) {
+	db := testDB(t, filepath.Join(t.TempDir(), "view.db"))
+	execute(t, db, "CREATE TABLE example(n INTEGER)")
+	stop := errors.New("interrupt read")
+	err := db.ReadTx(func(q Reader) error {
+		for _, sql := range []string{"UPDATE example SET n=1", "BEGIN", "PRAGMA query_only=OFF", "SELECT 1; DELETE FROM example"} {
+			if _, err := q.Query(sql); err == nil {
+				t.Errorf("allowed %s", sql)
+			}
+		}
+		if _, err := q.Query("SELECT n FROM example"); err != nil {
+			return err
+		}
+		return stop
+	})
+	if !errors.Is(err, stop) || db.InTransaction() {
+		t.Fatalf("read leaked: %v", err)
+	}
+	execute(t, db, "INSERT INTO example VALUES (1)")
 }

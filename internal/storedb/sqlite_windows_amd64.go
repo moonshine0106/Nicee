@@ -4,6 +4,7 @@ package storedb
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/url"
@@ -41,27 +42,34 @@ type Error struct {
 
 func (e *Error) Error() string { return e.Message }
 
+func IsTooLarge(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Code == sqliteBig
+}
+
 type Result struct {
-	Columns   []string `json:"columns"`
-	Rows      [][]any  `json:"rows"`
-	RowCount  int64    `json:"rowcount"`
-	LastRowID int64    `json:"lastrowid"`
+	Columns  []string `json:"columns"`
+	Rows     [][]any  `json:"rows"`
+	RowCount int64    `json:"rowcount"`
+}
+
+func (r Result) Maps() []map[string]any {
+	rows := make([]map[string]any, len(r.Rows))
+	for i, values := range r.Rows {
+		row := make(map[string]any, len(r.Columns))
+		for j, k := range r.Columns {
+			row[k] = values[j]
+		}
+		rows[i] = row
+	}
+	return rows
 }
 
 // Operations are serialized, including reading connection-local counters.
 // A caller issuing multiple statements in a transaction owns that session.
 type DB struct {
-	mu    sync.Mutex
-	h     uintptr
-	trace func(string)
-}
-
-// SetTrace observes unexpanded SQL. The callback runs under the connection
-// lock and must not call back into this DB.
-func (d *DB) SetTrace(fn func(string)) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.trace = fn
+	mu sync.Mutex
+	h  uintptr
 }
 
 func libraryPath() (string, error) {
@@ -95,7 +103,7 @@ var loadSQLite = sync.OnceValue(func() error {
 		prepare_v2 step finalize bind_parameter_count bind_parameter_name bind_null bind_int64
 		bind_double bind_text bind_blob column_count column_name column_type
 		column_int64 column_double column_text column_blob column_bytes
-		changes last_insert_rowid backup_init backup_step backup_finish errcode
+		changes errcode
 	`) {
 		p, err := dll.FindProc("sqlite3_" + name)
 		if err != nil {
@@ -143,6 +151,11 @@ func (d *DB) failure(rc uintptr) error {
 
 func Open(path string, timeoutMS int) (*DB, error) {
 	return open(path, timeoutMS, 2|4, maxValue) // READWRITE | CREATE
+}
+
+// OpenExisting is for recovery writes. Never recreate a missing database.
+func OpenExisting(path string, timeoutMS int) (*DB, error) {
+	return open(path, timeoutMS, 2, maxValue)
 }
 
 // OpenReadOnly never creates the database. An immutable connection is only
@@ -207,7 +220,6 @@ func (d *DB) Close() error {
 			return d.failure(rc)
 		}
 		d.h = 0
-		d.trace = nil
 	}
 	return nil
 }
@@ -221,6 +233,58 @@ func (d *DB) InTransaction() bool {
 func (d *DB) inTransaction() bool {
 	auto, _, _ := sqlite["get_autocommit"].Call(d.h)
 	return auto == 0
+}
+
+// Tx requires exclusive ownership of this session for the entire callback.
+// Nested writes roll back to their savepoint without closing the outer transaction.
+func (d *DB) Tx(fn func(*DB) error) error {
+	return d.transaction("BEGIN IMMEDIATE", fn)
+}
+
+// Reader exposes only single SELECT statements inside a deferred transaction.
+// The caller owns the session for the callback, just as for Tx.
+type Reader struct{ db *DB }
+
+func (r Reader) Query(sql string, args ...any) (Result, error) {
+	if word, _ := sqlWord(sql); word != "SELECT" {
+		return Result{}, &Error{sqliteUsage, "snapshot requires a SELECT"}
+	}
+	return r.db.Execute(sql, args...)
+}
+
+func (d *DB) ReadTx(fn func(Reader) error) error {
+	return d.transaction("BEGIN", func(db *DB) error { return fn(Reader{db}) })
+}
+
+func (d *DB) transaction(begin string, fn func(*DB) error) (err error) {
+	commit, undo := "COMMIT", "ROLLBACK"
+	nested := d.InTransaction()
+	if nested {
+		begin, commit, undo = "SAVEPOINT nice_tx", "RELEASE nice_tx", "ROLLBACK TO nice_tx"
+	}
+	if _, err = d.Execute(begin); err != nil {
+		return err
+	}
+	done := false
+	defer func() {
+		if done || !d.InTransaction() {
+			return
+		}
+		if _, e := d.Execute(undo); e != nil {
+			err = errors.Join(err, e)
+			return
+		}
+		if nested {
+			if _, e := d.Execute(commit); e != nil {
+				err = errors.Join(err, e)
+			}
+		}
+	}()
+	if err = fn(d); err == nil {
+		_, err = d.Execute(commit)
+		done = err == nil
+	}
+	return err
 }
 
 func (d *DB) bind(stmt, index uintptr, v any) error {
@@ -368,15 +432,19 @@ func validPragma(s string) bool {
 	}
 }
 
-// Match sqlite3.Cursor.rowcount. sqlite3_changes alone would report a stale
-// value after SELECT, DDL, PRAGMA or transaction control.
-func isDML(sql string) bool {
+func sqlWord(sql string) (string, string) {
 	s := skipComments(sql)
 	i := 0
 	for i < len(s) && (s[i] >= 'A' && s[i] <= 'Z' || s[i] >= 'a' && s[i] <= 'z') {
 		i++
 	}
-	switch strings.ToUpper(s[:i]) {
+	return strings.ToUpper(s[:i]), s[i:]
+}
+
+// Match sqlite3.Cursor.rowcount. Only direct DML reports changes. For WITH,
+// EXPLAIN and non-DML, leave RowCount at -1 instead of reporting stale changes.
+func isDML(keyword string) bool {
+	switch keyword {
 	case "INSERT", "UPDATE", "DELETE", "REPLACE":
 		return true
 	}
@@ -388,13 +456,23 @@ func isDML(sql string) bool {
 type Named map[string]any
 
 func (d *DB) Execute(sql string, args ...any) (Result, error) {
+	return d.execute(sql, nil, args...)
+}
+
+// Each streams long reports. The visitor runs under the connection lock.
+func (d *DB) Each(sql string, visit func([]any) error, args ...any) error {
+	if visit == nil {
+		return &Error{sqliteUsage, "missing SQLite row visitor"}
+	}
+	_, err := d.execute(sql, visit, args...)
+	return err
+}
+
+func (d *DB) execute(sql string, visit func([]any) error, args ...any) (Result, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.h == 0 {
 		return Result{}, &Error{sqliteUsage, "database is closed"}
-	}
-	if d.trace != nil {
-		d.trace(sql)
 	}
 	if len(sql) > maxSQL {
 		return Result{}, &Error{sqliteBig, "SQL statement too large"}
@@ -403,12 +481,22 @@ func (d *DB) Execute(sql string, args ...any) (Result, error) {
 	if err != nil || !utf8.ValidString(sql) {
 		return Result{}, &Error{sqliteUsage, "invalid SQL text"}
 	}
-	first := skipComments(sql)
-	if strings.HasPrefix(first, ";") {
+	first, rest := sqlWord(sql)
+	if first == "" && strings.HasPrefix(rest, ";") {
 		return Result{}, &Error{sqliteUsage, "expected one SQL statement"}
 	}
-	if len(first) >= 6 && strings.EqualFold(first[:6], "PRAGMA") {
-		if !validPragma(first[6:]) {
+	command := first
+	if command == "EXPLAIN" {
+		command, rest = sqlWord(rest)
+		if command == "QUERY" {
+			command, rest = sqlWord(rest)
+			if command == "PLAN" {
+				command, rest = sqlWord(rest)
+			}
+		}
+	}
+	if command == "PRAGMA" {
+		if !validPragma(rest) {
 			return Result{}, &Error{sqliteUsage, "expected one SQL statement"}
 		}
 		if len(args) != 0 {
@@ -484,17 +572,23 @@ func (d *DB) Execute(sql string, args ...any) (Result, error) {
 				return Result{}, err
 			}
 		}
-		res.Rows = append(res.Rows, row)
+		if visit == nil {
+			res.Rows = append(res.Rows, row)
+		} else {
+			if err = visit(row); err != nil {
+				return Result{}, err
+			}
+			remaining = maxResult
+		}
 		rc, _, _ = sqlite["step"].Call(stmt)
 	}
 	if rc != sqliteDone {
 		return Result{}, d.failure(rc)
 	}
-	if isDML(sql) {
+	if isDML(first) {
 		n, _, _ := sqlite["changes"].Call(d.h)
 		res.RowCount = int64(int32(n))
 	}
-	id, _, _ := sqlite["last_insert_rowid"].Call(d.h)
-	res.LastRowID = int64(id)
+
 	return res, nil
 }

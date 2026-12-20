@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -22,10 +23,7 @@ func policyDTO(p Obj, branch string) Obj {
 	if p == nil {
 		return nil
 	}
-	row := Obj{}
-	for k, v := range p {
-		row[k] = v
-	}
+	row := maps.Clone(p)
 	viewArrays(row, "allowed_write_globs", "allowed_command_prefixes", "frozen_gate_commands")
 	viewBools(row, "signed_by_human", "allow_network", "auto_merge_local")
 	reason := "OK"
@@ -64,36 +62,41 @@ func (s *Server) activePolicy() (Obj, error) {
 	if err != nil {
 		return nil, err
 	}
-	policy := policyDTO(row, s.branch)
-	if policy["currently_valid"] != true {
+	if policyDTO(row, s.branch)["currently_valid"] != true {
 		return nil, nil
 	}
-	return policy, nil
+	// Keep the raw, verified columns for scope checks. The UI copy omits JSON fields.
+	return row, nil
 }
 
 func (s *Server) verifyPolicy(mid string) error {
+	_, err := s.verifiedPolicy(mid)
+	return err
+}
+
+func (s *Server) verifiedPolicy(mid string) (Obj, error) {
 	run, err := s.one(`SELECT w.snapshot_json,w.gate_commands_sha256,w.gate_commands_json,m.target_branch,m.repo_root,m.repo_common_dir
  FROM workflow_runs w JOIN missions m USING(mission_id) WHERE w.mission_id=?`, mid)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	snap := decode(str(run["snapshot_json"]))
 	if snap == nil || !viewSame(str(run["repo_root"]), s.repo) || !viewSame(str(run["repo_common_dir"]), s.common) {
-		return fail("INVALID_WORKFLOW_SNAPSHOT", "无法核对任务所属项目。")
+		return nil, fail("INVALID_WORKFLOW_SNAPSHOT", "无法核对任务所属项目。")
 	}
 	if str(snap["project_policy_id"]) == "" && str(snap["project_policy_version_sha256"]) == "" && snap["project_policy_auto_merge_local"] != true {
-		return nil
+		return nil, nil
 	}
 	policy, err := s.activePolicy()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if policy == nil || policy["policy_id"] != snap["project_policy_id"] || policy["policy_version_sha256"] != snap["project_policy_version_sha256"] ||
 		run["target_branch"] != s.branch || policy["frozen_gate_commands_sha256"] != run["gate_commands_sha256"] || snap["project_policy_auto_merge_local"] == true ||
 		!approval.ValidGates(str(run["gate_commands_json"]), str(run["gate_commands_sha256"])) {
-		return fail("PROJECT_POLICY_INACTIVE", "任务授权已过期、被撤销或与当前验收设置不一致。")
+		return nil, fail("PROJECT_POLICY_INACTIVE", "任务授权已过期、被撤销或与当前验收设置不一致。")
 	}
-	return nil
+	return policy, nil
 }
 
 func (s *Server) projectPolicy(ctx context.Context, method string, p Obj) (Obj, error) {
@@ -126,7 +129,7 @@ func (s *Server) projectPolicy(ctx context.Context, method string, p Obj) (Obj, 
 				return e
 			}
 			revoked = true
-			return revokePolicyEffects(db, key, reason, at)
+			return approvaldb.RevokePolicy(db, key, reason, at)
 		})
 		if err != nil {
 			return nil, err
@@ -151,18 +154,26 @@ func (s *Server) projectPolicy(ctx context.Context, method string, p Obj) (Obj, 
 		if err != nil {
 			return nil, err
 		}
+		view := policyDTO(row, s.branch)
+		if view["currently_valid"] != true {
+			return nil, fail("INVALID_PROJECT_POLICY", "项目授权条款、路径或有效期无效。")
+		}
 		begin := time.Now()
-		if !policyConsent(s.repo, policyDTO(row, s.branch)) {
+		if !policyConsent(s.repo, view) {
 			return nil, fail("NATIVE_CONFIRMATION_REQUIRED", "未确认项目授权。")
 		}
 		after, err := s.policyBranch(ctx)
-		if err != nil || before != after || ctx.Err() != nil || time.Since(begin) > 6*time.Minute || policyDTO(row, s.branch)["currently_valid"] != true {
+		if err != nil || before != after || ctx.Err() != nil || time.Since(begin) > 6*time.Minute {
 			return nil, fail("POLICY_CONFIRMATION_STALE", "签署期间项目或授权条件已变化。")
 		}
 		if err = s.savePolicy(row); err != nil {
 			return nil, err
 		}
-		return Obj{"policy": policyDTO(row, s.branch)}, nil
+		// The terms are local and immutable. Expiry can still pass during commit.
+		if expires, _ := time.Parse(time.RFC3339Nano, str(row["expires_at"])); !time.Now().Before(expires) {
+			view["currently_valid"], view["validity_reason"] = false, "POLICY_EXPIRED"
+		}
+		return Obj{"policy": view}, nil
 	}
 	return nil, fail("UNKNOWN_METHOD", method)
 }
@@ -174,25 +185,22 @@ func (s *Server) policyBranch(ctx context.Context) (string, error) {
 	}
 	return s.git(ctx, s.repo, "rev-parse", "--verify", "HEAD^{commit}")
 }
-func revokePolicyEffects(db *storedb.DB, key, reason, at string) error {
-	_, err := approvaldb.Handle(db, "approval.revoke_policy", []byte(jsonText(Obj{"policy_id": key, "reason": reason, "now": at})))
-	return err
-}
 func (s *Server) savePolicy(row Obj) error {
 	return s.tx(func(db *storedb.DB) error {
-		if policyDTO(row, s.branch)["currently_valid"] != true || row["repo_common_dir_sha256"] != digest(s.common) {
+		repoHash := digest(s.common)
+		if policyDTO(row, s.branch)["currently_valid"] != true || row["repo_common_dir_sha256"] != repoHash {
 			return fail("POLICY_CONFIRMATION_STALE", "授权条款已失效。")
 		}
 		at := now()
-		old, err := db.Execute("SELECT policy_id FROM project_policies WHERE repo_common_dir_sha256=? AND revoked_at IS NULL", digest(s.common))
+		old, err := db.Execute("SELECT policy_id FROM project_policies WHERE repo_common_dir_sha256=? AND revoked_at IS NULL", repoHash)
 		if err != nil {
 			return err
 		}
-		if _, err = db.Execute("UPDATE project_policies SET revoked_at=?,revoke_reason='SUPERSEDED_BY_NEW_POLICY' WHERE repo_common_dir_sha256=? AND revoked_at IS NULL", at, digest(s.common)); err != nil {
+		if _, err = db.Execute("UPDATE project_policies SET revoked_at=?,revoke_reason='SUPERSEDED_BY_NEW_POLICY' WHERE repo_common_dir_sha256=? AND revoked_at IS NULL", at, repoHash); err != nil {
 			return err
 		}
 		for _, prev := range old.Rows {
-			if err = revokePolicyEffects(db, str(prev[0]), "SUPERSEDED_BY_NEW_POLICY", at); err != nil {
+			if err = approvaldb.RevokePolicy(db, str(prev[0]), "SUPERSEDED_BY_NEW_POLICY", at); err != nil {
 				return err
 			}
 		}
@@ -274,9 +282,6 @@ func (s *Server) policyTerms(p Obj) (Obj, error) {
 	if err != nil {
 		return nil, err
 	}
-	if gates == nil {
-		gates = []any{}
-	}
 	row := Obj{"policy_id": id("pol_"), "repo_common_dir_sha256": digest(s.common), "target_branch": s.branch,
 		"allowed_write_globs_json": approval.CanonicalJSON(globs), "allowed_command_prefixes_json": approval.CanonicalJSON(prefixes),
 		"frozen_gate_commands_json": approval.CanonicalJSON(gates), "frozen_gate_commands_sha256": sha,
@@ -293,9 +298,6 @@ func (s *Server) policyTerms(p Obj) (Obj, error) {
 		row[k] = n
 	}
 	row["policy_version_sha256"] = approval.PolicyVersion(row)
-	if policyDTO(row, s.branch)["currently_valid"] != true {
-		return nil, invalid
-	}
 	return row, nil
 }
 

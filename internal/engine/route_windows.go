@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"nice.studio/mygo/internal/modelpolicy"
 	"nice.studio/mygo/internal/providers"
 )
 
@@ -19,7 +20,6 @@ type flowGraph struct {
 }
 
 var flowID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
-var flowModelID = regexp.MustCompile(`^[A-Za-z0-9._:/-]{1,128}$`)
 
 func flowWrite(n Obj) bool { return n["kind"] == "execute" && n["execution_mode"] == "modify_code" }
 func flowContains(hay string, words ...string) bool {
@@ -68,7 +68,7 @@ func parseFlowGraph(graph Obj, write, mock bool) (*flowGraph, error) {
 		if !flowID.MatchString(k) || g.specs[k] != nil || strings.TrimSpace(str(n["title"])) == "" || utf8.RuneCountInString(str(n["instructions"])) > 2000 {
 			return bad("节点标识、标题或指令无效。")
 		}
-		if !flowModelID.MatchString(str(m["native_model"])) || str(m["provider"]) == "" || (!mock && !allowedModel(m)) {
+		if !modelpolicy.WorkflowID(str(m["native_model"])) || str(m["provider"]) == "" || (!mock && !allowedModel(m)) {
 			return nil, fail("LIVE_MODEL_REQUIRED", "节点使用了未启用的模型。")
 		}
 		if x, ok := n["pause_after_complete"]; ok {
@@ -173,7 +173,7 @@ func (s *Server) flowModels(ctx context.Context) ([]Obj, error) {
 	for _, v := range arr(discovery["models_catalog"]) {
 		m := obj(v)
 		provider := str(m["provider"])
-		if m["available"] != true || !allowedModel(m) || seen[provider] {
+		if m["available"] != true || !allowedModel(m) || !modelpolicy.WorkflowID(str(m["native_model"])) || seen[provider] {
 			continue
 		}
 		seen[provider] = true

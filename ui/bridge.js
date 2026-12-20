@@ -10,6 +10,7 @@
   const openKodoModel = "openkodo/deepseek-v4.1-flash-1214";
   const workflowEventTypes = new Set([
     "mission_events_batch",
+    "speech_available",
     "mission_state_changed",
     "approval_requested",
     "workflow_worker_status",
@@ -166,9 +167,6 @@
         return false;
       }
     },
-    windowMinimize: async () => { await call("windowMinimize", []); },
-    windowToggleMaximize: async () => { await call("windowToggleMaximize", []); },
-    windowClose: async () => { await call("windowClose", []); },
     selectWorkspaceDialog: async (mode = "open") => {
       const result = await call("selectWorkspaceDialog", [mode]);
       if (result?.workspace) {

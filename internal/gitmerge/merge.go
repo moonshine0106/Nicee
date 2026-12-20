@@ -3,7 +3,6 @@
 package gitmerge
 
 import (
-	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
@@ -11,100 +10,34 @@ import (
 	"nice.studio/mygo/internal/gitexec"
 )
 
-type request struct {
-	Target    string `json:"target_branch"`
-	Candidate string `json:"candidate_branch"`
-	Old       string `json:"expected_target_sha"`
-	Head      string `json:"expected_head_sha"`
-	OID       string `json:"merge_commit_sha"`
-	Approval  string `json:"approval_id"`
-	Receipt   string `json:"receipt_id"`
-	Author    string `json:"author_name"`
-	Email     string `json:"author_email"`
-	Limit     int    `json:"max_commits"`
-	Fast      bool   `json:"fail_fast"`
-	Managed   bool   `json:"managed"`
-	Stage     string `json:"stage"`
+type Request struct {
+	Target    string
+	Candidate string
+	Old       string
+	Head      string
+	OID       string
+	Approval  string
+	Receipt   string
+	Author    string
+	Email     string
 }
 
-type reply = map[string]any
+type Result struct {
+	Rejected, OID, Status, Error         string
+	Committed, Changed, Rebased, Aborted bool
+}
 
-func reject(format string, args ...any) reply {
-	return reply{"rejected": fmt.Sprintf(format, args...)}
+func reject(format string, args ...any) *Result {
+	return &Result{Rejected: fmt.Sprintf(format, args...)}
 }
 
 var oidPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
 
-func (r request) valid(op string) bool {
-	if !oidPattern.MatchString(r.Old) {
-		return false
-	}
-	if op == "merge.clean" {
-		return true
-	}
-	if op == "merge.replay_trees" || op == "merge.rebase" {
-		return oidPattern.MatchString(r.Head)
-	}
-	if r.Target == "" || strings.ContainsAny(r.Target+r.Candidate+r.Approval+r.Receipt, "\x00\r\n") {
-		return false
-	}
-	switch op {
-	case "merge.precompute", "merge.update":
-		return r.Candidate != "" && r.Candidate != r.Target && oidPattern.MatchString(r.Head) &&
-			(op == "merge.precompute" || oidPattern.MatchString(r.OID))
-	case "merge.find":
-		return oidPattern.MatchString(r.Head) && r.Limit >= 0
-	case "merge.sync":
-		return oidPattern.MatchString(r.OID)
-	case "merge.probe":
-		return r.OID == "" || oidPattern.MatchString(r.OID)
-	}
-	return false
+func (r Request) validTarget() bool {
+	return oidPattern.MatchString(r.Old) && r.Target != "" && !strings.ContainsAny(r.Target+r.Candidate+r.Approval+r.Receipt, "\x00\r\n")
 }
-
-func Handle(g *gitexec.Runner, op string, raw json.RawMessage) (any, error) {
-	var r request
-	if err := json.Unmarshal(raw, &r); err != nil {
-		return nil, err
-	}
-	if !r.valid(op) {
-		return reject("Invalid Git merge arguments for %s", op), nil
-	}
-	if g.Frozen == nil && (op == "merge.precompute" || op == "merge.update" ||
-		op == "merge.rebase" || (op == "merge.sync" && r.Stage != "inspect")) {
-		return reject("Missing verified Git context for %s", op), nil
-	}
-	switch op {
-	case "merge.precompute":
-		return r.precompute(g)
-	case "merge.update":
-		return r.update(g)
-	case "merge.find":
-		return r.find(g)
-	case "merge.probe":
-		return r.probe(g)
-	case "merge.clean":
-		reasons, err := clean(g, r.Old, r.Fast)
-		return reply{"reasons": reasons}, err
-	case "merge.sync":
-		return r.sync(g)
-	case "merge.replay_trees":
-		result, err := g.Run("rev-list", r.Old+".."+r.Head)
-		if err != nil {
-			return nil, err
-		}
-		if result.Code != 0 {
-			return reject("git rev-list failed: %s", detail(result)), nil
-		}
-		trees := strings.Fields(string(result.Stdout))
-		if len(trees) == 0 {
-			trees = []string{r.Head}
-		}
-		return reply{"trees": trees}, nil
-	case "merge.rebase":
-		return r.rebase(g)
-	}
-	return nil, fmt.Errorf("unknown operation %q", op)
+func (r Request) validMerge() bool {
+	return r.validTarget() && r.Candidate != "" && r.Candidate != r.Target && oidPattern.MatchString(r.Head)
 }
 
 func detail(res gitexec.Result) string {
@@ -115,14 +48,17 @@ func detail(res gitexec.Result) string {
 	return s
 }
 
-func (r request) identity() map[string]string {
+func (r Request) identity() map[string]string {
 	return map[string]string{
 		"GIT_AUTHOR_NAME": r.Author, "GIT_AUTHOR_EMAIL": r.Email,
 		"GIT_COMMITTER_NAME": r.Author, "GIT_COMMITTER_EMAIL": r.Email,
 	}
 }
 
-func (r request) precompute(g *gitexec.Runner) (reply, error) {
+func (r Request) Precompute(g *gitexec.Runner) (*Result, error) {
+	if g.Frozen == nil || !r.validMerge() {
+		return reject("Missing verified Git context or invalid arguments for merge.precompute"), nil
+	}
 	tree, err := g.Run("merge-tree", "--write-tree", r.Old, r.Head)
 	if err != nil {
 		return nil, err
@@ -152,12 +88,15 @@ func (r request) precompute(g *gitexec.Runner) (reply, error) {
 	if commit.Code != 0 || !oidPattern.MatchString(merge) {
 		return reject("git commit-tree failed: %s", detail(commit)), nil
 	}
-	return reply{"oid": merge}, nil
+	return &Result{OID: merge}, nil
 }
 
 // NUL framing keeps each ref and object name in its own field. Never infer
 // successful commit from an absent response, or retry a lost transaction.
-func (r request) update(g *gitexec.Runner) (reply, error) {
+func (r Request) Update(g *gitexec.Runner) (*Result, error) {
+	if g.Frozen == nil || !r.validMerge() || !oidPattern.MatchString(r.OID) {
+		return reject("Missing verified Git context or invalid arguments for merge.update"), nil
+	}
 	tx := strings.Join([]string{
 		"start", "verify refs/heads/" + r.Candidate, r.Head,
 		"update refs/heads/" + r.Target, r.OID, r.Old, "prepare", "commit", "",
@@ -174,39 +113,13 @@ func (r request) update(g *gitexec.Runner) (reply, error) {
 		}
 		return reject("Atomic dual-SHA ref update rejected (external concurrent ref movement detected): %s", detail(result)), nil
 	}
-	return reply{"committed": true}, nil
+	return &Result{Committed: true}, nil
 }
 
-func (r request) find(g *gitexec.Runner) (reply, error) {
-	missing := reply{"oid": nil}
-	if r.Approval == "" {
-		return missing, nil
+func (r Request) Rebase(g *gitexec.Runner) (*Result, error) {
+	if g.Frozen == nil || !oidPattern.MatchString(r.Old) || !oidPattern.MatchString(r.Head) {
+		return reject("Missing verified Git context or invalid arguments for merge.rebase"), nil
 	}
-	list, err := g.Run("rev-list", "--parents", fmt.Sprintf("-n%d", r.Limit), "refs/heads/"+r.Target)
-	if err != nil || list.Code != 0 {
-		return missing, err
-	}
-	for _, line := range strings.Split(string(list.Stdout), "\n") {
-		parts := strings.Fields(line)
-		if len(parts) != 3 || parts[1] != r.Old || parts[2] != r.Head {
-			continue
-		}
-		msg, err := g.Run("show", "-s", "--format=%B", parts[0])
-		if err != nil {
-			return nil, err
-		}
-		if msg.Code == 0 {
-			for _, line := range strings.Split(string(msg.Stdout), "\n") {
-				if strings.TrimSuffix(line, "\r") == "Nice-Approval-Id: "+r.Approval {
-					return reply{"oid": parts[0]}, nil
-				}
-			}
-		}
-	}
-	return missing, nil
-}
-
-func (r request) rebase(g *gitexec.Runner) (reply, error) {
 	head, err := g.Run("rev-parse", "--verify", "HEAD")
 	if err != nil {
 		return nil, err
@@ -219,11 +132,11 @@ func (r request) rebase(g *gitexec.Runner) (reply, error) {
 		return nil, err
 	}
 	if result.Code == 0 {
-		return reply{"rebased": true}, nil
+		return &Result{Rebased: true}, nil
 	}
 	abort, err := g.Run("rebase", "--abort")
 	if err != nil {
 		return nil, err
 	}
-	return reply{"rebased": false, "aborted": abort.Code == 0, "error": detail(result)}, nil
+	return &Result{Rebased: false, Aborted: abort.Code == 0, Error: detail(result)}, nil
 }

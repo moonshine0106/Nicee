@@ -31,8 +31,15 @@ func TestMyGoForcedRecoveryRequiresNativeConsentAndFreshGeneration(t *testing.T)
 	c.repo = `D:\project`
 	c.live.handle = "w_live"
 	c.live.missions = map[string]struct{}{id: {}}
-	req := object{"mission_handle": id, "owner_generation": generation, "action": "force_takeover", "human_confirmed_native_dialog": true}
-	call := func() object { return c.recoveryAction("recoverMission", []any{req}) }
+	req := desktopRequest(t, "recoverMission")
+	req["human_confirmed_native_dialog"] = true
+	call := func() object {
+		out, err := c.Call("recoverMission", object{"args": []any{req}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return asObject(out)
+	}
 	if got := call(); got["ok"] != false || got["cancelled"] != true {
 		t.Fatalf("renderer consent passed: %v", got)
 	}
@@ -70,6 +77,19 @@ func TestMyGoProtectedRecoveryRejectsCandidateOrBaseMismatch(t *testing.T) {
 			t.Fatalf("%s mismatch accepted", field)
 		}
 		req[field] = original
+	}
+	candidate["status"] = "ready_to_merge"
+	if _, err := recoveryProtectedCandidate(req, detail); err != nil {
+		t.Fatal(err)
+	}
+	var changed object
+	if err := json.Unmarshal([]byte(objectJSON(detail)), &changed); err != nil {
+		t.Fatal(err)
+	}
+	other, _ := recoveryProtectedCandidate(req, changed)
+	other["protected_paths_touched"] = []any{"config/changed"}
+	if sameRecoveryConfirmation("authorizeWorkflowCandidateProtectedPaths", req, detail, changed) {
+		t.Fatal("paths changed during confirmation")
 	}
 	candidate["has_inflight_merge"] = true
 	if _, err := recoveryProtectedCandidate(req, detail); err == nil {

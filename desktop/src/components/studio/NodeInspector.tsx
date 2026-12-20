@@ -11,14 +11,27 @@ import type {
   WorkflowEdgeDto,
   WorkflowGraphDto,
   WorkflowNodeDto,
+  WorkflowValidationIssue,
   WorkflowValidationResult,
 } from "../../shared/types";
-import { firstModelForProvider, modelChoices, providerChoiceLabel } from "../../shared/providerModels";
-import { MODEL_ID_RE, ACTIVE_PROVIDERS } from "../../shared/types";
+import { REASONING_FALLBACK, modelChoices, providerChoiceLabel } from "../../shared/providerModels";
+import { changeProvider, pickModel } from "../../shared/modelCenter";
+import { MAX_REWORK_ROUNDS, upstreamIds } from "../../shared/workflowGraph";
+import { MODEL_ID_RE, MODEL_ID_HINT, ACTIVE_PROVIDERS } from "../../shared/types";
 import { NiceIcon } from "../ui/NiceIcon";
-import { NODE_KIND_ICON, NODE_KIND_LABEL } from "./WorkflowCanvas";
+import { NODE_KIND_ICON, NODE_KIND_LABEL } from "./nodeKinds";
 
-const REASONING_FALLBACK = ["low", "medium", "high", "xhigh"];
+function SegmentedField<T extends string>({ label, value, choices, onChange }: {
+  label: string; value: T; choices: [T, string][]; onChange: (value: T) => void;
+}) {
+  return <>
+    <span className="wf-field-label">{label}</span>
+    <div className="wf-segmented" role="group" aria-label={label}>
+      {choices.map(([id, text]) => <button key={id} type="button" aria-pressed={id === value}
+        className="wf-segmented-btn" onClick={() => onChange(id)}>{text}</button>)}
+    </div>
+  </>;
+}
 
 interface NodeInspectorProps {
   graph: WorkflowGraphDto;
@@ -35,7 +48,7 @@ interface NodeInspectorProps {
   onConnectNodes: (sourceNodeId: string, targetNodeId: string) => void;
   onDeleteEdge: (edgeId: string) => void;
   onSelectNode: (nodeId: string | null) => void;
-  onSelectEdge: (edgeId: string | null) => void;
+  onSelectProblem: (item: WorkflowValidationIssue | WorkflowAdvisory) => void;
 }
 
 export function NodeInspector({
@@ -53,7 +66,7 @@ export function NodeInspector({
   onConnectNodes,
   onDeleteEdge,
   onSelectNode,
-  onSelectEdge,
+  onSelectProblem,
 }: NodeInspectorProps) {
   const baseId = useId();
   const [connectTargetId, setConnectTargetId] = useState("");
@@ -73,6 +86,7 @@ export function NodeInspector({
       Boolean(selectedNode.model.is_custom) ||
       (selectedNode.model.native_model !== "" && !matchedEntry);
 
+    const upstream = [...upstreamIds(graph, selectedNode.node_id)];
     const incomingEdges = graph.edges.filter((e) => e.target_node_id === selectedNode.node_id);
     const outgoingEdges = graph.edges.filter((e) => e.source_node_id === selectedNode.node_id);
     const existingTargets = new Set(outgoingEdges.map((e) => e.target_node_id));
@@ -158,17 +172,8 @@ export function NodeInspector({
               onFocus={onCheckModels}
               onChange={(e) => {
                 const provider = e.target.value as ModelProvider;
-                const first = firstModelForProvider(catalog, provider);
                 setCustomInvalid(false);
-                onUpdateNode(selectedNode.node_id, (node) => ({
-                  ...node,
-                  model: {
-                    provider,
-                    native_model: first?.native_model ?? "",
-                    reasoning_level: first?.supported_reasoning_levels[0] ?? "medium",
-                    is_custom: !first,
-                  },
-                }));
+                onUpdateNode(selectedNode.node_id, node => ({ ...node, model: changeProvider(catalog, provider) }));
               }}
             >
               {ACTIVE_PROVIDERS.map(p => <option key={p} value={p}>{providerChoiceLabel(catalog, p)}</option>)}
@@ -217,18 +222,10 @@ export function NodeInspector({
                 }));
                 return;
               }
-              const entry = catalog.find(
-                (item) => item.provider === selectedNode.model.provider && item.native_model === val,
-              );
-              const levels = entry?.supported_reasoning_levels ?? REASONING_FALLBACK;
-              const reasoning = levels.includes(selectedNode.model.reasoning_level)
-                ? selectedNode.model.reasoning_level
-                : levels[0];
+              const entry = providerCatalog.find(item => item.native_model === val);
+              if (!entry?.available) return;
               setCustomInvalid(false);
-              onUpdateNode(selectedNode.node_id, (node) => ({
-                ...node,
-                model: { ...node.model, native_model: val, reasoning_level: reasoning, is_custom: false },
-              }));
+              onUpdateNode(selectedNode.node_id, node => ({ ...node, model: pickModel(entry, node.model) }));
             }}
           >
             {providerCatalog.map((entry) => (
@@ -258,50 +255,26 @@ export function NodeInspector({
                 }}
                 onBlur={() => setCustomInvalid(!MODEL_ID_RE.test(selectedNode.model.native_model))}
               />
-              {customInvalid && <span className="field-error-text">仅允许 1-80 位字母、数字或 . _ : / -</span>}
+              {customInvalid && <span className="field-error-text">{MODEL_ID_HINT}</span>}
             </>
           )}
         </div>
 
         {selectedNode.kind === "execute" && (
           <div className="wf-inspector-field">
-            <span className="wf-field-label">执行方式</span>
-            <div className="wf-segmented" role="group" aria-label="执行方式">
-              {(
-                [
-                  { id: "modify_code", label: "修改代码" },
-                  { id: "answer", label: "回答问题" },
-                ] as Array<{ id: ExecuteNodeMode; label: string }>
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  aria-pressed={(selectedNode.execution_mode ?? "modify_code") === opt.id}
-                  className="wf-segmented-btn"
-                  onClick={() =>
-                    onUpdateNode(selectedNode.node_id, (node) => ({
-                      ...node,
-                      execution_mode: opt.id,
-                      ...(opt.id === "answer"
-                        ? {
-                            candidate_source_policy: undefined,
-                            selected_source_node_ids: undefined,
-                            gate_policy: undefined,
-                          }
-                        : {}),
-                    }))
-                  }
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
+            <SegmentedField<ExecuteNodeMode> label="执行方式" value={selectedNode.execution_mode ?? "modify_code"}
+              choices={[["modify_code", "修改代码"], ["answer", "回答问题"]]}
+              onChange={mode => onUpdateNode(selectedNode.node_id, node => ({
+                ...node, execution_mode: mode, ...(mode === "answer" ? {
+                  candidate_source_policy: undefined, selected_source_node_ids: undefined, gate_policy: undefined,
+                } : {}),
+              }))} />
           </div>
         )}
 
         {selectedNode.kind === "execute" &&
           (selectedNode.execution_mode ?? "modify_code") === "modify_code" &&
-          incomingEdges.length > 0 && (
+          upstream.length > 0 && (
             <div className="wf-inspector-field">
               <label htmlFor={`${baseId}-cand-source`} className="wf-field-label">
                 代码候选来源
@@ -319,7 +292,7 @@ export function NodeInspector({
                       policy === "explicit"
                         ? node.selected_source_node_ids && node.selected_source_node_ids.length > 0
                           ? node.selected_source_node_ids
-                          : [incomingEdges[0].source_node_id]
+                          : [upstream[0]]
                         : undefined,
                   }));
                 }}
@@ -331,11 +304,11 @@ export function NodeInspector({
 
               {selectedNode.candidate_source_policy === "explicit" && (
                 <div className="wf-source-check-list" role="group" aria-label="指定上游候选节点">
-                  {incomingEdges.map((edge) => {
-                    const checked = (selectedNode.selected_source_node_ids ?? []).includes(edge.source_node_id);
-                    const upTitle = nodeById.get(edge.source_node_id)?.title ?? edge.source_node_id;
+                  {upstream.map((sourceId) => {
+                    const checked = (selectedNode.selected_source_node_ids ?? []).includes(sourceId);
+                    const upTitle = nodeById.get(sourceId)?.title ?? sourceId;
                     return (
-                      <label className="wf-source-check-item" key={edge.edge_id}>
+                      <label className="wf-source-check-item" key={sourceId}>
                         <input
                           type="checkbox"
                           checked={checked}
@@ -344,8 +317,8 @@ export function NodeInspector({
                             onUpdateNode(selectedNode.node_id, (node) => {
                               const prev = node.selected_source_node_ids ?? [];
                               const nextIds = nextChecked
-                                ? Array.from(new Set([...prev, edge.source_node_id]))
-                                : prev.filter((id) => id !== edge.source_node_id);
+                                ? Array.from(new Set([...prev, sourceId]))
+                                : prev.filter((id) => id !== sourceId);
                               return { ...node, selected_source_node_ids: nextIds };
                             });
                           }}
@@ -362,30 +335,11 @@ export function NodeInspector({
         {selectedNode.kind === "execute" &&
           (selectedNode.execution_mode ?? "modify_code") === "modify_code" && (
             <div className="wf-inspector-field">
-              <span className="wf-field-label">门禁执行策略</span>
-              <div className="wf-segmented" role="group" aria-label="门禁执行策略">
-                {(
-                  [
-                    { id: "run", label: "立即运行门禁" },
-                    { id: "defer", label: "暂缓门禁" },
-                  ] as Array<{ id: GatePolicy; label: string }>
-                ).map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    aria-pressed={(selectedNode.gate_policy ?? "run") === opt.id}
-                    className="wf-segmented-btn"
-                    onClick={() =>
-                      onUpdateNode(selectedNode.node_id, (node) => ({
-                        ...node,
-                        gate_policy: opt.id === "run" ? undefined : "defer",
-                      }))
-                    }
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
+              <SegmentedField<GatePolicy> label="门禁执行策略" value={selectedNode.gate_policy ?? "run"}
+                choices={[["run", "立即运行门禁"], ["defer", "暂缓门禁"]]}
+                onChange={mode => onUpdateNode(selectedNode.node_id, node => ({
+                  ...node, gate_policy: mode === "run" ? undefined : mode,
+                }))} />
               {selectedNode.gate_policy === "defer" && (
                 <p className="wf-field-hint">
                   本节点提交候选时暂不跑全局门禁，适合前后端并行分支把全量门禁留给下游联调整合节点统一校验；合并前仍强制要求全部门禁通过。
@@ -416,7 +370,7 @@ export function NodeInspector({
               </select>
             </div>
 
-            {incomingEdges.length > 0 && (
+            {upstream.length > 0 && (
               <div className="wf-inspector-field">
                 <label htmlFor={`${baseId}-rework-target`} className="wf-field-label">
                   打回时自动重做
@@ -438,10 +392,10 @@ export function NodeInspector({
                 >
                   <option value="">沿用流程默认设置</option>
                   <option value=":off">关闭自动重做</option>
-                  {incomingEdges.map((edge) => {
-                    const upTitle = nodeById.get(edge.source_node_id)?.title ?? edge.source_node_id;
+                  {upstream.map((sourceId) => {
+                    const upTitle = nodeById.get(sourceId)?.title ?? sourceId;
                     return (
-                      <option key={edge.edge_id} value={edge.source_node_id}>
+                      <option key={sourceId} value={sourceId}>
                         打回重做：{upTitle}
                       </option>
                     );
@@ -464,7 +418,7 @@ export function NodeInspector({
                         }));
                       }}
                     >
-                      {[1, 2, 3, 4, 5].map((n) => (
+                      {Array.from({ length: MAX_REWORK_ROUNDS }, (_, i) => i + 1).map(n => (
                         <option key={n} value={String(n)}>
                           {n} 轮
                         </option>
@@ -593,6 +547,22 @@ export function NodeInspector({
     );
   }
 
+  function problemButton(item: WorkflowValidationIssue | WorkflowAdvisory, idx: number) {
+    const warning = "title" in item;
+    return (
+      <button
+        key={`${item.code}-${idx}`}
+        type="button"
+        className={warning ? "wf-issue-item is-warning" : "wf-issue-item"}
+        title={warning ? item.message : undefined}
+        onClick={() => onSelectProblem(item)}
+      >
+        <NiceIcon icon={AlertTriangle} />
+        <span>{warning ? item.title : item.message}</span>
+      </button>
+    );
+  }
+
   const actionableIssues = validation.issues.filter((i) => i.code !== "EMPTY_GRAPH");
 
   return (
@@ -606,42 +576,8 @@ export function NodeInspector({
 
       {(actionableIssues.length > 0 || advisories.length > 0) && (
         <div className="wf-issue-list">
-          {actionableIssues.map((issue, idx) => (
-            <button
-              key={`${issue.code}-${idx}`}
-              type="button"
-              className="wf-issue-item"
-              onClick={() => {
-                if (issue.edge_ids.length > 0) {
-                  onSelectEdge(issue.edge_ids[0]);
-                  onSelectNode(null);
-                } else if (issue.node_ids.length > 0) {
-                  onSelectNode(issue.node_ids[0]);
-                  onSelectEdge(null);
-                }
-              }}
-            >
-              <NiceIcon icon={AlertTriangle} />
-              <span>{issue.message}</span>
-            </button>
-          ))}
-          {advisories.map((adv, idx) => (
-            <button
-              key={`${adv.code}-${idx}`}
-              type="button"
-              className="wf-issue-item is-warning"
-              title={adv.message}
-              onClick={() => {
-                if (adv.node_ids.length > 0) {
-                  onSelectNode(adv.node_ids[0]);
-                  onSelectEdge(null);
-                }
-              }}
-            >
-              <NiceIcon icon={AlertTriangle} />
-              <span>{adv.title}</span>
-            </button>
-          ))}
+          {actionableIssues.map(problemButton)}
+          {advisories.map(problemButton)}
         </div>
       )}
       <div className="wf-outline">

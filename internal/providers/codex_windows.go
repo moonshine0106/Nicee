@@ -4,6 +4,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"nice.studio/mygo/internal/release"
 )
 
 type codexState struct {
@@ -18,7 +20,7 @@ func (s *session) codex(argv []string) error {
 		return err
 	}
 	defer s.proc.close()
-	init, e := s.call("initialize", Object{"clientInfo": Object{"name": "nice-orchestrator", "version": "0.9.6"}})
+	init, e := s.call("initialize", Object{"clientInfo": Object{"name": "nice-orchestrator", "version": release.Version}})
 	if e != nil {
 		return e
 	}

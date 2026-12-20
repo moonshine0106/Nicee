@@ -2,15 +2,12 @@ package engine
 
 import (
 	"context"
-	"regexp"
 	"strings"
 	"unicode/utf8"
 )
 
-var iterationSHA = regexp.MustCompile(`^([a-f0-9]{40}|[a-f0-9]{64})$`)
-
 func (s *Server) iterationCommit(ctx context.Context, sha string) error {
-	if iterationSHA.MatchString(sha) {
+	if commitID.MatchString(sha) {
 		actual, err := s.git(ctx, s.repo, "rev-parse", "--verify", "--end-of-options", sha+"^{commit}")
 		if err == nil && actual == sha {
 			return nil
@@ -141,7 +138,7 @@ func (s *Server) previewIteration(ctx context.Context, p Obj) (Obj, error) {
 	}
 	snap := decode(str(run["snapshot_json"]))
 	tip, err := s.git(ctx, s.repo, "rev-parse", "--verify", "--end-of-options", "refs/heads/"+s.branch+"^{commit}")
-	if err != nil || !iterationSHA.MatchString(tip) {
+	if err != nil || !commitID.MatchString(tip) {
 		return nil, fail("ITERATION_SOURCE_TARGET_MISSING", "目标分支已不可用。")
 	}
 	var source Obj

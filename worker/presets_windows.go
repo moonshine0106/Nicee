@@ -7,36 +7,26 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"nice.studio/mygo/internal/modelpolicy"
 )
 
 const builtInID = "default-three-model-loop"
 const presetFileLimit = 2 << 20
 const maxSavedPresets = 40
 
-var presetIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
-
-func builtInPreset(live bool) object {
-	name := "默认四阶段协作（离线模拟）"
-	stages := object{
-		"plan":        object{"provider": "antigravity", "native_model": "gemini-4-neon", "reasoning_level": "high"},
-		"plan_review": object{"provider": "codex", "native_model": "gpt-6.2-sol", "reasoning_level": "high"},
-		"implement":   object{"provider": "antigravity", "native_model": "gemini-4-hydrogen", "reasoning_level": "medium"},
-		"code_review": object{"provider": "codex", "native_model": "gpt-6.2-sol", "reasoning_level": "high"},
-	}
-	if live {
-		name = "默认四阶段协作（OpenKodo 1214）"
-		for stage := range stages {
-			stages[stage] = object{"provider": liveProvider, "native_model": liveModel, "reasoning_level": "medium"}
-		}
+func builtInPreset() object {
+	stages := object{}
+	for _, stage := range []string{"plan", "plan_review", "implement", "code_review"} {
+		stages[stage] = object{"provider": liveProvider, "native_model": liveModel, "reasoning_level": "medium"}
 	}
 	return object{
 		"preset_id":        builtInID,
-		"name":             name,
+		"name":             "默认四阶段协作（OpenKodo 1214）",
 		"stage_models":     stages,
 		"workflow_version": 1,
 		"created_at":       "2026-12-04T00:00:00Z",
@@ -47,16 +37,7 @@ func builtInPreset(live bool) object {
 func (c *Client) listPresets() ([]object, error) {
 	c.presetMu.Lock()
 	defer c.presetMu.Unlock()
-	return loadPresets(c.data, c.live != nil)
-}
-
-// ListPresets reads the shell's presets before the supervisor is needed.
-func ListPresets(dataDir string) (any, error) {
-	path, err := filepath.Abs(dataDir)
-	if err != nil {
-		return nil, err
-	}
-	return loadPresets(path, false)
+	return loadPresets(c.data)
 }
 
 // ListLivePresets reads the 1214 preset without starting the supervisor.
@@ -65,12 +46,12 @@ func ListLivePresets(dataDir string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return loadPresets(path, true)
+	return loadPresets(path)
 }
 
-func loadPresets(dataDir string, live bool) ([]object, error) {
+func loadPresets(dataDir string) ([]object, error) {
 	presets, err := readPresets(filepath.Join(dataDir, "mission-presets.json"))
-	return append([]object{builtInPreset(live)}, presets...), err
+	return append([]object{builtInPreset()}, presets...), err
 }
 
 func (c *Client) presetPath() string {
@@ -119,7 +100,7 @@ func (c *Client) changePreset(method string, arg any) object {
 	}
 	if method == "deletePreset" {
 		id := asString(arg)
-		if !presetIDPattern.MatchString(id) || id == builtInID {
+		if !shortIDPattern.MatchString(id) || id == builtInID {
 			return fail(invalid("只能删除自己保存的演示预设。"))
 		}
 		for i, preset := range presets {
@@ -139,15 +120,15 @@ func (c *Client) changePreset(method string, arg any) object {
 		// The renderer can use the built-in selection as the starting point for a copy.
 		id = ""
 	}
-	if (id != "" && !presetIDPattern.MatchString(id)) || name == "" || utf8.RuneCountInString(name) > 100 {
+	if (id != "" && !shortIDPattern.MatchString(id)) || name == "" || utf8.RuneCountInString(name) > 100 {
 		return fail(invalid("演示预设请输入 1 到 100 个字符的名称。"))
 	}
 	stages := asObject(req["stage_models"])
 	for _, stage := range []string{"plan", "plan_review", "implement", "code_review"} {
 		model := asObject(stages[stage])
-		if asString(model["native_model"]) == "" || asString(model["provider"]) == "" ||
+		if !modelpolicy.WorkflowID(asString(model["native_model"])) || asString(model["provider"]) == "" ||
 			asString(model["reasoning_level"]) == "" {
-			return fail(invalid("预设需要包含四个阶段的模型和推理级别。"))
+			return fail(invalid("请检查预设中四个阶段的模型 ID、供应商和推理级别。"))
 		}
 	}
 	now := time.Now().UTC()
@@ -159,8 +140,20 @@ func (c *Client) changePreset(method string, arg any) object {
 		"preset_id": id, "name": name, "stage_models": stages, "workflow_version": 1,
 		"updated_at": timestamp, "created_at": timestamp,
 	}
-	if asObject(req["workflow"]) != nil {
-		updated["workflow"], updated["workflow_version"] = req["workflow"], 2
+	// A saved graph can use a currently offline provider. Check the persisted ID format here.
+	if req["workflow"] != nil {
+		graph := asObject(req["workflow"])
+		nodes, ok := graph["nodes"].([]any)
+		if !ok {
+			return fail(invalid("工作流节点列表无效。"))
+		}
+		for _, raw := range nodes {
+			model := asObject(asObject(raw)["model"])
+			if !modelpolicy.WorkflowID(asString(model["native_model"])) {
+				return fail(invalid("工作流节点的模型 ID 无效。"))
+			}
+		}
+		updated["workflow"], updated["workflow_version"] = graph, 2
 	}
 	i := 0
 	for ; i < len(presets); i++ {

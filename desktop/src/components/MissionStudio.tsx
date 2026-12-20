@@ -5,17 +5,16 @@ import type {
   MissionRecoveryRequest,
   StageId,
   StageModelSelection,
-  WorkflowGraphDto,
-  WishFile,
+  WorkflowPresetDraft,
 } from "../shared/types";
-import { isStandardFourStageGraph, isWorkflowRunnable, validateWorkflowGraph } from "../shared/workflowGraph";
+import { isStandardFourStageGraph, workflowReadiness, validateWorkflowGraph } from "../shared/workflowGraph";
 import { modelOptions, type MissionStudioState } from "../state/missionState";
 import { collectMissionAttention, matchingAttentionDetail, resolveAttentionTarget, type AttentionItem, type AttentionTarget } from "../state/missionAttention";
 import { StudioNotice } from "./ui/StudioNotice";
 import { AttentionInbox } from "./studio/AttentionInbox";
 import { StudioSidebar } from "./studio/StudioSidebar";
 import { ModelCenter } from "./studio/ModelCenter";
-import { StudioComposer } from "./studio/StudioComposer";
+import { StudioComposer, type ComposerActions } from "./studio/StudioComposer";
 import { WorkflowEditor } from "./studio/WorkflowEditor";
 import { WorkflowRunView } from "./studio/WorkflowRunView";
 
@@ -30,25 +29,11 @@ interface MissionStudioProps {
   onBindWorkspace: (mode?: "open" | "create") => Promise<void>;
   onSelectPreset: (presetId: string) => void;
   onSavePreset: (name: string) => Promise<boolean>;
-  onSaveWorkflowPreset: (payload: {
-    preset_id?: string;
-    name: string;
-    stage_models: Record<StageId, StageModelSelection>;
-    workflow: WorkflowGraphDto;
-  }) => Promise<boolean>;
+  onSaveWorkflowPreset: (payload: WorkflowPresetDraft) => Promise<boolean>;
   onDeletePreset: (presetId: string) => Promise<void>;
   onApplySuggestedModels: () => void;
   onStageModelChange: (stageId: StageId, selection: StageModelSelection) => void;
-  onGoalChange: (goal: string) => void;
-  onPauseAfterPlanChange: (checked: boolean) => void;
-  onReviewModeChange: (mode: MissionStudioState["activeWorkflow"]["review_mode"]) => void;
-  onGateKindChange: (kind: MissionStudioState["gateKind"]) => void;
-  onStrictGatesChange: (strict: boolean) => void;
-  onGateCommandsChange: (commands: string[][]) => void;
-  onPreviewWorkflowRoute?: () => Promise<void>;
-  onGenerateWorkflowDag?: () => Promise<void>;
-  onFilesChange: (handle: string, files: WishFile[]) => void;
-  onLaunchMission: () => Promise<void>;
+  composerActions: ComposerActions;
   onSelectMission: (missionHandle: string) => Promise<void>;
   onRecoverMission: (req: MissionRecoveryRequest) => Promise<void>;
   onOpenPendingDialog: () => void;
@@ -71,16 +56,7 @@ export function MissionStudio({
   onDeletePreset,
   onApplySuggestedModels,
   onStageModelChange,
-  onGoalChange,
-  onPauseAfterPlanChange,
-  onReviewModeChange,
-  onGateKindChange,
-  onStrictGatesChange,
-  onGateCommandsChange,
-  onPreviewWorkflowRoute,
-  onGenerateWorkflowDag,
-  onLaunchMission,
-  onFilesChange,
+  composerActions,
   onSelectMission,
   onRecoverMission,
   onOpenPendingDialog,
@@ -169,7 +145,7 @@ export function MissionStudio({
   }, [currentTarget]);
 
   const workflowValidation = useMemo(() => validateWorkflowGraph(studio.activeWorkflow), [studio.activeWorkflow]);
-  const runnableStatus = useMemo(() => isWorkflowRunnable(studio.activeWorkflow), [studio.activeWorkflow]);
+  const runnableStatus = workflowReadiness(workflowValidation);
   const canLaunch =
     !isBusy &&
     studio.workspace !== null &&
@@ -248,16 +224,7 @@ export function MissionStudio({
               onApplySuggestedModels={onApplySuggestedModels}
               onConfigureModels={setModelPage}
               onOpenWorkflowEditor={openEditor}
-              onGoalChange={onGoalChange}
-              onPauseAfterPlanChange={onPauseAfterPlanChange}
-              onReviewModeChange={onReviewModeChange}
-              onGateKindChange={onGateKindChange}
-              onStrictGatesChange={onStrictGatesChange}
-              onGateCommandsChange={onGateCommandsChange}
-              onPreviewWorkflowRoute={onPreviewWorkflowRoute}
-              onGenerateWorkflowDag={onGenerateWorkflowDag}
-              onFilesChange={onFilesChange}
-              onLaunchMission={onLaunchMission}
+              {...composerActions}
             />
           ) : !activeMission ? (
             <StudioNotice kind="loading" title="正在加载任务详情…" />
@@ -288,7 +255,7 @@ export function MissionStudio({
                   onSelectMission={handle => { clearInboxNavigation(); void onSelectMission(handle); }}
                   attentionTarget={currentTarget}
                   onLocalBusyChange={setLocalRunBusy}
-                  onSuggestion={onGoalChange}
+                  onSuggestion={composerActions.onGoalChange}
                   catalog={catalog}
                   liveEvents={studio.liveEvents}
                   isBusy={controlsBusy}

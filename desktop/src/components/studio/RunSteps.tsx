@@ -3,7 +3,7 @@ import { Check, Clock } from "reicon-react";
 import type { WorkflowNodeDto, WorkflowNodeRunDto } from "../../shared/types";
 import { NiceIcon } from "../ui/NiceIcon";
 import { RunDuration } from "./RunDuration";
-import { runNodeStatusLabel } from "./WorkflowCanvas";
+import { runNodeStatusLabel } from "../../shared/runStatus";
 
 interface RunStepsProps {
   nodes: WorkflowNodeDto[];

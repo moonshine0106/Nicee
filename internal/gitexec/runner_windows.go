@@ -59,31 +59,44 @@ func fileDigest(path string) (string, error) {
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
 }
 
-func checkHash(want string, paths ...string) error {
+// fileHashes preserves the ordered digest, including duplicate slots. The
+// primary checkout uses the same attributes path twice. Never reuse a read
+// across process launches, even under the engine lock.
+func fileHashes(paths ...string) (string, error) {
 	items := make([]string, len(paths))
 	for i, p := range paths {
-		v, err := fileDigest(p)
-		if err != nil {
-			return err
+		if i > 0 && paths[i-1] == p {
+			items[i] = items[i-1]
+			continue
 		}
-		items[i] = v
+		value, err := fileDigest(p)
+		if err != nil {
+			return "", err
+		}
+		items[i] = value
 	}
-	if fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(items, "|")))) != want {
-		return errors.New("frozen Git context changed")
-	}
-	return nil
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(items, "|")))), nil
 }
+
+func (f *Frozen) ConfigHash(home string) (string, error) {
+	return fileHashes(filepath.Join(f.Common, "config"), filepath.Join(f.GitDir, "config.worktree"), filepath.Join(home, "empty_gitconfig"))
+}
+func (f *Frozen) AttributesHash(home string) (string, error) {
+	return fileHashes(filepath.Join(f.Common, "info", "attributes"), filepath.Join(f.GitDir, "info", "attributes"), filepath.Join(home, "empty_gitattributes"))
+}
+
+var ErrConfigChanged = errors.New("frozen Git config changed")
 
 func (g *Runner) verify() error {
 	f := g.Frozen
 	if f == nil {
 		return nil
 	}
-	if err := checkHash(f.Config, filepath.Join(f.Common, "config"), filepath.Join(f.GitDir, "config.worktree"), filepath.Join(g.Home, "empty_gitconfig")); err != nil {
-		return err
+	if v, err := f.ConfigHash(g.Home); err != nil || v != f.Config {
+		return ErrConfigChanged
 	}
-	if err := checkHash(f.Attributes, filepath.Join(f.Common, "info", "attributes"), filepath.Join(f.GitDir, "info", "attributes"), filepath.Join(g.Home, "empty_gitattributes")); err != nil {
-		return err
+	if v, err := f.AttributesHash(g.Home); err != nil || v != f.Attributes {
+		return errors.New("frozen Git attributes changed")
 	}
 	if !f.CheckTree {
 		return nil

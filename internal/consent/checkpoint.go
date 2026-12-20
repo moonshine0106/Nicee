@@ -1,17 +1,17 @@
 package consent
 
-type checkpoint struct {
+type Checkpoint struct {
 	Action, Node, Workflow, Pause, Failure, Verdict, CandidateNode string
 	Generation, ExpectedGeneration, Attempt, ExpectedAttempt       int64
 	GateFailure                                                    bool
-	Nodes                                                          map[string]node
+	Nodes                                                          map[string]Node
 }
-type node struct {
+type Node struct {
 	Kind, Mode, Review, Rework, Status string
 	Children                           []string
 }
 
-func (c checkpoint) downstreamWrites() bool {
+func (c Checkpoint) downstreamWrites() bool {
 	pending := []string{c.Node}
 	seen := map[string]bool{}
 	for len(pending) > 0 {
@@ -30,7 +30,43 @@ func (c checkpoint) downstreamWrites() bool {
 	return false
 }
 
-func (c checkpoint) route() decision {
+// CanRework visits the whole affected subgraph. Only completed ancestors of the
+// review can be rerun. A side branch, including one below the review, must be pending.
+func CanRework(target, review string, lookup func(string) (string, []string)) bool {
+	reaches := map[string]bool{}
+	visiting := map[string]bool{}
+	var visit func(string) bool
+	visit = func(id string) bool {
+		if visiting[id] {
+			return false
+		}
+		if _, seen := reaches[id]; seen {
+			return true
+		}
+		visiting[id] = true
+		status, children := lookup(id)
+		onPath := id == review
+		for _, child := range children {
+			if !visit(child) {
+				return false
+			}
+			onPath = onPath || reaches[child]
+		}
+		delete(visiting, id)
+		reaches[id] = onPath
+		switch {
+		case id == review:
+			return status == "awaiting_human"
+		case onPath:
+			return status == "completed"
+		default:
+			return status == "pending"
+		}
+	}
+	return visit(target) && reaches[target]
+}
+
+func (c Checkpoint) Route() Decision {
 	switch c.Action {
 	case "abort", "rework", "continue":
 	default:
@@ -56,13 +92,13 @@ func (c checkpoint) route() decision {
 		return refuse("STALE_NODE_ATTEMPT")
 	}
 	if c.Action == "abort" {
-		return decision{Route: "abort"}
+		return Decision{Route: "abort"}
 	}
 	reviewing := current.Kind == "review"
 	candidate := reviewing && current.Review == "candidate_diff"
 	if c.Action == "rework" {
 		if current.Kind == "execute" && (c.Failure == "L2_SELF_HEAL_EXHAUSTED" || c.Failure == "QUALITY_GATE_CODE_FAILURE") {
-			return decision{Route: "retry_write"}
+			return Decision{Route: "retry_write"}
 		}
 		target := current.Rework
 		if candidate && target == "" {
@@ -77,12 +113,13 @@ func (c checkpoint) route() decision {
 		if !ok || source.Status == "" || target == c.Node {
 			return refuse("WORKFLOW_NODE_NOT_FOUND")
 		}
-		for _, sibling := range source.Children {
-			if sibling != c.Node && c.Nodes[sibling].Status != "pending" {
-				return refuse("REVIEW_REWORK_BLOCKED_BY_PARALLEL_BRANCH")
-			}
+		if !CanRework(target, c.Node, func(id string) (string, []string) {
+			n := c.Nodes[id]
+			return n.Status, n.Children
+		}) {
+			return refuse("REVIEW_REWORK_BLOCKED_BY_PARALLEL_BRANCH")
 		}
-		return decision{Route: "rework", Target: target}
+		return Decision{Route: "rework", Target: target}
 	}
 	switch c.Failure {
 	case "PROVIDER_QUOTA_EXHAUSTED":
@@ -99,7 +136,7 @@ func (c checkpoint) route() decision {
 	}
 	if (candidate && (c.Failure == "GATES_NOT_CONFIGURED" || c.Failure == "L2_GATE_EVIDENCE_INVALID" || c.Failure == "REVIEW_UNVERIFIED")) ||
 		(reviewing && c.Failure == "REVIEW_TIMEOUT") {
-		return decision{Route: "retry_review", Evidence: candidate}
+		return Decision{Route: "retry_review", Evidence: candidate}
 	}
 	if candidate && c.Verdict != "approved" {
 		return refuse("CANDIDATE_REVIEW_NOT_APPROVED")
@@ -114,7 +151,7 @@ func (c checkpoint) route() decision {
 	}
 	switch c.Failure {
 	case "MODEL_IDLE_TIMEOUT", "MODEL_HARD_TIMEOUT", "MODEL_TRANSPORT_INTERRUPTED":
-		return decision{Route: "retry_model", Evidence: evidence}
+		return Decision{Route: "retry_model", Evidence: evidence}
 	}
-	return decision{Route: "complete", Evidence: evidence}
+	return Decision{Route: "complete", Evidence: evidence}
 }

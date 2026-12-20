@@ -130,6 +130,17 @@ func TestModelApprovalLifecycle(t *testing.T) {
 		}
 	}
 	reply := Obj{"approval_id": pending["approval_id"], "mission_id": x.mid, "operation_summary_sha256": pending["operation_summary_sha256"], "owner_generation": 1, "decision": "approve"}
+	for _, invalid := range []any{1.5, true, "1"} {
+		reply["owner_generation"] = invalid
+		if _, err := x.s.resolve(reply); errorCode(err) != "INVALID_PARAMS" {
+			t.Fatal("invalid generation", invalid, err)
+		}
+	}
+	reply["owner_generation"] = 2
+	if _, err := x.s.resolve(reply); errorCode(err) != "STALE_MISSION_GENERATION" {
+		t.Fatal("stale generation", err)
+	}
+	reply["owner_generation"] = float64(1)
 	if _, err := x.s.resolve(reply); errorCode(err) != "NATIVE_AUTH_REQUIRED" {
 		t.Fatal("missing native confirmation", err)
 	}

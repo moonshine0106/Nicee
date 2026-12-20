@@ -1,15 +1,15 @@
-import { approvalChangedDuringRead } from "./shared/types";
+import { approvalChangedDuringRead, BUILTIN_PRESET_ID } from "./shared/types";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ApprovalPromptDto,
+  BridgeErrorPayload,
   MissionRecoveryRequest,
   NiceDesktopApi,
   StageId,
   StageModelSelection,
-  WorkflowGraphDto,
+  WorkflowPresetDraft,
 } from "./shared/types";
 import {
-  applySuggestedModels,
   applyGateCommandsChange,
   applyGoalChange,
   applyMissionDetail,
@@ -26,8 +26,9 @@ import {
   type MissionStudioState,
 } from "./state/missionState";
 import { createModelRefresh } from "./state/modelRefresh";
-import { runWorkflowRoute } from "./state/routeRequest";
-import { deriveStageModelsFromWorkflow, isWorkflowRunnable } from "./shared/workflowGraph";
+import { selectMission } from "./state/selectMission";
+import { replaceDraftModels, runWorkflowRoute } from "./state/routeRequest";
+import { deriveStageModelsFromWorkflow, workflowReadiness, validateWorkflowGraph } from "./shared/workflowGraph";
 import { ApprovalDialog } from "./components/ApprovalDialog";
 import { TopBar } from "./components/TopBar";
 import { MissionStudio } from "./components/MissionStudio";
@@ -38,6 +39,10 @@ declare global {
   }
 }
 
+function actionFailed(errorBanner: BridgeErrorPayload) {
+  return (cur: MissionStudioState): MissionStudioState => ({ ...cur, busyAction: null, errorBanner });
+}
+
 export function App() {
   const [studio, setStudio] = useState<MissionStudioState>(() => createInitialMissionState());
   const [modelPage, setModelPage] = useState<StageId | "providers" | null>(null);
@@ -45,6 +50,7 @@ export function App() {
   const studioRef = useRef<MissionStudioState>(studio);
   studioRef.current = studio;
   const routeRequestSeqRef = useRef(0);
+  const selectionSeq = useRef(0);
 
   // Bootstrap Mission Studio presets + workflow push event stream.
   useEffect(() => {
@@ -96,22 +102,19 @@ export function App() {
         return;
       }
       if (outcome.error || !outcome.workspace) {
-        setStudio((cur) => ({
-          ...cur,
-          busyAction: null,
-          errorBanner: outcome.error ?? { code: "WORKER_UNAVAILABLE", message: "无法绑定仓库" },
-        }));
+        setStudio(actionFailed(outcome.error ?? { code: "WORKER_UNAVAILABLE", message: "无法绑定仓库" }));
         return;
       }
       const ws = outcome.workspace;
       setDraftOpen(Boolean(studioRef.current.goal.trim()));
       setStudio((cur) => applyWorkspaceBound({ ...cur, busyAction: null }, ws));
       if (ws.discovery_pending) void scanModels(ws, !studioRef.current.workspace);
+      const beforeList = studioRef.current.missions;
       const listRes = await window.niceDesktop.listMissions(ws.workspace_handle);
       if (listRes.ok) {
         const scopedMissions = listRes.missions.filter((m) => m.workspace_handle === ws.workspace_handle);
         setStudio((cur) => cur.workspace?.workspace_handle === ws.workspace_handle
-          ? applyMissionList(cur, scopedMissions)
+          ? applyMissionList(cur, scopedMissions, beforeList)
           : cur);
         if (scopedMissions.length > 0) {
           const before = studioRef.current.activeMissionDetail;
@@ -125,11 +128,7 @@ export function App() {
         }
       }
     } catch (err) {
-      setStudio((cur) => ({
-        ...cur,
-        busyAction: null,
-        errorBanner: { code: "WORKER_UNAVAILABLE", message: String(err) },
-      }));
+      setStudio(actionFailed({ code: "WORKER_UNAVAILABLE", message: String(err) }));
     }
   }, [scanModels]);
 
@@ -142,61 +141,15 @@ export function App() {
     await scanModels(pending, false);
   }, [scanModels, refresh]);
 
-  const handleSavePreset = useCallback(async (name: string) => {
-    setStudio((cur) => ({ ...cur, busyAction: "save_preset", errorBanner: null }));
-    const res = await window.niceDesktop
-      .savePreset({
-        name,
-        stage_models: studioRef.current.stageModels,
-        workflow_version: 2,
-        workflow: studioRef.current.activeWorkflow,
-      })
-      .catch(() => null);
-    const saved = res?.preset;
-    if (!res?.ok || !saved) {
-      setStudio((cur) => ({
-        ...cur,
-        busyAction: null,
-        errorBanner: res?.error ?? { code: "PRESET_SAVE_FAILED", message: "保存预设失败" },
-      }));
-      return false;
-    }
-    const presets = await window.niceDesktop.listPresets().catch(() => null);
-    routeRequestSeqRef.current += 1;
-    setStudio((cur) => {
-      const otherPresets = (presets ?? cur.presets).filter((preset) => preset.preset_id !== saved.preset_id);
-      return applyPresetsLoaded(
-        { ...cur, selectedPresetId: saved.preset_id, busyAction: null, errorBanner: null },
-        [...otherPresets, saved],
-      );
-    });
-    return true;
-  }, []);
-
   const handleSaveWorkflowPreset = useCallback(
-    async (payload: {
-      preset_id?: string;
-      name: string;
-      stage_models: Record<StageId, StageModelSelection>;
-      workflow: WorkflowGraphDto;
-    }) => {
+    async (payload: WorkflowPresetDraft, failure = "保存工作流预设失败") => {
       setStudio((cur) => ({ ...cur, busyAction: "save_preset", errorBanner: null }));
       const res = await window.niceDesktop
-        .savePreset({
-          preset_id: payload.preset_id,
-          name: payload.name,
-          stage_models: payload.stage_models,
-          workflow_version: 2,
-          workflow: payload.workflow,
-        })
+        .savePreset({ ...payload, workflow_version: 2 })
         .catch(() => null);
       const saved = res?.preset;
       if (!res?.ok || !saved) {
-        setStudio((cur) => ({
-          ...cur,
-          busyAction: null,
-          errorBanner: res?.error ?? { code: "PRESET_SAVE_FAILED", message: "保存工作流预设失败" },
-        }));
+        setStudio(actionFailed(res?.error ?? { code: "PRESET_SAVE_FAILED", message: failure }));
         return false;
       }
       const presets = await window.niceDesktop.listPresets().catch(() => null);
@@ -213,21 +166,22 @@ export function App() {
     [],
   );
 
+  const handleSavePreset = useCallback((name: string) => {
+    const { stageModels, activeWorkflow } = studioRef.current;
+    return handleSaveWorkflowPreset({ name, stage_models: stageModels, workflow: activeWorkflow }, "保存预设失败");
+  }, [handleSaveWorkflowPreset]);
+
   const handleDeletePreset = useCallback(async (presetId: string) => {
     setStudio((cur) => ({ ...cur, busyAction: "delete_preset", errorBanner: null }));
     const res = await window.niceDesktop.deletePreset(presetId);
     if (!res.ok) {
-      setStudio((cur) => ({
-        ...cur,
-        busyAction: null,
-        errorBanner: res.error ?? { code: "INVALID_ARGS", message: "删除预设失败" },
-      }));
+      setStudio(actionFailed(res.error ?? { code: "INVALID_ARGS", message: "删除预设失败" }));
       return;
     }
     const presets = await window.niceDesktop.listPresets();
     routeRequestSeqRef.current += 1;
     setStudio((cur) => ({
-      ...applyPresetsLoaded({ ...cur, selectedPresetId: "default-three-model-loop" }, presets),
+      ...applyPresetsLoaded({ ...cur, selectedPresetId: BUILTIN_PRESET_ID }, presets),
       busyAction: null,
     }));
   }, []);
@@ -250,14 +204,11 @@ export function App() {
       } : cur);
       return;
     }
-    const phaseBCheck = isWorkflowRunnable(snap.activeWorkflow);
+    const phaseBCheck = workflowReadiness(validateWorkflowGraph(snap.activeWorkflow));
     if (!phaseBCheck.runnable) {
-      setStudio((cur) => ({
-        ...cur, busyAction: null,
-        errorBanner: {
-          code: "WORKFLOW_EXECUTION_UNSUPPORTED",
-          message: phaseBCheck.reason ?? "当前工作流不可运行。",
-        },
+      setStudio(actionFailed({
+        code: "WORKFLOW_EXECUTION_UNSUPPORTED",
+        message: phaseBCheck.reason ?? "当前工作流不可运行。",
       }));
       return;
     }
@@ -292,11 +243,7 @@ export function App() {
         await runWorkflowRoute("preview_route", window.niceDesktop, snap, routeRequestSeqRef, setStudio);
         return;
       }
-      setStudio((cur) => ({
-        ...cur,
-        busyAction: null,
-        errorBanner: res.error ?? { code: "WORKER_UNAVAILABLE", message: "启动协作任务失败" },
-      }));
+      setStudio(actionFailed(res.error ?? { code: "WORKER_UNAVAILABLE", message: "启动协作任务失败" }));
       return;
     }
     setDraftOpen(false);
@@ -316,23 +263,26 @@ export function App() {
     }
   }, [studio.busyAction, studio.workspace, handleLaunchMission]);
 
-  const handleSelectMission = useCallback(async (missionHandle: string) => {
-    setStudio((cur) => ({ ...cur, selectedMissionHandle: missionHandle, pendingDialog: null, busyAction: "load_mission", errorBanner: null }));
+  const handleSelectMission = useCallback((handle: string) =>
+    selectMission(handle, window.niceDesktop, studioRef.current, selectionSeq, setStudio), []);
+
+  useEffect(() => {
+    const handle = studio.refreshMission;
+    if (!handle) return;
+    let active = true;
     const before = studioRef.current.activeMissionDetail;
-    const res = await window.niceDesktop.getMissionDetail(missionHandle);
-    if (!res.ok || !res.mission) {
-      setStudio((cur) => ({
-        ...cur,
-        busyAction: null,
-        errorBanner: res.error ?? { code: "UNKNOWN_HANDLE", message: "加载任务详情失败" },
-      }));
-      return;
-    }
-    setStudio((cur) => {
-      const next = { ...cur, busyAction: null };
-      return approvalChangedDuringRead(before, cur.activeMissionDetail, res.mission!) ? next : applyMissionDetail(next, res.mission!);
+    void window.niceDesktop.getMissionDetail(handle).catch(() => null).then(result => {
+      if (!active) return;
+      setStudio(cur => {
+        if (cur.refreshMission !== handle) return cur;
+        const next = { ...cur, refreshMission: undefined };
+        return result?.ok && result.mission?.summary.mission_handle === handle && cur.selectedMissionHandle === handle &&
+          !approvalChangedDuringRead(before, cur.activeMissionDetail, result.mission)
+          ? applyMissionDetail(next, result.mission) : next;
+      });
     });
-  }, []);
+    return () => { active = false; };
+  }, [studio.refreshMission]);
 
   useEffect(() => window.niceDesktop.onNoticeOpen((workspace, handle) => {
     if (studioRef.current.workspace?.workspace_handle !== workspace) return;
@@ -344,11 +294,7 @@ export function App() {
     setStudio((cur) => ({ ...cur, busyAction: `recover_${req.action}`, errorBanner: null }));
     const res = await window.niceDesktop.recoverMission(req);
     if (!res.ok) {
-      setStudio((cur) => ({
-        ...cur,
-        busyAction: null,
-        errorBanner: res.error ?? { code: "INVALID_ARGS", message: "任务恢复操作失败" },
-      }));
+      setStudio(actionFailed(res.error ?? { code: "INVALID_ARGS", message: "任务恢复操作失败" }));
       return;
     }
     if (!res.mission) {
@@ -402,39 +348,41 @@ export function App() {
           onSavePreset={handleSavePreset}
           onSaveWorkflowPreset={handleSaveWorkflowPreset}
           onDeletePreset={handleDeletePreset}
-          onApplySuggestedModels={() => { routeRequestSeqRef.current++; setStudio(applySuggestedModels); }}
+          onApplySuggestedModels={() => replaceDraftModels(routeRequestSeqRef, setStudio)}
           onStageModelChange={(stageId: StageId, sel: StageModelSelection) =>
             setStudio((cur) => applyStageModelChange(cur, stageId, sel))
           }
-          onGoalChange={(goal) => {
-            routeRequestSeqRef.current += 1;
-            setDraftOpen(true);
-            setStudio((cur) => applyGoalChange(cur, goal));
+          composerActions={{
+            onGoalChange: (goal) => {
+              routeRequestSeqRef.current += 1;
+              setDraftOpen(true);
+              setStudio((cur) => applyGoalChange(cur, goal));
+            },
+            onPauseAfterPlanChange: (checked) => {
+              routeRequestSeqRef.current += 1;
+              setStudio((cur) => applyPauseAfterPlanChange(cur, checked));
+            },
+            onReviewModeChange: (review_mode) => setStudio(cur => ({
+              ...cur, activeWorkflow: { ...cur.activeWorkflow, review_mode },
+            })),
+            onGateKindChange: (gateKind) => {
+              routeRequestSeqRef.current += 1;
+              setStudio((cur) => applyGateCommandsChange({ ...cur, gateKind }, cur.gateCommands));
+            },
+            onStrictGatesChange: (strict) => setStudio((cur) => ({
+              ...cur, busyAction: cur.busyAction === "wait_for_models" ? null : cur.busyAction,
+              gateMode: strict ? "strict_offline" : "local",
+            })),
+            onGateCommandsChange: (commands) => {
+              routeRequestSeqRef.current += 1;
+              setStudio((cur) => applyGateCommandsChange(cur, commands));
+            },
+            onPreviewWorkflowRoute: handlePreviewWorkflowRoute,
+            onGenerateWorkflowDag: handleGenerateWorkflowDag,
+            onFilesChange: (handle, attachments) => setStudio(cur => cur.workspace?.workspace_handle === handle
+              ? { ...cur, attachments } : cur),
+            onLaunchMission: handleLaunchMission,
           }}
-          onPauseAfterPlanChange={(checked) => {
-            routeRequestSeqRef.current += 1;
-            setStudio((cur) => applyPauseAfterPlanChange(cur, checked));
-          }}
-          onReviewModeChange={(review_mode) => setStudio(cur => ({
-            ...cur, activeWorkflow: { ...cur.activeWorkflow, review_mode },
-          }))}
-          onGateKindChange={(gateKind) => {
-            routeRequestSeqRef.current += 1;
-            setStudio((cur) => applyGateCommandsChange({ ...cur, gateKind }, cur.gateCommands));
-          }}
-          onStrictGatesChange={(strict) => setStudio((cur) => ({
-            ...cur, busyAction: cur.busyAction === "wait_for_models" ? null : cur.busyAction,
-            gateMode: strict ? "strict_offline" : "local",
-          }))}
-          onGateCommandsChange={(commands) => {
-            routeRequestSeqRef.current += 1;
-            setStudio((cur) => applyGateCommandsChange(cur, commands));
-          }}
-          onPreviewWorkflowRoute={handlePreviewWorkflowRoute}
-          onGenerateWorkflowDag={handleGenerateWorkflowDag}
-          onFilesChange={(handle, attachments) => setStudio(cur => cur.workspace?.workspace_handle === handle
-            ? { ...cur, attachments } : cur)}
-          onLaunchMission={handleLaunchMission}
           onSelectMission={handleSelectMission}
           onRecoverMission={handleRecoverMission}
           onOpenPendingDialog={() => {

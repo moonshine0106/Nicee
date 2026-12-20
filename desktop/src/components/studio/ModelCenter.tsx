@@ -3,11 +3,11 @@ import { Check, Copy, Nodes, Refresh, Search, TerminalSquare, X } from "reicon-r
 import type { MissionStudioState, ModelOption } from "../../state/missionState";
 import { ACTIVE_PROVIDERS, providerLabel, type ModelProvider, type StageId, type StageModelSelection } from "../../shared/types";
 import { changeProvider, filterModels, pickModel, providerRows, stageIssue } from "../../shared/modelCenter";
-import { modelChoices, providerChoiceLabel } from "../../shared/providerModels";
+import { modelChoices, providerChoiceLabel, REASONING_FALLBACK } from "../../shared/providerModels";
 import { ModalDialog } from "../ui/ModalDialog";
 import { NiceIcon } from "../ui/NiceIcon";
 import { PopupMenu } from "../ui/PopupMenu";
-import { NODE_KIND_ICON } from "./WorkflowCanvas";
+import { NODE_KIND_ICON } from "./nodeKinds";
 import { STAGE_META } from "./stageMeta";
 import "./modelCenter.css";
 
@@ -105,7 +105,7 @@ export function ModelCenter({ studio, catalog, initialPage, onCheckModels, onRef
             const choices = modelChoices(catalog, sel);
             const match = choices.find(entry => entry.native_model === sel.native_model);
             const custom = !!sel.is_custom;
-            const levels = match?.supported_reasoning_levels.length ? match.supported_reasoning_levels : ["low", "medium", "high", "xhigh"];
+            const levels = match?.supported_reasoning_levels.length ? match.supported_reasoning_levels : REASONING_FALLBACK;
             const issue = edits[id] ? stageIssue(sel, catalog) : "";
             const title = node.title || label;
             return <div className="mc-grid mc-stage" key={id} data-stage={id} data-changed={!!edits[id]}>

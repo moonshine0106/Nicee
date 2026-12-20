@@ -3,36 +3,32 @@
 package approval
 
 import (
-	"bytes"
-	"encoding/json"
-	"errors"
 	"regexp"
 	"strings"
 	"time"
 	"unicode"
 )
 
-type pathFact struct {
+type PathFact struct {
 	Raw      string
 	Resolved string
 }
 
-type snapshot struct {
+type Snapshot struct {
 	Root            string
 	Category        string
 	Method          string
 	Command         string
 	Summary         string
-	Cwd             pathFact
-	Targets         []pathFact
-	Scopes          []pathFact
+	Cwd             PathFact
+	Targets         []PathFact
+	Scopes          []PathFact
 	Effects         []string
 	Forbidden       []string
 	Protected       []string
 	PolicyProtected []string
-	Policy          *policy
-	Expected        expectations
-	Diff            []string
+	Policy          *Policy
+	Expected        Expectations
 
 	Mission      bool
 	ReadOnly     *bool
@@ -50,20 +46,20 @@ type snapshot struct {
 	Deadline  string
 }
 
-type outcome struct {
-	Action string `json:"action"`
-	Reason string `json:"reason"`
-	By     string `json:"by"`
+type Outcome struct {
+	Action string
+	Reason string
+	By     string
 }
 
-func prompt(reason string) outcome { return outcome{"prompt_human", reason, ""} }
-func deny(reason string) outcome   { return outcome{"deny", reason, ""} }
-func allow(reason string) outcome  { return outcome{"allow", reason, ""} }
+func prompt(reason string) Outcome { return Outcome{"prompt_human", reason, ""} }
+func deny(reason string) Outcome   { return Outcome{"deny", reason, ""} }
+func allow(reason string) Outcome  { return Outcome{"allow", reason, ""} }
 
-type risk struct {
-	Level   string   `json:"level"`
-	Reasons []string `json:"reasons"`
-	Outside bool     `json:"outside"`
+type Risk struct {
+	Level   string
+	Reasons []string
+	Outside bool
 }
 
 // These labels annotate risk only. The OS sandbox remains essential.
@@ -79,8 +75,8 @@ var patterns = []struct {
 	{"sensitive_credential_path", regexp.MustCompile(`(?i)(\.ssh|\.aws|\.git-credentials|id_rsa|AppData\\Roaming\\\.codex)`)},
 }
 
-func (s snapshot) assess() risk {
-	r := risk{"medium", []string{}, false}
+func (s Snapshot) assess() Risk {
+	r := Risk{"medium", []string{}, false}
 	flag := func(reason string) { r.Outside = true; r.Reasons = append(r.Reasons, reason) }
 	suffix := "_unbounded:"
 	if s.Root != "" {
@@ -127,21 +123,34 @@ func (s snapshot) assess() risk {
 	return r
 }
 
-func (s snapshot) route() outcome {
+func (s Snapshot) complete() bool {
+	return s.Category != "" && s.Targets != nil && s.Scopes != nil && s.Forbidden != nil &&
+		s.Protected != nil && s.PolicyProtected != nil && s.ReadOnly != nil && s.DenyOutside != nil
+}
+
+// Route keeps the assessed risk and the authorization decision on the same snapshot.
+func (s Snapshot) Route() (Risk, Outcome) {
+	if !s.complete() {
+		return Risk{}, deny("INVALID_APPROVAL_SNAPSHOT")
+	}
+	r := s.assess()
+	return r, s.route(r)
+}
+
+func (s Snapshot) route(r Risk) Outcome {
 	if *s.ReadOnly {
 		kind := "session"
 		if s.Mission {
 			kind = "stage"
 		}
-		return outcome{"deny", "Denied automatically: " + kind + " is enforced READ_ONLY.", "readonly_policy_guard"}
+		return Outcome{"deny", "Denied automatically: " + kind + " is enforced READ_ONLY.", "readonly_policy_guard"}
 	}
 	if s.Changed {
-		return outcome{"deny", "Approval request changed after registration.", "state_guard"}
+		return Outcome{"deny", "Approval request changed after registration.", "state_guard"}
 	}
-	r := s.assess()
 	if r.Outside {
 		if *s.DenyOutside {
-			return outcome{"deny", "Denied automatically: requested path, cwd, or grantRoot escapes authorized workspace.", "workspace_boundary_guard"}
+			return Outcome{"deny", "Denied automatically: requested path, cwd, or grantRoot escapes authorized workspace.", "workspace_boundary_guard"}
 		}
 		return prompt("Outside workspace.")
 	}
@@ -175,7 +184,7 @@ func (s snapshot) route() outcome {
 				return prompt(d.Reason)
 			}
 		}
-		return outcome{"allow", "Auto-approved non-high-risk command inside isolated worktree.", "worktree_command_guard"}
+		return Outcome{"allow", "Auto-approved non-high-risk command inside isolated worktree.", "worktree_command_guard"}
 	}
 	return prompt("Explicit approval required.")
 }
@@ -183,25 +192,31 @@ func (s snapshot) route() outcome {
 // Select the next broker action under its I/O lock. A policy-based allow
 // always needs the transport's final dispatch callback. The SQL transaction
 // independently checks cancellation, deadline, generation and policy again.
-func (s snapshot) commit() outcome {
+func (s Snapshot) Commit() Outcome {
+	if s.Approved == nil || s.Origin == "" {
+		return Outcome{Action: "invalid"}
+	}
 	if s.Cancelled {
-		return outcome{"cancel", "Denied: mission cancelled before approval reply dispatch.", "cancellation_guard"}
+		return Outcome{"cancel", "Denied: mission cancelled before approval reply dispatch.", "cancellation_guard"}
 	}
 	now, e1 := time.Parse(time.RFC3339Nano, s.Now)
 	deadline, e2 := time.Parse(time.RFC3339Nano, s.Deadline)
 	if e1 != nil || e2 != nil || !now.Before(deadline) {
-		return outcome{"timeout", "Approval deadline elapsed without a valid decision.", "timeout_guard"}
+		return Outcome{"timeout", "Approval deadline elapsed without a valid decision.", "timeout_guard"}
 	}
 	if !*s.Approved {
 		return deny("OK")
 	}
 	if s.Defer || strings.HasPrefix(s.Origin, "project_policy:") {
-		return outcome{"defer", "OK", s.Origin}
+		return Outcome{"defer", "OK", s.Origin}
 	}
-	return outcome{"dispatch", "OK", s.Origin}
+	return Outcome{"dispatch", "OK", s.Origin}
 }
 
-func (s snapshot) dispatch() outcome {
+func (s Snapshot) Dispatch() Outcome {
+	if !s.complete() || !s.Mission || s.Origin == "" {
+		return deny("INVALID_APPROVAL_SNAPSHOT")
+	}
 	if s.Cancelled {
 		return deny("MISSION_CANCELLED")
 	}
@@ -225,7 +240,7 @@ func (s snapshot) dispatch() outcome {
 			return deny(why)
 		}
 	}
-	d := s.route()
+	d := s.route(s.assess())
 	if d.Action != "allow" || d.By != s.Origin {
 		if strings.HasPrefix(s.Origin, "project_policy:") {
 			return deny("POLICY_PATH_RECHECK_REFUSED")
@@ -233,71 +248,4 @@ func (s snapshot) dispatch() outcome {
 		return deny("APPROVAL_PATH_RECHECK_REFUSED")
 	}
 	return allow("OK")
-}
-
-// Decide is the sole scheduler entry. Missing decision inputs are never
-// inferred as permission, including absent read-only and scope restrictions.
-func Decide(op string, raw json.RawMessage) (any, error) {
-	var s snapshot
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&s); err != nil {
-		return nil, err
-	}
-	invalid := errors.New("invalid approval snapshot")
-	switch op {
-	case "approval.commit":
-		if s.Approved == nil || s.Origin == "" {
-			return nil, invalid
-		}
-		return s.commit(), nil
-	case "approval.validity":
-		why := s.validity()
-		return map[string]any{"valid": why == "OK", "reason": why}, nil
-	case "approval.command":
-		return shellPrompt(), nil
-	case "approval.diff":
-		if s.Policy == nil || s.PolicyProtected == nil || s.Diff == nil {
-			return nil, invalid
-		}
-		return s.diff(), nil
-	case "approval.path":
-		if s.Root == "" || s.Policy == nil || s.PolicyProtected == nil || len(s.Targets) != 1 || s.Forbidden == nil {
-			return nil, invalid
-		}
-		return s.checkPath(s.Targets[0], true, s.Policy.globs()), nil
-	}
-	if s.Category == "" || s.Targets == nil || s.Scopes == nil {
-		return nil, invalid
-	}
-	if op == "approval.risk" {
-		return s.assess(), nil
-	}
-	if s.Forbidden == nil || s.Protected == nil || s.PolicyProtected == nil {
-		return nil, invalid
-	}
-	switch op {
-	case "approval.acp":
-		if s.Root == "" {
-			return nil, invalid
-		}
-		return s.acp(), nil
-	case "approval.policy":
-		if s.Root == "" || s.Policy == nil {
-			return nil, invalid
-		}
-		return s.policyRequest(), nil
-	case "approval.route", "approval.dispatch":
-		if s.ReadOnly == nil || s.DenyOutside == nil {
-			return nil, invalid
-		}
-		if op == "approval.route" {
-			return s.route(), nil
-		}
-		if !s.Mission || s.Origin == "" {
-			return nil, invalid
-		}
-		return s.dispatch(), nil
-	}
-	return nil, invalid
 }

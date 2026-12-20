@@ -2,7 +2,10 @@ package missiondb
 
 import (
 	"errors"
+	"strings"
 	"time"
+
+	"nice.studio/mygo/internal/storedb"
 )
 
 type Owner struct {
@@ -27,15 +30,11 @@ func Persist(root string, entries []Entry, owner Owner, cleaned bool) error {
 	grouped := map[string][]Entry{}
 	var failed []error
 	for _, e := range entries {
-		if e.Generation < 1 || e.ID == "" || len(e.ID) > 128 {
+		if e.Generation < 1 || e.ID == "" || len(e.ID) > 128 || strings.ContainsRune(e.ID, 0) {
 			failed = append(failed, errors.New("invalid mission identity"))
 			continue
 		}
 		grouped[e.Path] = append(grouped[e.Path], e)
-	}
-	flag := int64(0)
-	if cleaned {
-		flag = 1
 	}
 	deadline := time.Now().Add(4500 * time.Millisecond)
 	for path, group := range grouped {
@@ -49,36 +48,20 @@ func Persist(root string, entries []Entry, owner Owner, cleaned bool) error {
 			failed = append(failed, err)
 			continue
 		}
-		err = db.record(group, owner, flag)
-		db.close()
+		err = db.Tx(func(db *storedb.DB) error {
+			for _, e := range group {
+				if _, err := db.Execute(`UPDATE missions SET job_tree_cleaned=? WHERE mission_id=? AND owner_generation=?
+ AND supervisor_pid=? AND supervisor_create_time_ns=? AND worker_pid=? AND worker_create_time_ns=?`,
+					cleaned, e.ID, e.Generation, owner.SupervisorPID, owner.SupervisorTime, owner.WorkerPID, owner.WorkerTime); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		db.Close()
 		if err != nil {
 			failed = append(failed, err)
 		}
 	}
 	return errors.Join(failed...)
-}
-
-func (d *database) record(group []Entry, owner Owner, flag int64) error {
-	if err := d.query("BEGIN IMMEDIATE", nil); err != nil {
-		return err
-	}
-	done := false
-	defer func() {
-		if !done {
-			_ = d.query("ROLLBACK", nil)
-		}
-	}()
-	for _, e := range group {
-		err := d.query("UPDATE missions SET job_tree_cleaned=? WHERE mission_id=? AND owner_generation=? "+
-			"AND supervisor_pid=? AND supervisor_create_time_ns=? AND worker_pid=? AND worker_create_time_ns=?",
-			nil, flag, e.ID, e.Generation, owner.SupervisorPID, owner.SupervisorTime, owner.WorkerPID, owner.WorkerTime)
-		if err != nil {
-			return err
-		}
-	}
-	if err := d.query("COMMIT", nil); err != nil {
-		return err
-	}
-	done = true
-	return nil
 }

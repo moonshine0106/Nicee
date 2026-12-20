@@ -10,6 +10,21 @@ import (
 	"time"
 )
 
+// Read the same renderer inputs as the desktop contract tests, before any
+// host-only fields have been injected. Each test can mutate its own copy.
+func desktopRequest(t *testing.T, method string) object {
+	t.Helper()
+	data, err := os.ReadFile("../desktop/tests/requests.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var requests map[string]object
+	if err := json.Unmarshal(data, &requests); err != nil || requests[method] == nil {
+		t.Fatalf("bad desktop fixture for %s: %v", method, err)
+	}
+	return requests[method]
+}
+
 type testRPC struct {
 	ID     uint64 `json:"id"`
 	Method string `json:"method"`
@@ -204,16 +219,37 @@ func TestLivePresetsLeaveSavedModelsIntact(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(data, "mission-presets.json"), []byte(saved), 0600); err != nil {
 		t.Fatal(err)
 	}
-	presets, err := loadPresets(data, true)
+	presets, err := loadPresets(data)
 	if err != nil || len(presets) != 2 {
 		t.Fatalf("load presets: %v, %v", presets, err)
 	}
 	for name, model := range asObject(presets[0]["stage_models"]) {
-		if !isLiveModel(asObject(model)) || asObject(model)["reasoning_level"] != "medium" {
+		if !workflowModel(asObject(model)) || asObject(model)["reasoning_level"] != "medium" {
 			t.Errorf("stage %s is not the expected 1214 selection: %v", name, model)
 		}
 	}
 	if model := asObject(asObject(presets[1]["stage_models"])["plan"])["native_model"]; model != "old-model" {
 		t.Fatalf("saved preset was modified: %v", model)
+	}
+}
+
+func TestSavePresetChecksAllWorkflowIDs(t *testing.T) {
+	c := &Client{data: t.TempDir()}
+	stages := asObject(builtInPreset()["stage_models"])
+	nodeModel := object{"provider": "codex", "native_model": "offline-model", "reasoning_level": "high"}
+	req := object{"name": "test", "stage_models": stages, "workflow": object{"nodes": []any{object{"model": nodeModel}}}}
+	for _, model := range []object{asObject(stages["implement"]), nodeModel} {
+		saved := model["native_model"]
+		model["native_model"] = "bad+id"
+		if result := c.changePreset("savePreset", req); result["ok"] != false {
+			t.Fatal("invalid model saved", result)
+		}
+		model["native_model"] = saved
+	}
+	if _, err := os.Stat(c.presetPath()); !os.IsNotExist(err) {
+		t.Fatal("invalid preset written", err)
+	}
+	if result := c.changePreset("savePreset", req); result["ok"] != true {
+		t.Fatal(result)
 	}
 }

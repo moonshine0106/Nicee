@@ -1,6 +1,7 @@
-import { memo, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Code, FileText, ShieldAlert } from "reicon-react";
 import type { WorkflowCandidateDto, WorkflowCandidateDiffPageDto } from "../../shared/types";
+import { pageEnd } from "../../state/nodeOutput";
 import { NiceIcon } from "../ui/NiceIcon";
 import { StudioNotice } from "../ui/StudioNotice";
 
@@ -11,11 +12,64 @@ export interface DiffState {
   error?: string;
 }
 
-export function matchesCandidate(page: WorkflowCandidateDiffPageDto, candidate: WorkflowCandidateDto) {
+export function matchesCandidate(page: WorkflowCandidateDiffPageDto | WorkflowCandidateDto, candidate: WorkflowCandidateDto) {
   return page.candidate_id === candidate.candidate_id &&
     page.target_base_commit_sha === candidate.target_base_commit_sha &&
     page.candidate_head_sha === candidate.candidate_head_sha &&
     page.diff_sha256 === candidate.diff_sha256;
+}
+
+export function useCandidateDiff(missionHandle: string) {
+  const [diffByCandidateId, setDiffByCandidateId] = useState<Record<string, DiffState>>({});
+  // Object identity distinguishes overlapping requests even if a revision returns.
+  const pending = useRef(new Map<string, { candidate: WorkflowCandidateDto }>());
+  useLayoutEffect(() => {
+    const requests = pending.current;
+    return () => requests.clear();
+  }, [missionHandle]);
+  const loadCandidateDiff = useCallback(
+    async (candidate: WorkflowCandidateDto, append: boolean) => {
+      const id = candidate.candidate_id;
+      const existing = diffByCandidateId[id];
+      const active = pending.current.get(id);
+      if (active && matchesCandidate(active.candidate, candidate)) return;
+      let offset = 0;
+      if (append) {
+        if (!existing?.page || !matchesCandidate(existing.page, candidate) ||
+            !existing.page.has_more || existing.page.next_offset == null) return;
+        offset = existing.page.next_offset;
+      }
+      const request = { candidate };
+      pending.current.set(id, request);
+      const update = (value: DiffState) => {
+        if (pending.current.get(id) === request) setDiffByCandidateId(cur => ({ ...cur, [id]: value }));
+      };
+      const prefix = append ? existing.text : "";
+      update({ page: append ? existing.page : undefined, text: prefix, loading: true });
+      try {
+        const res = await window.niceDesktop.getWorkflowCandidateDiff({
+          mission_handle: missionHandle,
+          candidate_id: id,
+          offset_chars: offset,
+          limit_chars: 60_000,
+        });
+        const page = res.page;
+        if (!res.ok || !page || !matchesCandidate(page, candidate) || page.offset_chars !== offset ||
+          pageEnd(offset, page.diff_chunk, page) === null ||
+          (append && page.total_chars !== existing.page?.total_chars)) {
+          update({ text: "", loading: false, error: res.error?.message ?? "Diff 已变化或不可用，请重新加载。" });
+          return;
+        }
+        update({ page, text: prefix + page.diff_chunk, loading: false });
+      } catch {
+        update({ text: "", loading: false, error: "读取失败，请检查工作区连接后重试。" });
+      } finally {
+        if (pending.current.get(id) === request) pending.current.delete(id);
+      }
+    },
+    [missionHandle, diffByCandidateId],
+  );
+  return { diffByCandidateId, loadCandidateDiff };
 }
 
 // Preserve the exact patch text, including lines split between pages. Numbers are CSS gutters.

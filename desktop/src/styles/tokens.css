@@ -52,7 +52,6 @@
   --fs-caption: 0.75rem;
   --fs-ui: 0.8125rem;
   --fs-heading: 1.25rem;
-  --fs-display: 1.75rem;
   --fs-title: 1.125rem; /* 18px */
   --fs-body: 1rem; /* 16px */
   --fs-sm: 0.875rem; /* 14px */
@@ -66,13 +65,11 @@
   --sp-6: 24px;
   --sp-7: 28px;
   --sp-8: 32px;
-  --sp-12: 48px;
 
   /* Control and panel radii */
   --radius-xs: 6px;
   --radius-sm: 8px;
   --radius-md: 12px;
-  --radius-lg: 16px;
   --radius-dialog: 18px;
   --radius-pill: 9px;
 

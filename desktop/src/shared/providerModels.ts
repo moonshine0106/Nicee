@@ -1,8 +1,6 @@
 import { ACTIVE_PROVIDERS, providerLabel, type ModelCatalogEntry, type StageModelSelection } from "./types";
 
-export function firstModelForProvider(catalog: ModelCatalogEntry[], provider: StageModelSelection["provider"]) {
-  return catalog.find(m => m.provider === provider && m.available) ?? catalog.find(m => m.provider === provider);
-}
+export const REASONING_FALLBACK = ["low", "medium", "high", "xhigh"];
 
 export function modelChoices<T extends ModelCatalogEntry>(catalog: T[], selected: StageModelSelection): T[] {
   // Keep a previously saved selection visible even if the latest scan did not find it.

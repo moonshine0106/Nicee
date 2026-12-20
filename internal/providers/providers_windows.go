@@ -9,10 +9,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
+
+	"nice.studio/mygo/internal/modelpolicy"
 )
 
 type Object = map[string]any
@@ -21,7 +22,6 @@ type Request struct {
 	Dir, Prompt  string
 	ReadOnly     bool
 	Forbidden    []string
-	Images       []string
 	InlineImages [][]byte
 	Approve      func(context.Context, Object) bool
 	Progress     func(string)
@@ -33,19 +33,18 @@ type Result struct {
 }
 
 const (
-	dsh      = "deepseek_harness"
+	dsh      = modelpolicy.DSH
 	agy      = "antigravity"
 	code     = "codex"
 	open     = "opencode"
 	claude   = "claude_code"
-	OpenKodo = "openkodo/deepseek-v4.1-flash-1214"
+	OpenKodo = modelpolicy.OpenKodo
 )
 
 var invalid = errors.New("模型未确认请求的模型、档位或权限边界，已停止调用")
 var protocol = errors.New("模型协议响应不完整，已停止本次调用")
 var disabled = errors.New("当前环境已禁用真实模型")
 var missing = errors.New("未找到本机命令行客户端")
-var validID = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9._:/@+-]{0,149}$`)
 
 type spec struct {
 	provider, name, exe, override string
@@ -113,7 +112,7 @@ func (s spec) command() ([]string, error) {
 			if !exists(path) {
 				continue
 			}
-			if filepath.Ext(path) == ".exe" {
+			if strings.EqualFold(filepath.Ext(path), ".exe") {
 				return []string{path}, nil
 			}
 			node, _ := exec.LookPath("node.exe")
@@ -126,17 +125,11 @@ func (s spec) command() ([]string, error) {
 	}
 	return nil, missing
 }
-func permitted(provider, id string) bool {
-	if provider == dsh {
-		return id == OpenKodo
-	}
-	value := strings.ToLower(id)
-	return slices.Contains([]string{agy, open, code, claude}, provider) && os.Getenv("NICE_MYGO_PROVIDERS") == "all" && !strings.Contains(value, "deepseek") && !strings.Contains(value, "openkodo")
-}
+func permitted(provider, id string) bool { return modelpolicy.Allowed(provider, id) }
 
 func Allowed(model Object) bool {
 	id := str(model["native_model"])
-	return validID.MatchString(id) && permitted(str(model["provider"]), id)
+	return permitted(str(model["provider"]), id)
 }
 
 type session struct {
@@ -153,7 +146,7 @@ type session struct {
 }
 
 func (s *session) addModel(id, label string, levels []string) {
-	if !validID.MatchString(id) || !permitted(s.provider, id) || len(levels) == 0 {
+	if !permitted(s.provider, id) || len(levels) == 0 {
 		return
 	}
 	for _, entry := range s.catalog {
@@ -163,7 +156,7 @@ func (s *session) addModel(id, label string, levels []string) {
 	}
 	values := []any{}
 	for _, level := range levels {
-		if validID.MatchString(level) {
+		if modelpolicy.ValidID(level) {
 			values = append(values, level)
 		}
 	}
@@ -207,7 +200,7 @@ func (s *session) run(argv []string) error {
 }
 func Run(ctx context.Context, r Request) (Result, error) {
 	provider, id, level := str(r.Model["provider"]), str(r.Model["native_model"]), str(r.Model["reasoning_level"])
-	if !validID.MatchString(id) || !permitted(provider, id) || !validID.MatchString(level) || strings.TrimSpace(r.Prompt) == "" || !filepath.IsAbs(r.Dir) {
+	if !permitted(provider, id) || !modelpolicy.ValidID(level) || strings.TrimSpace(r.Prompt) == "" || !filepath.IsAbs(r.Dir) {
 		return Result{}, invalid
 	}
 	if os.Getenv("NICE_ALLOW_LIVE_MODELS") == "0" {
@@ -257,7 +250,7 @@ func Discover(ctx context.Context) (Object, error) {
 	}
 	var probes []chan probe
 	for _, sp := range specs {
-		if sp.provider != dsh && os.Getenv("NICE_MYGO_PROVIDERS") != "all" {
+		if !modelpolicy.Enabled(sp.provider) {
 			continue
 		}
 		done := make(chan probe, 1)

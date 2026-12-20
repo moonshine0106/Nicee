@@ -132,18 +132,14 @@ func (c *Client) confirmGateCommands(mode string, commands [][]string) error {
 	return nil
 }
 
-func (c *Client) configureWorkflowGates(args []any) object {
-	req := asObject(argAt(args, 0))
+func (c *Client) configureWorkflowGates(req object) object {
 	payload, err := c.missionParams(req["mission_handle"])
 	if err != nil {
 		return fail(err)
 	}
-	detail, err := c.request("get_mission_detail", payload, requestLimit)
+	detail, err := c.fetchMissionDetail(payload)
 	if err != nil {
 		return fail(err)
-	}
-	if !c.registerLiveDetail(detail) {
-		return fail(&bridgeError{"WORKSPACE_MISMATCH", "任务不属于当前工作区。"})
 	}
 	run := asObject(detail["workflow_run"])
 	if run == nil || run["status"] == "running" {

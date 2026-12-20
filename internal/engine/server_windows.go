@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -55,22 +56,21 @@ func num(v any) int {
 	return n
 }
 func obj(v any) Obj { m, _ := v.(Obj); return m }
+func asAnySlice[T any](items []T) []any {
+	out := make([]any, len(items))
+	for i := range items {
+		out[i] = items[i]
+	}
+	return out
+}
 func arr(v any) []any {
 	switch t := v.(type) {
 	case []any:
 		return t
 	case []Obj:
-		b := make([]any, len(t))
-		for i := range t {
-			b[i] = t[i]
-		}
-		return b
+		return asAnySlice(t)
 	case []string:
-		b := make([]any, len(t))
-		for i := range t {
-			b[i] = t[i]
-		}
-		return b
+		return asAnySlice(t)
 	}
 	return nil
 }
@@ -100,6 +100,7 @@ func errorCode(err error) string {
 }
 
 type Server struct {
+	viewSeq                                                                atomic.Uint64
 	actionMu                                                               sync.Mutex
 	repo, branch, common, handle, dbPath, stateDir, manifest, gitExe, home string
 	mock                                                                   bool
@@ -193,19 +194,7 @@ func (s *Server) register(mid string, generation int) error {
 func (s *Server) rows(q string, args ...any) ([]Obj, error) {
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
-	result, err := s.db.Execute(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	rows := make([]Obj, 0, len(result.Rows))
-	for _, values := range result.Rows {
-		row := Obj{}
-		for j, c := range result.Columns {
-			row[c] = values[j]
-		}
-		rows = append(rows, row)
-	}
-	return rows, nil
+	return flowRows(s.db, q, args...)
 }
 func (s *Server) one(q string, args ...any) (Obj, error) {
 	rows, err := s.rows(q, args...)
@@ -223,20 +212,7 @@ func (s *Server) exec(q string, args ...any) error {
 func (s *Server) tx(fn func(*storedb.DB) error) error {
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
-	db := s.db
-	if _, err := db.Execute("BEGIN IMMEDIATE"); err != nil {
-		return err
-	}
-	defer func() {
-		if db.InTransaction() {
-			db.Execute("ROLLBACK")
-		}
-	}()
-	if err := fn(db); err != nil {
-		return err
-	}
-	_, err := db.Execute("COMMIT")
-	return err
+	return s.db.Tx(fn)
 }
 func (s *Server) send(frame Obj) {
 	data, e := json.Marshal(frame)
@@ -251,13 +227,15 @@ func (s *Server) send(frame Obj) {
 	s.out.Write(append(data, '\n'))
 }
 func (s *Server) emit(event string, p Obj) { s.send(Obj{"event": event, "payload": p}) }
-func (s *Server) notify(mid string) {
-	if d, e := s.detail(mid); e == nil {
+func (s *Server) notify(mid string) (Obj, error) {
+	d, e := s.detail(mid)
+	if e == nil {
 		s.emit("mission_state_changed", Obj{"detail": d})
 		if a := obj(d["pending_approval"]); a != nil {
 			s.emit("approval_requested", Obj{"approval": a})
 		}
 	}
+	return d, e
 }
 func (s *Server) dispatch(ctx context.Context, method string, p Obj) (Obj, error) {
 	switch method {

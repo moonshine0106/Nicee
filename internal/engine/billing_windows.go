@@ -2,7 +2,7 @@ package engine
 
 // SUM without COALESCE preserves the distinction between zero usage and an
 // unavailable measurement. Keep observed and estimated calls separate.
-func (s *Server) viewBilling(mid string, bundle Obj, terminal bool) error {
+func viewBilling(s viewQueries, mid string, bundle Obj, terminal bool) error {
 	totals, err := s.one(`SELECT count(*) total_calls,count(*) FILTER (WHERE usage_observation='observed') observed_calls,
  count(*) FILTER (WHERE usage_observation='estimated') estimated_calls,count(*) FILTER (WHERE rate_limited=1) rate_limited_calls,
  round(coalesce(sum(duration_s),0),3) total_duration_s,sum(input_tokens) observed_input_tokens,

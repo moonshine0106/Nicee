@@ -6,6 +6,18 @@ export function nodeOutputKey(run: NodeAttempt): string {
   return JSON.stringify([run.mission_id, run.node_id, run.attempt_no]);
 }
 
+// Offsets are Go rune counts. Iterate by code point without allocating an array.
+export function pageEnd(offset: number, text: string, page: { total_chars: number; next_offset: number | null; has_more: boolean }) {
+  const { total_chars: total, has_more: more, next_offset: next } = page;
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(total) ||
+      offset > total || typeof text !== "string") return null;
+  let end = offset;
+  for (const _ of text) end++;
+  if (end > total || more !== (end < total) ||
+      (more ? end === offset || next !== end : next !== null)) return null;
+  return end;
+}
+
 export async function readNodeOutput(
   getPage: NiceDesktopApi["getWorkflowNodeOutput"],
   missionHandle: string,
@@ -23,14 +35,11 @@ export async function readNodeOutput(
       limit: 120_000,
     });
     if (!ok || !chunk) throw new Error(error?.message ?? "加载完整输出失败");
-    // Python slices by Unicode code point, not UTF-16 code unit.
-    const end = offset + Array.from(chunk.output_text).length;
+    const end = pageEnd(offset, chunk.output_text, chunk);
     total ??= chunk.total_chars;
     if (chunk.mission_id !== run.mission_id || chunk.node_id !== run.node_id ||
         chunk.attempt_no !== run.attempt_no || chunk.offset !== offset ||
-        !Number.isSafeInteger(total) || chunk.total_chars !== total || end > total ||
-        chunk.has_more !== (end < total) || chunk.next_offset !== (chunk.has_more ? end : null) ||
-        (chunk.has_more && end === offset)) {
+        chunk.total_chars !== total || end === null) {
       throw new Error("节点输出与当前执行记录或分页位置不符，请重试。");
     }
     chunks.push(chunk.output_text);

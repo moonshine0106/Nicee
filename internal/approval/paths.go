@@ -59,7 +59,7 @@ var drive = regexp.MustCompile(`^[A-Za-z]:`)
 
 type matchers []*regexp.Regexp
 
-func (p policy) globs() matchers {
+func (p Policy) globs() matchers {
 	var raw []string
 	if json.Unmarshal([]byte(p.Globs), &raw) != nil || len(raw) > 64 {
 		return nil
@@ -145,7 +145,7 @@ func ambiguousWindowsPath(raw string) bool {
 	return false
 }
 
-func (s snapshot) checkPath(t pathFact, policyMode bool, globs matchers) outcome {
+func (s Snapshot) checkPath(t PathFact, policyMode bool, globs matchers) Outcome {
 	prefix := "Hard-denied: "
 	if policyMode {
 		prefix = "Hard-denied by policy path guard: "
@@ -188,17 +188,24 @@ func (s snapshot) checkPath(t pathFact, policyMode bool, globs matchers) outcome
 	return prompt(fmt.Sprintf("Path `%s` is outside project policy `allowed_write_globs`; human confirmation required.", rel))
 }
 
-func (s snapshot) diff() map[string]any {
+type DiffResult struct {
+	Valid  bool
+	Reason string
+	Paths  []string
+}
+
+func CheckDiff(globsJSON string, protectedPaths, files []string) DiffResult {
 	paths := []string{}
-	result := func(why string) map[string]any {
-		return map[string]any{"valid": why == "OK", "reason": why, "paths": paths}
+	result := func(why string) DiffResult { return DiffResult{why == "OK", why, paths} }
+	if protectedPaths == nil || files == nil {
+		return result("INVALID_APPROVAL_SNAPSHOT")
 	}
-	if len(s.Diff) == 0 {
+	if len(files) == 0 {
 		return result("POLICY_AUTO_MERGE_EMPTY_DIFF")
 	}
-	globs := s.Policy.globs()
+	globs := Policy{Globs: globsJSON}.globs()
 	seen := map[string]bool{}
-	for _, raw := range s.Diff {
+	for _, raw := range files {
 		if strings.ContainsAny(raw, "\x00\r\n") || strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, `\`) || drive.MatchString(raw) || ambiguousWindowsPath(raw) {
 			return result("POLICY_AUTO_MERGE_INVALID_PATH:" + raw)
 		}
@@ -212,7 +219,7 @@ func (s snapshot) diff() map[string]any {
 			paths = append(paths, norm)
 			seen[norm] = true
 		}
-		if pat := protected(norm, s.PolicyProtected); pat != "" {
+		if pat := protected(norm, protectedPaths); pat != "" {
 			return result(fmt.Sprintf("POLICY_AUTO_MERGE_PROTECTED_PATH:%s (%s)", norm, pat))
 		}
 		if !globs.matches(norm) {

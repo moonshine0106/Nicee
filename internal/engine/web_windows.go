@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"image/jpeg"
 	"io"
+	"maps"
 	"mime"
 	"net"
 	"net/http"
@@ -50,7 +51,7 @@ func webAssets(tree []byte) map[string]string {
 			continue
 		}
 		parts := strings.Fields(metadata)
-		if len(parts) != 4 || parts[0] != "100644" && parts[0] != "100755" || parts[1] != "blob" || !iterationSHA.MatchString(parts[2]) {
+		if len(parts) != 4 || parts[0] != "100644" && parts[0] != "100755" || parts[1] != "blob" || !commitID.MatchString(parts[2]) {
 			continue
 		}
 		size, err := strconv.Atoi(parts[3])
@@ -102,7 +103,7 @@ type webAccess struct {
 
 func (s *Server) webServe(ctx context.Context, c Obj, entry string) (*webAccess, error) {
 	sha := str(c["candidate_head_sha"])
-	if !iterationSHA.MatchString(sha) {
+	if !commitID.MatchString(sha) {
 		return nil, webUnavailable
 	}
 	git, err := s.runner(ctx, s.repo)
@@ -347,11 +348,7 @@ func (s *Server) webGateKey(c Obj) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	ids := []string{}
-	for _, row := range rows {
-		ids = append(ids, str(row["gate_evidence_id"]))
-	}
-	return digest(jsonText(ids)), nil
+	return gateIDs(rows), nil
 }
 func (s *Server) webGate(ctx context.Context, mid string, c Obj, gatesSHA string) error {
 	if c["mission_id"] != mid {
@@ -432,9 +429,7 @@ func (s *Server) webCheck(ctx context.Context, mid string, c Obj) (Obj, error) {
 	defer func() { s.webMu.Lock(); delete(s.checks, request); s.webMu.Unlock() }()
 	payload := preview.access
 	payload["request"] = request
-	for k, v := range goals {
-		payload[k] = v
-	}
+	maps.Copy(payload, goals)
 	if len(steps) > 0 {
 		payload["steps"] = steps
 	}

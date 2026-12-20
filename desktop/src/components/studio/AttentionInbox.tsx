@@ -1,5 +1,4 @@
 import type { AttentionItem } from "../../state/missionAttention";
-import "./attentionInbox.css";
 
 export function AttentionInbox({ items, disabled, onOpen }: {
   items: AttentionItem[];

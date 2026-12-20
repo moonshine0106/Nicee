@@ -21,14 +21,24 @@ async function newPage() {
     const page = await rpc(0, "open");
     let pending = Promise.resolve();
     const call = (action, params) => pending.then(() => rpc(page, action, params));
+    function send(event) {
+        pending = call("input", event);
+        pending.catch(() => {}); // The next page operation propagates a failed input.
+    }
     return {
-        sendInputEvent(event) {
-            pending = call("input", event);
-            // The callers of this Electron-compatible method read the outcome later.
-            pending.catch(() => {});
+        evaluate(fn, ...args) {
+            // Only local probe functions are code. All step data is serialized as JSON.
+            const encoded = args.map(arg => typeof arg === "function" ? `(${arg})` : JSON.stringify(arg) ?? "null");
+            return call("evaluate", { code: `(${fn})(${encoded.join(",")})` });
         },
-        executeJavaScriptInIsolatedWorld(_id, [{ code }]) {
-            return call("evaluate", { code });
+        click({ x, y }) {
+            for (const type of ["mouseMove", "mouseDown", "mouseUp"]) send({ type, x, y });
+        },
+        key(code) {
+            const keyCode = code.replace(/^Arrow/, "");
+            send({ type: "keyDown", keyCode });
+            if (code === "Enter" || code === "Space") send({ type: "char", keyCode: code === "Enter" ? "\r" : " " });
+            send({ type: "keyUp", keyCode });
         },
         insertText: (text) => call("insert", { text }),
         reload: () => call("reload"),
@@ -52,11 +62,11 @@ function framesChanged(a, b) {
     return false;
 }
 
-async function checkLegacy(access) {
+async function checkLegacy(access, includeImage) {
     const page = await newPage();
     const verified = [];
     const unverified = [];
-    const inspect = () => page.executeJavaScriptInIsolatedWorld(1001, [{ code: "(" + inspectPage.toString() + ")()" }]);
+    const inspect = () => page.evaluate(inspectPage);
     try {
         await delay(650);
         const state = await inspect();
@@ -99,7 +109,7 @@ async function checkLegacy(access) {
         }
         if (access.visual || access.animation) unverified.push("主体身份、外观与动作是否符合愿望");
         return { status: errors.size ? "failed" : "passed", verified, unverified, errors: [...errors],
-            image: await page.jpeg(screenshot, 600000), interactions };
+            image: includeImage ? await page.jpeg(screenshot, 600000) : undefined, interactions };
     } finally {
         await page.close();
     }
@@ -121,7 +131,7 @@ async function checkStructured(steps) {
 
 async function runCheck(access) {
     const steps = parseWebInteractionSteps(access.steps);
-    const legacy = await checkLegacy(access);
+    const legacy = await checkLegacy(access, !steps?.length);
     if (!steps?.length) return legacy;
     const structured = await checkStructured(steps);
     const stopped = structured.steps.find(step => step.status !== "passed");

@@ -1,4 +1,4 @@
-export type BridgeErrorCode =
+type BridgeErrorCode =
   | "DB_NOT_FOUND"
   | "DB_BUSY"
   | "DB_ERROR"
@@ -23,7 +23,7 @@ export interface BridgeErrorPayload {
 
 export type ThemePreference = "system" | "light" | "dark";
 
-export interface AppMeta {
+interface AppMeta {
   theme: ThemePreference;
   appName: string;
   version: string;
@@ -41,7 +41,6 @@ export const ACTIVE_PROVIDERS = Object.keys(PROVIDER_LABELS) as ModelProvider[];
 export function providerLabel(id: string) {
   return Object.hasOwn(PROVIDER_LABELS, id) ? PROVIDER_LABELS[id as ModelProvider] : id;
 }
-export type ReasoningLevel = "off" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
 export type WorkflowNodeKind = "plan" | "execute" | "review" | "summarize";
 export type ExecuteNodeMode = "answer" | "modify_code";
 export type ReviewNodeTarget = "auto" | "plan" | "candidate_diff" | "review_feedback";
@@ -55,7 +54,7 @@ export interface StageModelSelection {
   is_custom?: boolean;
 }
 
-export interface WorkflowNodePosition {
+interface WorkflowNodePosition {
   x: number;
   y: number;
 }
@@ -84,7 +83,7 @@ export interface WorkflowEdgeDto {
   target_node_id: string;
 }
 
-export type ReviewMode = "light" | "standard" | "strict";
+type ReviewMode = "light" | "standard" | "strict";
 
 export interface WorkflowGraphDto {
   delivery_mode?: "auto_merge" | "confirm" | "candidate" | "competition";
@@ -94,7 +93,7 @@ export interface WorkflowGraphDto {
   edges: WorkflowEdgeDto[];
 }
 
-export type WorkflowValidationCode =
+type WorkflowValidationCode =
   | "EMPTY_GRAPH"
   | "INVALID_COMPETITION"
   | "DUPLICATE_NODE_ID"
@@ -122,7 +121,7 @@ export interface WorkflowValidationResult {
   errorEdgeIds: string[];
 }
 
-export type WorkflowAdvisoryCode =
+type WorkflowAdvisoryCode =
   | "CROSS_PROVIDER_HIGH_RISK_MIX"
   | "MULTI_CANDIDATE_DIRECT_REVIEW"
   | "DEFERRED_GATE_WITHOUT_DOWNSTREAM_GATE_NODE";
@@ -154,10 +153,10 @@ export interface MissionPreset {
 }
 
 export type GateMode = "local" | "strict_offline";
-export type GateSource = "auto" | "manual";
-export type AutoRouteMode = "off" | "template";
+type GateSource = "auto" | "manual";
+type AutoRouteMode = "off" | "template";
 
-export interface GateEnvironmentDto {
+interface GateEnvironmentDto {
   local_ready: boolean;
   strict_offline_ready: boolean;
   strict_offline_network_policy: string;
@@ -195,6 +194,7 @@ export interface BoundWorkspaceInfo {
 }
 
 export interface MissionSummaryDto {
+  view_seq?: string; // Desktop session read order, separate from task ownership.
   parent_mission_id?: string;
   source_version?: number;
   source_node?: string;
@@ -225,7 +225,7 @@ export interface ModelSpeechChunk {
   native_model: string | null;
 }
 
-export interface ModelSpeechPage {
+interface ModelSpeechPage {
   chunks: ModelSpeechChunk[];
   cursor: string;
   has_more: boolean;
@@ -253,6 +253,8 @@ export function approvalChangedDuringRead(
   before: MissionDetailDto | null | undefined, current: MissionDetailDto | null | undefined, incoming: MissionDetailDto,
 ): boolean {
   const s = incoming.summary;
+  if (current?.summary.view_seq && s.view_seq && current.summary.owner_generation === s.owner_generation &&
+      compareDecimalSeq(s.view_seq, current.summary.view_seq) > 0) return false;
   return Boolean(current && current.summary.mission_handle === s.mission_handle &&
     current.summary.workspace_handle === s.workspace_handle && current.summary.mission_id === s.mission_id &&
     current.summary.owner_generation >= s.owner_generation &&
@@ -281,8 +283,8 @@ export interface ApprovalPromptDto {
   created_at: string;
 }
 
-export type WorkflowRunStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | "paused_for_human";
-export type WorkflowNodeRunStatus =
+type WorkflowRunStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | "paused_for_human";
+type WorkflowNodeRunStatus =
   | "pending"
   | "ready"
   | "running"
@@ -294,9 +296,9 @@ export type WorkflowNodeRunStatus =
   | "failed"
   | "blocked"
   | "cancelled";
-export type WorkflowReviewVerdict = "approved" | "changes_requested" | "needs_human";
+type WorkflowReviewVerdict = "approved" | "changes_requested" | "needs_human";
 
-export interface WorkflowNodeInputSourceDto {
+interface WorkflowNodeInputSourceDto {
   source_node_id: string;
   title: string;
   kind: WorkflowNodeKind | string;
@@ -307,6 +309,28 @@ export interface WorkflowNodeInputSourceDto {
   output_truncated?: boolean;
   candidate_id?: string;
   candidate_head_sha?: string;
+}
+
+interface WorkflowNodeOutput {
+  summary?: string;
+  verdict_summary?: string;
+  acceptance_criteria?: string[] | null;
+  suggestions?: string[];
+  blocking_issues?: (string | Partial<Record<"id" | "title" | "requirement" | "impact" | "evidence" | "verification", string>>)[];
+  resolved_ids?: string[];
+  unverified?: string[];
+  l2_failure_category?: string;
+  l2_failure_reason?: string;
+  l2_failure_summary?: string;
+}
+
+interface WorkflowConflictInfo {
+  review_substitute?: { from: string; reason: string };
+  review_timeout_retry?: boolean;
+  conflicted_files?: string[];
+  candidates?: { candidate_id: string; node_id: string; candidate_head_sha?: string }[];
+  probe_state?: string;
+  available_actions?: RecoverWorkflowWriteNodeAction[];
 }
 
 export interface WorkflowNodeRunDto {
@@ -325,7 +349,7 @@ export interface WorkflowNodeRunDto {
   output_text: string;
   output_char_count?: number;
   output_truncated?: boolean;
-  output_json: Record<string, unknown>;
+  output_json: WorkflowNodeOutput;
   error_code: string | null;
   error_message: string | null;
   worktree_path?: string | null;
@@ -335,12 +359,12 @@ export interface WorkflowNodeRunDto {
   candidate_id?: string | null;
   candidate_head_sha?: string | null;
   parent_candidate_ids?: string[];
-  conflict_info?: Record<string, unknown>;
+  conflict_info?: WorkflowConflictInfo;
   started_at: string | null;
   ended_at: string | null;
 }
 
-export interface WorkflowCandidateGateDto {
+interface WorkflowCandidateGateDto {
   gate_evidence_id: string;
   gate_id: string;
   gate_index: number;
@@ -357,7 +381,7 @@ export interface WorkflowCandidateGateDto {
   created_at: string;
 }
 
-export interface WorkflowCandidateReviewDto {
+interface WorkflowCandidateReviewDto {
   candidate_id?: string;
   mission_id?: string;
   gate_commands_sha256?: string;
@@ -383,7 +407,7 @@ export interface WorkflowCandidateReviewDto {
   created_at: string;
 }
 
-export interface WorkflowMergeAuthorizationDto {
+interface WorkflowMergeAuthorizationDto {
   approval_id: string;
   candidate_id: string;
   receipt_id: string;
@@ -398,7 +422,7 @@ export interface WorkflowMergeAuthorizationDto {
   created_at: string;
 }
 
-export interface WorkflowCandidateMergeSnapshotDto {
+interface WorkflowCandidateMergeSnapshotDto {
   same_provider_review?: boolean;
   diff_truncated?: boolean;
   mission_id: string;
@@ -429,7 +453,7 @@ export interface GateFailureDto {
   summary: string;
 }
 
-export interface AutoGateDetectionDto {
+interface AutoGateDetectionDto {
   status: "ready" | "no_tests_found" | "env_unsupported" | string;
   commands: Array<{ gate_name: string; argv: string[] }>;
   reason: string;
@@ -452,7 +476,7 @@ export interface AcceptanceCriterionDto {
   verification: string;
 }
 
-export interface WebInteractionDto {
+interface WebInteractionDto {
   kind: "speed" | "playback" | "theme" | "persistTheme" | "range";
   label: string;
   status: VerificationStatus;
@@ -462,7 +486,7 @@ export interface WebInteractionDto {
   detail: string;
 }
 
-export interface WebStepDto {
+interface WebStepDto {
   index: number;
   action: "input" | "click" | "key" | "range" | "reload" | "capture" | "assert";
   status: VerificationStatus;
@@ -541,7 +565,7 @@ export interface WorkflowCandidateDiffPageDto {
   diff_chunk: string;
 }
 
-export interface WorkflowNodeOutputChunkDto {
+interface WorkflowNodeOutputChunkDto {
   mission_id: string;
   node_id: string;
   attempt_no: number;
@@ -555,42 +579,43 @@ export interface WorkflowNodeOutputChunkDto {
   output_text: string;
 }
 
-export interface WorkflowNodeOutputResult {
+interface WorkflowNodeOutputResult {
   ok: boolean;
   chunk?: WorkflowNodeOutputChunkDto;
   error?: BridgeErrorPayload;
 }
 
 export type RetentionPolicy = "keep" | "flexible" | "retired";
-export interface InheritedRequirement {
+interface InheritedRequirement {
   id: string;
   requirement: string;
   policy: RetentionPolicy;
   previous_status: VerificationStatus;
   recommendation?: { kind: "keep" | "replace" | "retire"; policy: RetentionPolicy; reason: string };
 }
-export interface IterationRef { candidate_id: string; candidate_head_sha: string }
+interface IterationRef { candidate_id: string; candidate_head_sha: string }
 export interface VersionRef extends IterationRef { mission_handle: string }
-export interface FileChanges {
+interface FileChanges {
   changes: Array<{path: string; status: "A" | "D" | "M" | "T"}>;
   truncated: boolean;
 }
-export interface IterationSource extends IterationRef {
+interface IterationSource extends IterationRef {
   mission_id: string;
   node_id: string;
   version_no: number;
 }
-export interface IterationInput {
+interface IterationInput {
   source: IterationRef | null;
   policies: Record<string, RetentionPolicy>;
 }
 export interface IterationChoice extends IterationInput { route: string; token: string }
+interface PlannedRequirement { requirement: string; reason: string; replaces_id?: string }
 export interface IterationPreview {
   source: IterationSource | null;
   target_branch: string;
   target_sha: string;
   requirements: InheritedRequirement[];
-  new_requirements?: Array<{ requirement: string; reason: string; replaces_id?: string }>;
+  new_requirements?: PlannedRequirement[];
   recommended: string;
   reason: string;
   options: Array<{ id: string; label: string; description: string; calls: number; delivery_mode?: string }>;
@@ -600,7 +625,7 @@ export interface WorkflowRunDetailDto {
   iteration?: {
     source: IterationSource | null;
     requirements: InheritedRequirement[];
-    new_requirements?: Array<{ requirement: string; reason: string; replaces_id?: string }>;
+    new_requirements?: PlannedRequirement[];
     route: string;
     label: string;
     calls: number;
@@ -635,9 +660,9 @@ export interface WorkflowRunDetailDto {
   updated_at: string;
 }
 
-export type ObservationKind = "observed" | "estimated" | "unknown" | "partial";
+type ObservationKind = "observed" | "estimated" | "unknown" | "partial";
 
-export interface MissionProviderTelemetryDto {
+interface MissionProviderTelemetryDto {
   provider: string;
   call_count: number;
   observed_call_count: number;
@@ -666,7 +691,7 @@ export interface ProjectBill {
   planning_calls: number;
 }
 
-export interface MissionTelemetrySummaryDto {
+interface MissionTelemetrySummaryDto {
   mission_id: string;
   observation: ObservationKind | string;
   total_calls: number;
@@ -684,7 +709,7 @@ export interface MissionTelemetrySummaryDto {
   gate_timing?: { record_count: number; timed_count: number; duration_s: number | null };
 }
 
-export interface ProviderQuotaSnapshotDto {
+interface ProviderQuotaSnapshotDto {
   provider: string;
   limit_id: string;
   plan_type: string;
@@ -701,7 +726,7 @@ export interface ProviderQuotaSnapshotDto {
   observed_at: string;
 }
 
-export interface MissionBudgetSummaryDto {
+interface MissionBudgetSummaryDto {
   mission_id: string;
   reserved_calls: number;
   dispatched_calls: number;
@@ -740,6 +765,13 @@ export interface MissionDetailDto {
 
 export type WorkflowEvent =
   | {
+      type: "speech_available";
+      workspace_handle: string;
+      mission_handle: string;
+      owner_generation: number;
+      cursor: string;
+    }
+  | {
       type: "mission_events_batch";
       mission_handle: string;
       events: MissionEventDto[];
@@ -758,13 +790,16 @@ export type WorkflowEvent =
       error?: BridgeErrorPayload | null;
     };
 
-export interface SelectWorkspaceOutcome {
+interface SelectWorkspaceOutcome {
   cancelled: boolean;
   workspace?: BoundWorkspaceInfo;
   error?: BridgeErrorPayload;
 }
 
-export interface SavePresetRequest {
+export const BUILTIN_PRESET_ID = "default-three-model-loop";
+export type WorkflowPresetDraft = Omit<SavePresetRequest, "workflow_version"> & { workflow: WorkflowGraphDto };
+
+interface SavePresetRequest {
   preset_id?: string;
   name: string;
   stage_models: Record<StageId, StageModelSelection>;
@@ -781,7 +816,7 @@ export interface WishFile {
   data: string;
 }
 
-export interface LaunchMissionRequest {
+interface LaunchMissionRequest {
   attachments?: WishFile[];
   review_mode?: ReviewMode;
   gate_mode?: GateMode;
@@ -856,7 +891,7 @@ export interface ProjectPolicyResult {
   error?: BridgeErrorPayload;
 }
 
-export interface PreviewWorkflowRouteRequest {
+interface PreviewWorkflowRouteRequest {
   workspace_handle: string;
   goal: string;
   allow_write?: boolean;
@@ -864,7 +899,7 @@ export interface PreviewWorkflowRouteRequest {
   gate_commands?: string[][];
 }
 
-export interface WorkflowRouteWarningDto {
+interface WorkflowRouteWarningDto {
   code: string;
   severity: string;
   message: string;
@@ -891,14 +926,14 @@ export interface WorkflowRoutePreviewDto {
   planner_calls_used?: number;
 }
 
-export interface PreviewWorkflowRouteResult {
+interface PreviewWorkflowRouteResult {
   ok: boolean;
   auto_route_enabled?: boolean;
   route?: WorkflowRoutePreviewDto;
   error?: BridgeErrorPayload;
 }
 
-export interface GenerateWorkflowDagResult {
+interface GenerateWorkflowDagResult {
   ok: boolean;
   decision?: WorkflowRoutePreviewDto | null;
   fallback_decision?: WorkflowRoutePreviewDto | null;
@@ -908,7 +943,7 @@ export interface GenerateWorkflowDagResult {
   error?: BridgeErrorPayload;
 }
 
-export type MissionRecoveryAction = "resume" | "force_takeover" | "abort";
+type MissionRecoveryAction = "resume" | "force_takeover" | "abort";
 
 export interface MissionRecoveryRequest {
   mission_handle: string;
@@ -919,7 +954,7 @@ export interface MissionRecoveryRequest {
 
 export type WorkflowCheckpointAction = "continue" | "rework" | "abort";
 
-export interface ConfirmWorkflowCheckpointRequest {
+interface ConfirmWorkflowCheckpointRequest {
   mission_handle: string;
   node_id: string;
   attempt_no: number;
@@ -928,7 +963,7 @@ export interface ConfirmWorkflowCheckpointRequest {
   comment?: string;
 }
 
-export interface ResumeWorkflowQuotaNodeRequest {
+interface ResumeWorkflowQuotaNodeRequest {
   mission_handle: string;
   node_id: string;
   attempt_no: number;
@@ -936,7 +971,7 @@ export interface ResumeWorkflowQuotaNodeRequest {
   clear_cooldown?: boolean;
 }
 
-export interface ResolveApprovalRequest {
+interface ResolveApprovalRequest {
   approval_handle: string;
   mission_handle: string;
   mission_id: string;
@@ -945,21 +980,11 @@ export interface ResolveApprovalRequest {
   decision: "approve" | "deny";
 }
 
-export interface ConfirmCandidateMergeRequest {
-  mission_handle: string;
-  mission_id: string;
-  candidate_id: string;
-  owner_generation: number;
-  receipt_id: string;
-  binding_snapshot_sha256: string;
-  target_base_commit_sha: string;
-  candidate_ref: string;
-  reviewed_candidate_sha: string;
-  target_ref: string;
-  old_target_sha: string;
-  diff_sha256: string;
-  gate_receipt_ids_sha256: string;
-}
+type ConfirmCandidateMergeRequest = Pick<WorkflowCandidateMergeSnapshotDto,
+  "mission_id" | "candidate_id" | "owner_generation" | "receipt_id" | "binding_snapshot_sha256" |
+  "target_base_commit_sha" | "candidate_ref" | "reviewed_candidate_sha" | "target_ref" |
+  "old_target_sha" | "diff_sha256" | "gate_receipt_ids_sha256"
+> & { mission_handle: string };
 
 export type RecoverWorkflowWriteNodeAction =
   | "adopt_committed_candidate"
@@ -967,7 +992,7 @@ export type RecoverWorkflowWriteNodeAction =
   | "retry_clean"
   | "abort";
 
-export interface RecoverWorkflowWriteNodeRequest {
+interface RecoverWorkflowWriteNodeRequest {
   mission_handle: string;
   mission_id: string;
   owner_generation: number;
@@ -976,7 +1001,7 @@ export interface RecoverWorkflowWriteNodeRequest {
   action: RecoverWorkflowWriteNodeAction;
 }
 
-export interface AuthorizeCandidateProtectedPathsRequest {
+interface AuthorizeCandidateProtectedPathsRequest {
   mission_handle: string;
   mission_id: string;
   candidate_id: string;
@@ -996,9 +1021,6 @@ export interface MissionActionResult {
 export interface NiceDesktopApi {
   getAppMeta: () => Promise<AppMeta>;
   setTheme: (theme: ThemePreference) => Promise<boolean>;
-  windowMinimize: () => Promise<void>;
-  windowToggleMaximize: () => Promise<void>;
-  windowClose: () => Promise<void>;
 
   // Mission Studio APIs
   selectWorkspaceDialog: (mode?: "open" | "create") => Promise<SelectWorkspaceOutcome>;
@@ -1025,7 +1047,7 @@ export interface NiceDesktopApi {
   getProjectBill: (missionHandle: string) => Promise<{ok: boolean; bill?: ProjectBill; error?: BridgeErrorPayload}>;
   getVersionFileChanges: (left: VersionRef, right: VersionRef) =>
     Promise<{ok: boolean; error?: BridgeErrorPayload} & Partial<FileChanges>>;
-  getModelSpeech: (missionHandle: string, cursor: string) => Promise<{
+  getModelSpeech: (missionHandle: string, cursor: string, generation: number) => Promise<{
     ok: boolean; page?: ModelSpeechPage; error?: BridgeErrorPayload;
   }>;
   getWorkflowNodeOutput: (req: {
@@ -1040,7 +1062,7 @@ export interface NiceDesktopApi {
   resumeWorkflowQuotaNode: (req: ResumeWorkflowQuotaNodeRequest) => Promise<MissionActionResult>;
   resolveApproval: (
     req: ResolveApprovalRequest,
-  ) => Promise<{ ok: boolean; approved: boolean; cancelled?: boolean; mission?: MissionDetailDto; error?: BridgeErrorPayload }>;
+  ) => Promise<MissionActionResult & { approved: boolean; cancelled?: boolean }>;
   getWorkflowCandidateDiff: (req: {
     mission_handle: string;
     candidate_id: string;
@@ -1071,7 +1093,7 @@ export interface NiceDesktopApi {
   }) => Promise<MissionActionResult>;
   confirmWorkflowCandidateMerge: (
     req: ConfirmCandidateMergeRequest,
-  ) => Promise<{ ok: boolean; merged?: boolean; cancelled?: boolean; mission?: MissionDetailDto; error?: BridgeErrorPayload }>;
+  ) => Promise<MissionActionResult & { merged?: boolean; cancelled?: boolean }>;
   recoverWorkflowWriteNode: (
     req: RecoverWorkflowWriteNodeRequest,
   ) => Promise<MissionActionResult & { cancelled?: boolean }>;
@@ -1087,39 +1109,11 @@ export interface NiceDesktopApi {
   onWorkflowEvent: (cb: (event: WorkflowEvent) => void) => () => void;
 }
 
-const WORKFLOW_HANDLE_RE = /^[wma]_[A-Za-z0-9_-]{1,64}$/;
-const SEQ_DECIMAL_RE = /^(0|[1-9][0-9]{0,19})$/;
-export const MODEL_ID_RE = /^[A-Za-z0-9._:/-]{1,80}$/;
-export const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
-export const GIT_SHA_HEX_RE = /^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$/;
-
-export type OpaqueHandleKind = "w" | "m" | "a";
-
-export function isValidOpaqueHandle(value: unknown, kind: OpaqueHandleKind): value is string {
-  if (typeof value !== "string") {
-    return false;
-  }
-  return value.startsWith(`${kind}_`) && WORKFLOW_HANDLE_RE.test(value);
-}
+export const MODEL_ID_RE = /^[A-Za-z0-9_][A-Za-z0-9._:/-]{0,127}$/;
+export const MODEL_ID_HINT = "模型 ID 限 1–128 位，以字母、数字或下划线开头，其余还可用 . : / -";
 
 export function isValidModelId(value: unknown): value is string {
   return typeof value === "string" && MODEL_ID_RE.test(value);
-}
-
-export function isValidSha256Hex(value: unknown): value is string {
-  return typeof value === "string" && SHA256_HEX_RE.test(value);
-}
-
-export function isValidGitShaHex(value: unknown): value is string {
-  return typeof value === "string" && GIT_SHA_HEX_RE.test(value);
-}
-
-export function isValidSafeInt(value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
-}
-
-export function isValidDecimalSeq(value: unknown): value is string {
-  return typeof value === "string" && SEQ_DECIMAL_RE.test(value);
 }
 
 export function compareDecimalSeq(a: string, b: string): number {

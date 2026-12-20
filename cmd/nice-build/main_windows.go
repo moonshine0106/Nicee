@@ -5,6 +5,7 @@ import (
 	"archive/zip"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -15,9 +16,23 @@ import (
 	"strings"
 	"syscall"
 	"unsafe"
+
+	"nice.studio/mygo/internal/release"
 )
 
-const product = "Nice-0.9.6-MyGo-Windows-x64"
+const product = "Nice-" + release.Version + "-MyGo-Windows-x64"
+const title = "<title>Nice Studio · MyGo " + release.Version + "</title>"
+
+func checkDesktopVersion(data []byte) error {
+	var desktop struct{ Version string }
+	if err := json.Unmarshal(data, &desktop); err != nil {
+		return err
+	}
+	if desktop.Version != release.Version {
+		return fmt.Errorf("desktop/package.json version %q does not match Nice %q", desktop.Version, release.Version)
+	}
+	return nil
+}
 
 var probe = flag.Bool("probe", false, "build an unpacked hidden acceptance copy")
 var verify = flag.Bool("verify", false, "test the product with all model calls disabled")
@@ -111,6 +126,9 @@ func renderer() {
 		if _, e := os.Stat("desktop/node_modules/.bin/vite.cmd"); os.IsNotExist(e) {
 			run("desktop", "npm.cmd", "ci", "--ignore-scripts", "--no-audit", "--no-fund")
 		}
+		if *verify {
+			run("desktop", "npm.cmd", "test")
+		}
 		run("desktop", "npm.cmd", "run", "build")
 	}
 }
@@ -124,7 +142,10 @@ func assets() {
 		panic("unexpected renderer html")
 	}
 	html = strings.Replace(html, "<head>", `<head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; script-src 'self'">`, 1)
-	html = strings.Replace(html, "<title>Nice</title>", "<title>Nice Studio · MyGo 0.9.6</title>", 1)
+	if strings.Count(html, "<title>Nice</title>") != 1 {
+		panic("unexpected renderer title")
+	}
+	html = strings.Replace(html, "<title>Nice</title>", title, 1)
 	html = strings.Replace(html, `<script type="module"`, `<script src="./host.js"></script><script src="./project.js"></script><script src="./bridge.js"></script><script type="module"`, 1)
 	html = strings.Replace(html, "</head>", `<link rel="stylesheet" href="./bridge.css"><link rel="stylesheet" href="./project.css"></head>`, 1)
 	if *probe {
@@ -199,6 +220,7 @@ func main() {
 	if _, e := os.Lstat(stage); !os.IsNotExist(e) {
 		panic("choose a fresh output directory")
 	}
+	must(checkDesktopVersion(read("desktop/package.json")))
 	renderer()
 	must(os.Mkdir("web", 0755))
 	defer os.RemoveAll("web")

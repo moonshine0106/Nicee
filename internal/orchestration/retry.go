@@ -1,28 +1,18 @@
 package orchestration
 
-import "encoding/json"
-
 // The caller first reconciles writes with uncertain side effects. Only a
 // verified clean worktree or a read-only attempt may enter retry planning.
-type retry struct {
-	Cause          string   `json:"cause"`
-	Count          int      `json:"count"`
-	Limit          int      `json:"limit"`
-	Delay          *float64 `json:"delay"`
-	MaxWait        float64  `json:"max_wait"`
-	Blocked        bool     `json:"blocked"`
-	Recovered      bool     `json:"recovered"`
-	Review         bool     `json:"review"`
-	QuotaExhausted bool     `json:"quota_exhausted"`
+type Retry struct {
+	Cause                                      string
+	Count, Limit                               int
+	Delay                                      *float64
+	MaxWait                                    float64
+	Blocked, Recovered, Review, QuotaExhausted bool
 }
 
-func decideRetry(raw json.RawMessage) (any, error) {
-	var r retry
-	if err := json.Unmarshal(raw, &r); err != nil {
-		return nil, err
-	}
+func (r Retry) Action() (string, error) {
 	if r.Count < 0 {
-		return nil, invalid
+		return "", invalid
 	}
 	effect := "pause"
 	switch r.Cause {
@@ -44,7 +34,7 @@ func decideRetry(raw json.RawMessage) (any, error) {
 			effect = "wait"
 		}
 	default:
-		return nil, invalid
+		return "", invalid
 	}
-	return map[string]string{"action": effect}, nil
+	return effect, nil
 }

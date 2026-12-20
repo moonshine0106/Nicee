@@ -39,7 +39,7 @@ func sample(t *testing.T) (root, path, hash string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.close()
+	defer db.Close()
 	for _, q := range []string{
 		"CREATE TABLE missions (mission_id TEXT PRIMARY KEY,repo_root TEXT,repo_common_dir TEXT,target_branch TEXT,status TEXT,owner_generation INTEGER,supervisor_pid INTEGER,supervisor_create_time_ns INTEGER,worker_pid INTEGER,worker_create_time_ns INTEGER,job_tree_cleaned INTEGER)",
 		"CREATE TABLE workflow_runs (mission_id TEXT PRIMARY KEY,snapshot_json TEXT)",
@@ -52,7 +52,7 @@ func sample(t *testing.T) (root, path, hash string) {
 		`INSERT INTO workflow_runs VALUES ('first','{}'),('child','{"parent_mission_id":"first"}')`,
 		"INSERT INTO node_telemetry VALUES(1,'first','a',1.25,20,'observed'),(2,'child','a',2.0,NULL,'unknown'),(3,'child','a',0,12,'estimated'),(4,'sibling','b',0,NULL,'unknown'),(5,'planner','a',3,0,'observed')",
 	} {
-		if err = db.query(q, nil); err != nil {
+		if _, err = db.Execute(q); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -91,10 +91,9 @@ func TestCleanupMatchesGenerationAndOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.close()
-	var ids []string
-	err = db.query("SELECT mission_id FROM missions WHERE job_tree_cleaned=1", func(r row) error { ids = append(ids, r.text(0)); return nil })
-	if err != nil || len(ids) != 1 || ids[0] != "first" {
+	defer db.Close()
+	ids, err := db.Execute("SELECT mission_id FROM missions WHERE job_tree_cleaned=1")
+	if err != nil || len(ids.Rows) != 1 || ids.Rows[0][0] != "first" {
 		t.Fatalf("%v: %v", err, ids)
 	}
 	if err = Persist(t.TempDir(), entries, owner, true); err == nil {
@@ -102,5 +101,33 @@ func TestCleanupMatchesGenerationAndOwner(t *testing.T) {
 	}
 	if err = Persist(root, []Entry{{path, "child", 0}}, owner, true); err == nil {
 		t.Fatal("accepted missing generation")
+	}
+}
+
+func TestExistingOnlyAndCleanupRollback(t *testing.T) {
+	root, path, _ := sample(t)
+	db, err := open(root, path, true, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Execute("CREATE TRIGGER fail_late BEFORE UPDATE ON missions WHEN NEW.mission_id='child' BEGIN SELECT RAISE(ABORT,'stop'); END"); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	entries := []Entry{{path, "first", 1}, {path, "child", 2}}
+	if err = Persist(root, entries, Owner{21, 30000000000000001, 9, 51000000000000000}, true); err == nil {
+		t.Fatal("partial cleanup accepted")
+	}
+	db, err = open(root, path, false, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Execute("UPDATE missions SET job_tree_cleaned=1"); err == nil {
+		t.Fatal("bill connection writable")
+	}
+	changed, err := db.Execute("SELECT sum(job_tree_cleaned) FROM missions")
+	if err != nil || changed.Rows[0][0] != int64(0) {
+		t.Fatal(changed, err)
 	}
 }

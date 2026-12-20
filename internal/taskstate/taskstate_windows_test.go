@@ -1,8 +1,8 @@
 package taskstate
 
 import (
-	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	"nice.studio/mygo/internal/storedb"
@@ -45,12 +45,17 @@ func fixture(t *testing.T) *storedb.DB {
 	return db
 }
 
-const advancePayload = `{"mission_id":"m","now":"new","generation":3,"worker_create_time_ns":1781234567890123456,"reset_job_tree_cleaned":true}`
+var task = Task{ID: "m", Now: "new", Generation: 3}
+
+func testOwner() Owner {
+	created := int64(1781234567890123456)
+	return Owner{WorkerCreated: &created, ResetCleaned: true}
+}
 
 func TestAdvanceRevokesOnlyStaleGrants(t *testing.T) {
 	db := fixture(t)
-	out, err := Handle(db, "task.advance_generation", json.RawMessage(advancePayload))
-	if err != nil || out.(response)["generation"] != int64(4) {
+	out, err := task.Advance(db, testOwner())
+	if err != nil || out.Generation != int64(4) {
 		t.Fatal(out, err)
 	}
 	for query, want := range map[string][][]any{
@@ -73,8 +78,8 @@ func TestLateFailureRollsBackOnlyTaskWrites(t *testing.T) {
 			execSQL(t, db, "BEGIN IMMEDIATE")
 			execSQL(t, db, "UPDATE missions SET updated_at='outer'")
 		}
-		if _, err := Handle(db, "task.advance_generation", json.RawMessage(advancePayload)); err == nil {
-			t.Fatal("expected failure on final statement")
+		if out, err := task.Advance(db, testOwner()); err == nil || out != (Result{}) {
+			t.Fatal("expected empty result on final statement failure", out, err)
 		}
 		if db.InTransaction() != outer {
 			t.Fatal("changed caller transaction boundary")
@@ -92,17 +97,15 @@ func TestLateFailureRollsBackOnlyTaskWrites(t *testing.T) {
 func TestCancelHonorsCheckpointAndExistingEndTime(t *testing.T) {
 	db := fixture(t)
 	for _, attempt := range []int{1, 2} {
-		payload, _ := json.Marshal(map[string]any{"mission_id": "m", "now": "new", "pause_reason": "stop",
-			"checkpoint": map[string]any{"node_id": "a", "attempt_no": attempt, "generation": 3}})
-		out, err := Handle(db, "task.cancel_workflow", payload)
+		out, err := task.Cancel(db, "stop", &Checkpoint{ID: "a", Attempt: int64(attempt)})
 		if err != nil {
 			t.Fatal(err)
 		}
-		r := out.(response)
-		if attempt == 1 && r["code"] != "stale_checkpoint" {
+
+		if attempt == 1 && out.Code != "stale_checkpoint" {
 			t.Fatal(out)
 		}
-		if attempt == 2 && (r["code"] != "cancelled" || r["count"] != int64(2)) {
+		if attempt == 2 && (out.Code != "cancelled" || out.Count != int64(2)) {
 			t.Fatal(out)
 		}
 	}
@@ -115,62 +118,31 @@ func TestCancelHonorsCheckpointAndExistingEndTime(t *testing.T) {
 
 func TestMalformedWritesDoNotChangeState(t *testing.T) {
 	db := fixture(t)
-	for op, raw := range map[string]string{
-		"task.update_mission":    `{"mission_id":"m","now":"new","updates":{"status=? WHERE 1 --":"bad"}}`,
-		"task.complete_workflow": `{"mission_id":"m","now":"new"}`,
-		"task.abort_legacy":      `{"mission_id":"m","now":"new"}`,
-	} {
-		if _, err := Handle(db, op, json.RawMessage(raw)); err == nil || db.InTransaction() {
-			t.Fatal(op, err)
+	for _, bad := range []Task{{Now: "new", Generation: 3}, {ID: "m", Generation: 3}, {ID: "m", Now: "new"}} {
+		if _, err := bad.Advance(db, testOwner()); err == nil || db.InTransaction() {
+			t.Fatal(bad, err)
 		}
 	}
-	if got := execSQL(t, db, "SELECT updated_at FROM missions"); got[0][0] != "old" {
+	if _, err := task.Cancel(db, "", nil); err == nil || db.InTransaction() {
+		t.Fatal("empty reason", err)
+	}
+	if got, err := (Task{ID: "m", Now: "new", Generation: 2}).Cancel(db, "stop", nil); err != nil || got.Code != "stale_generation" {
+		t.Fatal(got, err)
+	}
+	// Fail the last write, after the nodes and workflow have both been updated.
+	execSQL(t, db, `CREATE TRIGGER reject_cancel BEFORE UPDATE ON missions BEGIN SELECT RAISE(ABORT,'cancel failed'); END`)
+	out, err := task.Cancel(db, "stop", nil)
+	if err == nil || out != (Result{}) || !strings.Contains(err.Error(), "cancel failed") || db.InTransaction() {
+		t.Fatal(out, err)
+	}
+	row := execSQL(t, db, "SELECT owner_generation,status,updated_at FROM missions")[0]
+	if row[0] != int64(3) || row[1] != "running" || row[2] != "old" {
+		t.Fatal(row)
+	}
+	if got := execSQL(t, db, "SELECT status,updated_at FROM workflow_runs")[0]; got[0] != "running" || got[1] != "old" {
 		t.Fatal(got)
 	}
-}
-
-func TestCompletionUsesLatestAttemptsAndLeavesCommitToCaller(t *testing.T) {
-	db := fixture(t)
-	payload := json.RawMessage(`{"mission_id":"m","now":"new","generation":3,"node_ids":["b","a"]}`)
-	complete := func() response {
-		t.Helper()
-		out, err := Handle(db, "task.complete_workflow", payload)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return out.(response)
-	}
-	if got := complete(); !reflect.DeepEqual(got["incomplete"], []string{"b", "a"}) {
-		t.Fatal(got)
-	}
-	execSQL(t, db, "BEGIN IMMEDIATE")
-	execSQL(t, db, "UPDATE workflow_node_runs SET status='completed'")
-	if got := complete(); got["complete"] != true || got["count"] != int64(1) || !db.InTransaction() {
-		t.Fatal(got)
-	}
-	query := "SELECT m.status,w.status FROM missions m JOIN workflow_runs w USING(mission_id)"
-	if got := execSQL(t, db, query); !reflect.DeepEqual(got, [][]any{{"completed", "completed"}}) {
-		t.Fatal(got)
-	}
-	execSQL(t, db, "ROLLBACK")
-	if got := execSQL(t, db, query); !reflect.DeepEqual(got, [][]any{{"running", "running"}}) {
-		t.Fatal(got)
-	}
-}
-
-func TestLegacyAbortRevokesOnlyItsPendingApprovals(t *testing.T) {
-	db := fixture(t)
-	payload := json.RawMessage(`{"mission_id":"m","now":"new","generation":3}`)
-	for _, want := range []int64{0, 1, 0} {
-		out, err := Handle(db, "task.abort_legacy", payload)
-		if err != nil || out.(response)["count"] != want {
-			t.Fatal(out, err)
-		}
-		execSQL(t, db, "DELETE FROM workflow_runs")
-	}
-	got := execSQL(t, db, "SELECT status,dispatch_state FROM approvals ORDER BY rowid")
-	want := [][]any{{"expired", "revoked"}, {"expired", "revoked"}, {"expired", "revoked"}, {"approved", nil}, {"pending", nil}}
-	if !reflect.DeepEqual(got, want) {
+	if got := execSQL(t, db, "SELECT status,ended_at FROM workflow_node_runs ORDER BY rowid"); !reflect.DeepEqual(got, [][]any{{"completed", "old"}, {"awaiting_human", nil}, {"ready", "keep"}}) {
 		t.Fatal(got)
 	}
 }

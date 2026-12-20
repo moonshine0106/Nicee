@@ -8,10 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"unsafe"
 )
 
-func lockDemoData(path string) (*os.File, error) {
+func lockData(path string) (*os.File, error) {
 	name, err := syscall.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
@@ -34,7 +33,7 @@ func lockDemoData(path string) (*os.File, error) {
 	return os.NewFile(uintptr(handle), path), nil
 }
 
-func demoEnvironment() ([]string, error) {
+func workerEnvironment() ([]string, error) {
 	systemRoot := os.Getenv("SystemRoot")
 	if !filepath.IsAbs(systemRoot) {
 		return nil, errors.New("找不到 Windows 系统目录")
@@ -58,18 +57,24 @@ func demoEnvironment() ([]string, error) {
 	if gitDir == "" {
 		return nil, errors.New("请在 Windows 程序目录或当前用户的 Programs 目录安装 Git for Windows")
 	}
-	return []string{
+	pathEntries := []string{gitDir, system32, systemRoot}
+	for _, root := range installationRoots[:2] {
+		if filepath.IsAbs(root) {
+			nodeDir := filepath.Join(root, "nodejs")
+			if info, err := os.Stat(filepath.Join(nodeDir, "node.exe")); err == nil && info.Mode().IsRegular() {
+				pathEntries = append(pathEntries, nodeDir)
+				break
+			}
+		}
+	}
+	base := []string{
 		"SYSTEMROOT=" + systemRoot,
 		"WINDIR=" + systemRoot,
 		"COMSPEC=" + filepath.Join(system32, "cmd.exe"),
-		"PATH=" + strings.Join([]string{gitDir, system32, systemRoot}, string(os.PathListSeparator)),
+		"PATH=" + strings.Join(pathEntries, string(os.PathListSeparator)),
 		"PATHEXT=.COM;.EXE;.BAT;.CMD",
-		"NICE_AUTO_ROUTE=1",
-	}, nil
-}
-
-func liveEnvironment(base []string) ([]string, error) {
-	base = append(base, "NICE_MYGO_DESKTOP=1")
+		"NICE_AUTO_ROUTE=1", "NICE_MYGO_DESKTOP=1",
+	}
 	// Resolve only the supported test tools in the desktop's PATH. Never
 	// forward the user's full PATH to the supervisor or discover tools from
 	// the active project after a model has modified it.
@@ -104,33 +109,5 @@ func liveEnvironment(base []string) ([]string, error) {
 			base = append(base, name+"="+value)
 		}
 	}
-	for i, value := range base {
-		if !strings.HasPrefix(value, "PATH=") {
-			continue
-		}
-		for _, root := range []string{os.Getenv("ProgramW6432"), os.Getenv("ProgramFiles")} {
-			if filepath.IsAbs(root) {
-				nodeDir := filepath.Join(root, "nodejs")
-				if info, err := os.Stat(filepath.Join(nodeDir, "node.exe")); err == nil && info.Mode().IsRegular() {
-					base[i] += string(os.PathListSeparator) + nodeDir
-					break
-				}
-			}
-		}
-		break
-	}
 	return base, nil
-}
-
-func confirmDemoApproval(summary string) bool {
-	title, _ := syscall.UTF16PtrFromString("Nice 0.9.6 离线演示")
-	body, err := syscall.UTF16PtrFromString("允许当前隔离演示任务继续？\n\n" + summary)
-	if err != nil {
-		return false
-	}
-	const flags = 0x00040000 | 0x00010000 | 0x00000100 | 0x00000030 | 0x00000004
-	choice, _, _ := syscall.NewLazyDLL("user32.dll").NewProc("MessageBoxW").Call(
-		0, uintptr(unsafe.Pointer(body)), uintptr(unsafe.Pointer(title)), flags)
-	const yes = 6
-	return choice == yes
 }

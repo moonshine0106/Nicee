@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+
+	"nice.studio/mygo/internal/release"
 )
 
 func overlay(dir string, readonly bool) (string, error) {
@@ -200,7 +202,7 @@ func (s *session) acp(argv []string) error {
 		return err
 	}
 	defer s.proc.close()
-	init, e := s.call("initialize", Object{"protocolVersion": 1, "clientCapabilities": Object{}, "clientInfo": Object{"name": "nice", "version": "0.9.6"}})
+	init, e := s.call("initialize", Object{"protocolVersion": 1, "clientCapabilities": Object{}, "clientInfo": Object{"name": "nice", "version": release.Version}})
 	if e != nil {
 		return e
 	}
@@ -208,7 +210,7 @@ func (s *session) acp(argv []string) error {
 		return protocol
 	}
 	s.version = str(obj(init["agentInfo"])["version"])
-	if len(s.Images)+len(s.InlineImages) > 0 && obj(obj(init["agentCapabilities"])["promptCapabilities"])["image"] != true {
+	if len(s.InlineImages) > 0 && obj(obj(init["agentCapabilities"])["promptCapabilities"])["image"] != true {
 		return errors.New("当前 ACP 模型不支持图片附件")
 	}
 	r, e := s.call("session/new", Object{"cwd": s.Dir, "mcpServers": []any{}})

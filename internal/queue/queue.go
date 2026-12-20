@@ -3,39 +3,64 @@
 // BEGIN IMMEDIATE across the final decision and the corresponding writes.
 package queue
 
-import (
-	"encoding/json"
-	"errors"
-	"fmt"
-)
+import "errors"
 
-type run struct {
-	ID       string `json:"mission_id"`
-	Row      int64  `json:"seq"`
-	Status   string `json:"status"`
-	After    string `json:"after"`
-	Source   string `json:"source"`
-	Delivery string `json:"delivery"`
-	Ready    int    `json:"review_ready"`
-	Title    string `json:"title"`
+type Run struct {
+	ID, Status, After, Source, Delivery, Title string
+	Row, Ready                                 int64
 }
 
-type request struct {
-	Runs          []run  `json:"runs"`
-	ID            string `json:"mission_id"`
-	Source        string `json:"source"`
-	Parent        string `json:"parent"`
-	Proceed       bool   `json:"proceed"`
-	MissionBusy   bool   `json:"mission_busy"`
-	CandidateBusy bool   `json:"candidate_busy"`
+type Snapshot struct {
+	Runs                                []Run
+	ID, Source, Parent                  string
+	Proceed, MissionBusy, CandidateBusy bool
 }
 
-func (r run) awaitingMerge() bool {
+// FromRows accepts only project-scoped queue metadata from SQLite. Never
+// coerce a malformed predecessor or source into an absent dependency.
+func FromRows(rows []map[string]any) (Snapshot, error) {
+	q := Snapshot{Runs: make([]Run, len(rows))}
+	for i, row := range rows {
+		r := &q.Runs[i]
+		for k, dst := range map[string]*string{"mission_id": &r.ID, "status": &r.Status, "after": &r.After, "source": &r.Source, "delivery": &r.Delivery, "title": &r.Title} {
+			if v := row[k]; v != nil {
+				text, ok := v.(string)
+				if !ok {
+					return Snapshot{}, errors.New("invalid queue field")
+				}
+				*dst = text
+			}
+		}
+		var seq, ready bool
+		r.Row, seq = row["seq"].(int64)
+		r.Ready, ready = row["review_ready"].(int64)
+		if !seq || !ready {
+			return Snapshot{}, errors.New("invalid queue order or readiness")
+		}
+	}
+	return q, nil
+}
+
+func (q Snapshot) index() (map[string]Run, error) {
+	if q.Runs == nil {
+		return nil, errors.New("queue snapshot required")
+	}
+	byID := make(map[string]Run, len(q.Runs))
+	for _, r := range q.Runs {
+		if r.ID == "" || r.Status == "" || byID[r.ID].ID != "" {
+			return nil, errors.New("invalid or duplicate queue entry")
+		}
+		byID[r.ID] = r
+	}
+	return byID, nil
+}
+
+func (r Run) awaitingMerge() bool {
 	return r.Status == "completed" && (r.Delivery == "confirm" || r.Delivery == "competition") && r.Ready != 0
 }
 
-func (q request) front() string {
-	var first run
+func (q Snapshot) front() string {
+	var first Run
 	for _, r := range q.Runs {
 		if r.Status == "queued" && (first.ID == "" || r.Row < first.Row) {
 			first = r
@@ -46,12 +71,17 @@ func (q request) front() string {
 
 // A pinned iteration may refine its own lineage before merge, but cannot
 // wait behind unrelated work that could move its target branch.
-func (q request) tail(byID map[string]run) (string, string) {
+func (q Snapshot) Tail() (string, string, error) {
+	byID, err := q.index()
+	if err != nil {
+		return "", "", err
+	}
+
 	origins := make(map[string]bool)
 	if q.Source != "" {
 		source := byID[q.Source]
 		if q.Parent != q.Source || (source.Status != "completed" && source.Status != "paused_for_human") {
-			return "", "ITERATION_CHANGED"
+			return "", "ITERATION_CHANGED", nil
 		}
 		for id := q.Source; id != "" && !origins[id]; id = byID[id].Source {
 			origins[id] = true
@@ -63,7 +93,7 @@ func (q request) tail(byID map[string]run) (string, string) {
 			refined[r.Source] = true
 		}
 	}
-	var last run
+	var last Run
 	for _, r := range q.Runs {
 		switch r.Status {
 		case "failed", "cancelled":
@@ -82,12 +112,17 @@ func (q request) tail(byID map[string]run) (string, string) {
 		}
 	}
 	if q.Source != "" && last.ID != "" {
-		return "", "ITERATION_BUSY"
+		return "", "ITERATION_BUSY", nil
 	}
-	return last.ID, ""
+	return last.ID, "", nil
 }
 
-func dependency(r run, byID map[string]run) (map[string]string, error) {
+func (q Snapshot) Dependency() (map[string]string, error) {
+	byID, err := q.index()
+	if err != nil {
+		return nil, err
+	}
+	r := byID[q.ID]
 	if r.Status != "queued" {
 		return map[string]string{}, nil
 	}
@@ -96,69 +131,37 @@ func dependency(r run, byID map[string]run) (map[string]string, error) {
 	}
 	p, ok := byID[r.After]
 	if !ok {
-		p = run{ID: r.After, Title: r.After, Status: "missing"}
+		p = Run{ID: r.After, Title: r.After, Status: "missing"}
 	} else if p.awaitingMerge() {
 		p.Status = "awaiting_merge"
 	}
 	return map[string]string{"mission_id": p.ID, "title": p.Title, "status": p.Status}, nil
 }
 
-func (q request) claimable(status string) bool {
-	if q.ID == "" || q.ID != q.front() || q.MissionBusy || q.CandidateBusy {
-		return false
+func (q Snapshot) Claimable() (bool, error) {
+	dep, err := q.Dependency()
+	if err != nil {
+		return false, err
 	}
-	switch status {
+
+	if q.ID == "" || q.ID != q.front() || q.MissionBusy || q.CandidateBusy {
+		return false, nil
+	}
+	switch dep["status"] {
 	case "completed":
 	case "cancelled", "failed", "missing":
 		if !q.Proceed {
-			return false
+			return false, nil
 		}
 	default:
-		return false
+		return false, nil
 	}
 	for _, r := range q.Runs {
 		switch r.Status {
 		case "completed", "cancelled", "failed", "queued":
 		default:
-			return false
+			return false, nil
 		}
 	}
-	return true
-}
-
-// Handle accepts only project-scoped metadata. No prompts or file contents
-// are needed for queue decisions.
-func Handle(op string, raw json.RawMessage) (any, error) {
-	var q request
-	if err := json.Unmarshal(raw, &q); err != nil {
-		return nil, err
-	}
-	if q.Runs == nil {
-		return nil, errors.New("queue snapshot required")
-	}
-	byID := make(map[string]run, len(q.Runs))
-	for _, r := range q.Runs {
-		if r.ID == "" || r.Status == "" || byID[r.ID].ID != "" {
-			return nil, errors.New("invalid or duplicate queue entry")
-		}
-		byID[r.ID] = r
-	}
-	switch op {
-	case "queue.front":
-		return map[string]string{"front": q.front()}, nil
-	case "queue.tail":
-		tail, code := q.tail(byID)
-		return map[string]string{"tail": tail, "code": code}, nil
-	case "queue.dependency", "queue.claim":
-		dep, err := dependency(byID[q.ID], byID)
-		if err != nil {
-			return nil, err
-		}
-		if op == "queue.dependency" {
-			return dep, nil
-		}
-		return map[string]bool{"eligible": q.claimable(dep["status"])}, nil
-	default:
-		return nil, fmt.Errorf("unsupported queue operation %q", op)
-	}
+	return true, nil
 }

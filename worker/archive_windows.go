@@ -1,9 +1,6 @@
 package worker
 
 func (c *Client) legacyHistory(handle any) object {
-	if c.live == nil {
-		return fail(liveUnavailable("请先绑定项目，再查看旧版任务历史。"))
-	}
 	if err := c.requireWorkspace(handle); err != nil {
 		return fail(err)
 	}

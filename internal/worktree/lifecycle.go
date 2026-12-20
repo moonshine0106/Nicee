@@ -40,7 +40,7 @@ func cleanStage(stage string) error {
 	return os.RemoveAll(stage)
 }
 
-func initialize(g *gitexec.Runner) (result map[string]bool, err error) {
+func Initialize(g *gitexec.Runner) (result map[string]bool, err error) {
 	conflict := map[string]bool{"exists": true}
 	entries, err := os.ReadDir(g.Dir)
 	if err != nil {
@@ -78,33 +78,6 @@ func initialize(g *gitexec.Runner) (result map[string]bool, err error) {
 	return map[string]bool{"exists": false}, nil
 }
 
-func prepare(g *gitexec.Runner, q request) (map[string]string, error) {
-	if !same(canonical("", g.Dir), canonical(g.Dir, read(g, "rev-parse", "--show-toplevel"))) {
-		return nil, fmt.Errorf("`%s` is not a Git repository root.", g.Dir)
-	}
-	branch := strings.TrimSpace(q.Branch)
-	if branch == "" && !q.Detached {
-		branch = read(g, "symbolic-ref", "--quiet", "--short", "HEAD")
-		if branch == "" {
-			return nil, fmt.Errorf("Repository `%s` has detached HEAD; pass explicit `base_branch`.", g.Dir)
-		}
-	}
-	var sha string
-	if q.Start != "" || q.Detached {
-		sha = read(g, "rev-parse", "--verify", "--end-of-options", q.Start+"^{commit}")
-		if sha == "" {
-			return nil, fmt.Errorf("Invalid `start_point` commit `%s`.", q.Start)
-		}
-	} else {
-		var err error
-		sha, err = branchHead(g, branch)
-		if err != nil {
-			return map[string]string{"branch_error": err.Error()}, nil
-		}
-	}
-	return map[string]string{"sha": sha, "target_branch": branch}, nil
-}
-
 var (
 	safeSlug = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 	fullSHA  = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
@@ -120,7 +93,7 @@ type ownership struct {
 	Initial string `json:"initial"`
 }
 
-func add(g *gitexec.Runner, q request) (map[string]string, error) {
+func add(g *gitexec.Runner, q Request) (map[string]string, error) {
 	if !fullSHA.MatchString(q.SHA) {
 		return nil, fmt.Errorf("Expected a pinned commit ID.")
 	}
@@ -172,14 +145,14 @@ func add(g *gitexec.Runner, q request) (map[string]string, error) {
 	return map[string]string{"path": path, "branch": branch}, nil
 }
 
-type removal struct {
-	Removed bool   `json:"removed"`
-	Reason  string `json:"reason"`
+type Removal struct {
+	Removed bool
+	Reason  string
 }
 
-func remove(g *gitexec.Runner, q request) (removal, error) {
-	retain := func(reason string, args ...any) (removal, error) {
-		return removal{Reason: fmt.Sprintf("Retaining worktree `%s` because ", q.Path) + fmt.Sprintf(reason, args...)}, nil
+func remove(g *gitexec.Runner, q Request) (Removal, error) {
+	retain := func(reason string, args ...any) (Removal, error) {
+		return Removal{Reason: fmt.Sprintf("Retaining worktree `%s` because ", q.Path) + fmt.Sprintf(reason, args...)}, nil
 	}
 	if !filepath.IsAbs(q.Path) || !same(canonical("", q.Path), q.Path) || same(g.Dir, q.Path) {
 		return retain("its path is not a separate linked checkout.")
@@ -208,7 +181,7 @@ func remove(g *gitexec.Runner, q request) (removal, error) {
 	if !force {
 		snap, err := capture(wt)
 		if err != nil {
-			return removal{}, err
+			return Removal{}, err
 		}
 		if !snap.Clean {
 			return retain("it has uncommitted changes (%d entries).", len(snap.Lines))
@@ -222,7 +195,7 @@ func remove(g *gitexec.Runner, q request) (removal, error) {
 			}
 			merged, err := ancestor(g, snap.Head, "refs/heads/"+q.Target)
 			if err != nil {
-				return removal{}, err
+				return Removal{}, err
 			}
 			if !merged {
 				return retain("current HEAD `%.12s` is NOT confirmed as an ancestor of target branch `%s`.", snap.Head, q.Target)
@@ -235,10 +208,10 @@ func remove(g *gitexec.Runner, q request) (removal, error) {
 	}
 	result, err := g.Run(append(args, q.Path)...)
 	if err != nil {
-		return removal{}, err
+		return Removal{}, err
 	}
 	if result.Code != 0 {
-		return removal{Reason: "git worktree remove failed: " + strings.TrimSpace(string(result.Stderr))}, nil
+		return Removal{Reason: "git worktree remove failed: " + strings.TrimSpace(string(result.Stderr))}, nil
 	}
-	return removal{Removed: true, Reason: fmt.Sprintf("Removed managed worktree `%s`.", q.Path)}, nil
+	return Removal{Removed: true, Reason: fmt.Sprintf("Removed managed worktree `%s`.", q.Path)}, nil
 }

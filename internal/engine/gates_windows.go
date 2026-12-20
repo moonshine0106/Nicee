@@ -18,22 +18,16 @@ import (
 	"nice.studio/mygo/internal/winjob"
 )
 
-type gateSpec struct {
-	Index int      `json:"gate_index"`
-	Name  string   `json:"gate_name"`
-	Args  []string `json:"argv"`
-}
-
-func normalizeGates(input any) ([]any, string, error) {
+func normalizeGates(input any) ([]approval.Gate, string, error) {
 	bad := fail("INVALID_GATE_COMMANDS", "测试命令需要完整的程序名和有效参数。")
-	var entries []any
-	if input != nil {
-		if e := json.Unmarshal([]byte(jsonText(input)), &entries); e != nil || len(entries) > 20 {
-			return nil, "", bad
-		}
+	entries := arr(input)
+	if list, ok := input.([][]string); ok {
+		entries = asAnySlice(list)
 	}
-	rows := []any{}
-	specs := []gateSpec{}
+	if input != nil && entries == nil || len(entries) > 20 {
+		return nil, "", bad
+	}
+	rows := make([]approval.Gate, 0, len(entries))
 	for i, v := range entries {
 		name := fmt.Sprintf("gate_%d", i)
 		args := arr(v)
@@ -46,24 +40,22 @@ func normalizeGates(input any) ([]any, string, error) {
 		if len(args) == 0 || len(args) > 64 {
 			return nil, "", bad
 		}
-		argv := []string{}
+		argv := make([]string, len(args))
 		for j, a := range args {
 			arg, ok := a.(string)
 			if !ok || len(arg) > 4096 || strings.ContainsFunc(arg, unicode.IsControl) || j == 0 && strings.TrimSpace(arg) == "" {
 				return nil, "", bad
 			}
-			argv = append(argv, arg)
+			argv[j] = arg
 		}
-		encoded := approval.CanonicalJSON(argv)
-		rows = append(rows, Obj{"gate_index": i, "gate_name": name, "argv": argv, "argv_json": encoded, "argv_sha256": digest(encoded)})
-		specs = append(specs, gateSpec{i, name, argv})
+		rows = append(rows, approval.NewGate(i, name, argv))
 	}
-	return rows, digest(approval.CanonicalJSON(specs)), nil
+	return rows, approval.GateDigest(rows), nil
 }
-func webCommands(commands []Obj) bool {
-	return len(commands) == 1 && jsonText(commands[0]["argv"]) == `["nice:check-web"]`
+func webCommands(commands []approval.Gate) bool {
+	return len(commands) == 1 && len(commands[0].Argv) == 1 && commands[0].Argv[0] == "nice:check-web"
 }
-func needsBrowser(commands []Obj, c Obj) bool {
+func needsBrowser(commands []approval.Gate, c Obj) bool {
 	if webCommands(commands) {
 		return true
 	}
@@ -211,7 +203,7 @@ func (s *Server) runGates(ctx context.Context, c Obj) error {
 	if e := s.verifyCandidate(ctx, c); e != nil {
 		return e
 	}
-	if str(c["protected_paths_touched_json"]) != "[]" && c["protected_auth_sha256"] != protectedBinding(c) {
+	if !protectedAuthorized(c) {
 		return fail("PROTECTED_PATH_APPROVAL_REQUIRED", "受保护路径尚未确认。")
 	}
 	r, e := s.one("SELECT * FROM workflow_runs WHERE mission_id=?", mid)
@@ -240,39 +232,29 @@ func (s *Server) runGates(ctx context.Context, c Obj) error {
 	if snap["gate_source"] != "auto" && (hash != r["gate_commands_sha256"] || hash != snap["gate_commands_sha256"]) {
 		return fail("HASH_MISMATCH", "验收命令与任务快照不一致。")
 	}
-	if !approval.ValidGates(raw, hash) {
+	commands, ok := approval.ParseGates(raw, hash)
+	if !ok {
 		return fail("HASH_MISMATCH", "测试命令记录不完整。")
 	}
-	var commands []Obj
-	if json.Unmarshal([]byte(raw), &commands) != nil || len(commands) == 0 {
+	if len(commands) == 0 {
 		return fail("GATES_NOT_CONFIGURED", "请选择测试命令。")
 	}
-	if s.mock && (len(commands) != 1 || str(commands[0]["argv_json"]) != `["nice:check-demo"]`) {
+	if s.mock && (len(commands) != 1 || commands[0].JSON != `["nice:check-demo"]`) {
 		return fail("INVALID_GATE_COMMANDS", "离线演示仅允许内置验收。")
 	}
 	if e = s.tx(func(db *storedb.DB) error {
-		for _, q := range []string{"UPDATE workflow_candidate_gates SET status='invalid',invalidation_reason='RETEST' WHERE candidate_id=? AND status='valid'", "UPDATE workflow_candidate_reviews SET status='invalid',invalidation_reason='RETEST' WHERE candidate_id=? AND status='valid'", "DELETE FROM workflow_web_checks WHERE candidate_id=?"} {
-			if _, e := db.Execute(q, cid); e != nil {
-				return e
-			}
-		}
-		return nil
+		return invalidateCandidate(db, cid, "RETEST")
 	}); e != nil {
 		return e
 	}
+	web := webCommands(commands)
 	for index, cmd := range commands {
-		if e = s.verifyCandidate(ctx, c); e != nil {
-			return e
-		}
-		var argv []string
-		if json.Unmarshal([]byte(str(cmd["argv_json"])), &argv) != nil || len(argv) == 0 {
-			return fail("INVALID_GATE_COMMANDS", "缺少程序路径。")
-		}
+		argv := cmd.Argv
 		code := 0
 		backend, network := "worktree_local", "local"
 		sandbox := false
 		switch {
-		case webCommands(commands):
+		case web:
 			backend, network = "go_webcheck", "loopback_only"
 		case s.mock && argv[0] == "nice:check-demo":
 			found, _ := filepath.Glob(filepath.Join(dir, "mock_*.txt"))
@@ -281,6 +263,10 @@ func (s *Server) runGates(ctx context.Context, c Obj) error {
 				code = 1
 			}
 		default:
+			// External programs can change the checkout. Always check just before and after.
+			if e = s.verifyCandidate(ctx, c); e != nil {
+				return e
+			}
 			if strict {
 				backend, network = "codex_windows_elevated_ro", "isolated"
 				sandbox = true
@@ -292,7 +278,7 @@ func (s *Server) runGates(ctx context.Context, c Obj) error {
 			sandbox = false
 			network = "unverified"
 		}
-		if err := s.exec("INSERT INTO workflow_candidate_gates(gate_evidence_id,mission_id,candidate_id,gate_id,gate_index,argv_json,argv_sha256,gate_commands_sha256,candidate_head_sha,passed,exit_code,sandbox_backend,sandbox_enforced,network_policy,network_isolated,worktree_clean_after,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", id("wge_"), mid, cid, id("gate_"), index, cmd["argv_json"], cmd["argv_sha256"], hash, c["candidate_head_sha"], e == nil && clean, code, backend, sandbox, network, sandbox, clean, now()); err != nil {
+		if err := s.exec("INSERT INTO workflow_candidate_gates(gate_evidence_id,mission_id,candidate_id,gate_id,gate_index,argv_json,argv_sha256,gate_commands_sha256,candidate_head_sha,passed,exit_code,sandbox_backend,sandbox_enforced,network_policy,network_isolated,worktree_clean_after,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", id("wge_"), mid, cid, id("gate_"), index, cmd.JSON, cmd.SHA, hash, c["candidate_head_sha"], e == nil && clean, code, backend, sandbox, network, sandbox, clean, now()); err != nil {
 			return err
 		}
 		if e != nil {

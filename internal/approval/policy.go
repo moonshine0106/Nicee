@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-type policy struct {
+type Policy struct {
 	ID, Repo, Version, Branch       string
 	Globs, Prefixes, GateSHA, Gates string
 	MaxCalls, MaxConcurrency        int
@@ -15,13 +15,13 @@ type policy struct {
 	Expires, Revoked                string
 }
 
-type expectations struct {
+type Expectations struct {
 	Repo, Version, Branch, GateSHA *string
 	AutoMerge                      bool
 	Now                            string
 }
 
-func (p policy) version() string {
+func (p Policy) version() string {
 	// Match the existing nice.project_policy.v1 sorted UTF-8 JSON fingerprint.
 	return PolicyVersion(map[string]any{
 		"repo_common_dir_sha256":        p.Repo,
@@ -37,7 +37,7 @@ func (p policy) version() string {
 	})
 }
 
-func (s snapshot) validity() string {
+func (s Snapshot) validity() string {
 	p, e := s.Policy, s.Expected
 	switch {
 	case p == nil:
@@ -72,14 +72,14 @@ func (s snapshot) validity() string {
 	return "OK"
 }
 
-func (s snapshot) boundPolicy() string {
+func (s Snapshot) boundPolicy() string {
 	if s.PolicyID == "" || s.Expected.Version == nil || *s.Expected.Version == "" || s.Policy == nil || s.Policy.ID != s.PolicyID {
 		return "POLICY_NOT_FOUND"
 	}
 	return s.validity()
 }
 
-func shellPrompt() outcome {
+func shellPrompt() Outcome {
 	return prompt("Project policies never authorize shell commands; explicit human approval required.")
 }
 
@@ -91,7 +91,7 @@ func fileCategory(category string) bool {
 	return false
 }
 
-func (s snapshot) policyRequest() outcome {
+func (s Snapshot) policyRequest() Outcome {
 	if s.Cwd.Raw != "" && !within(s.Root, s.Cwd.Resolved) {
 		return deny(fmt.Sprintf("Hard-denied: request cwd `%s` escapes isolated worktree `%s`.", s.Cwd.Raw, s.Root))
 	}
@@ -125,7 +125,7 @@ func (s snapshot) policyRequest() outcome {
 	globs := s.Policy.globs()
 	targets := make(map[string]bool)
 	var relative bool
-	var pending outcome
+	var pending Outcome
 	for _, t := range s.Targets {
 		d := s.checkPath(t, true, globs)
 		if d.Action == "deny" {
@@ -160,11 +160,11 @@ func (s snapshot) policyRequest() outcome {
 	return allow(fmt.Sprintf("File write targets authorized by signed project policy `%s`.", s.Policy.ID))
 }
 
-func incompleteEffects() outcome {
+func incompleteEffects() Outcome {
 	return prompt("File operation effects are incomplete or unsupported; human confirmation required.")
 }
 
-func (s snapshot) acp() outcome {
+func (s Snapshot) acp() Outcome {
 	method := strings.ToLower(s.Method)
 	file := fileCategory(s.Category) || strings.Contains(method, "write") || strings.Contains(method, "edit") || strings.Contains(strings.ToLower(s.Category), "file")
 	switch s.Category {

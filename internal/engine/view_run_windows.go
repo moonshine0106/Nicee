@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -20,12 +21,9 @@ func viewBools(row Obj, keys ...string) {
 		row[key] = viewFlag(row[key])
 	}
 }
-func (s *Server) viewRun(m, run, snap Obj) error {
+func (d *detailSnapshot) viewRun(m, run, snap Obj) error {
 	mid := str(m["mission_id"])
-	nodes, err := s.rows("SELECT * FROM workflow_node_runs WHERE mission_id=? ORDER BY attempt_no,rowid", mid)
-	if err != nil {
-		return err
-	}
+	nodes := d.nodes
 	delete(run, "snapshot_json")
 	graph := obj(snap["workflow"])
 	run["snapshot"] = graph
@@ -36,14 +34,13 @@ func (s *Server) viewRun(m, run, snap Obj) error {
 		run[k] = snap[k]
 	}
 	if run["status"] == "queued" && str(snap["after"]) != "" {
-		rows, e := s.rows(`SELECT w.mission_id,m.title,w.status,json_extract(w.snapshot_json,'$.after') AS after,
-        json_extract(w.snapshot_json,'$.workflow.delivery_mode') AS delivery,
-        EXISTS(SELECT 1 FROM workflow_candidates c WHERE c.mission_id=w.mission_id AND c.status='ready_to_merge') AS review_ready
-        FROM workflow_runs w JOIN missions m USING(mission_id) WHERE w.mission_id IN (?,?) AND m.repo_common_dir=?`, mid, str(snap["after"]), s.common)
+		rows := d.queue
+		q, e := queue.FromRows(rows)
 		if e != nil {
 			return e
 		}
-		run["dependency"], e = queue.Handle("queue.dependency", []byte(jsonText(Obj{"mission_id": mid, "runs": rows})))
+		q.ID = mid
+		run["dependency"], e = q.Dependency()
 		if e != nil {
 			return e
 		}
@@ -53,10 +50,7 @@ func (s *Server) viewRun(m, run, snap Obj) error {
 	run["gate_mode"] = viewText(snap["gate_mode"], "local")
 	run["gate_source"] = viewText(snap["gate_source"], "manual")
 	viewArrays(run, "gate_commands")
-	req, err := s.rows("SELECT seq,node_id,attempt_no,request FROM workflow_requirements WHERE mission_id=? ORDER BY seq", mid)
-	if err != nil {
-		return err
-	}
+	req := d.requirements
 	run["requirements"] = viewEmpty(req)
 	caps := obj(snap["rework_limits"])
 	if len(caps) == 0 {
@@ -86,11 +80,7 @@ func (s *Server) viewRun(m, run, snap Obj) error {
 			}
 		}
 		if len(str(n["output_json"])) > 8192 {
-			summary := Obj{"truncated": true, "summary": viewClip(str(output["summary"]), 512)}
-			if n["kind"] == "plan" {
-				summary["acceptance_criteria"] = output["acceptance_criteria"]
-			}
-			output = summary
+			output = clipNodeOutput(n, output, 512, true)
 		}
 		n["output_json"] = output
 		viewArrays(n, "input_sources", "parent_candidate_ids")
@@ -135,20 +125,22 @@ func (s *Server) viewRun(m, run, snap Obj) error {
 	book["entries"] = entries
 	run["rework"] = book
 	run["nodes"] = viewEmpty(nodes)
-	candidates, err := s.rows("SELECT * FROM workflow_candidates WHERE mission_id=? ORDER BY created_at,rowid", mid)
-	if err != nil {
-		return err
+	candidates := d.candidates
+	eligible := []string{}
+	for _, n := range nodes {
+		if provider := str(n["provider"]); n["kind"] == "review" && provider != "" && !slices.Contains(eligible, provider) {
+			eligible = append(eligible, provider)
+		}
 	}
 	for _, c := range candidates {
-		if err = s.viewCandidate(c, run, snap, m, nodes, req); err != nil {
-			return err
-		}
+		c["eligible_reviewer_providers"] = eligible
+		d.evidence[str(c["candidate_id"])].viewCandidate(c, run, snap, m, nodes, req)
 	}
 	run["candidates"] = viewEmpty(candidates)
 	return nil
 }
 
-func viewProtected(c Obj) bool {
+func legacyProtected(c Obj) bool {
 	paths := map[string]bool{}
 	for _, v := range viewArray(c["protected_paths_touched"]) {
 		p := strings.ReplaceAll(str(v), "\\", "/")
@@ -177,7 +169,7 @@ func viewStripImages(v any) {
 	case Obj:
 		for k, value := range x {
 			key := strings.ToLower(k)
-			if (key == "screenshot" && value == true) || ((key == "image_sha256" || key == "before_image_sha256") && len(str(value)) == 64 && iterationSHA.MatchString(str(value))) {
+			if (key == "screenshot" && value == true) || ((key == "image_sha256" || key == "before_image_sha256") && len(str(value)) == 64 && commitID.MatchString(str(value))) {
 				continue
 			}
 			if strings.Contains(key, "image") || strings.Contains(key, "screenshot") || strings.Contains(key, "base64") || strings.HasPrefix(str(value), "data:image/") {
@@ -193,16 +185,13 @@ func viewStripImages(v any) {
 	}
 }
 
-func (s *Server) viewCandidate(c, run, snap, m Obj, nodes, req []Obj) error {
-	mid, cid := str(c["mission_id"]), str(c["candidate_id"])
-	authorized := c["protected_auth_sha256"] == protectedBinding(c)
+func (e *candidateEvidence) viewCandidate(c, run, snap, m Obj, nodes, req []Obj) {
+	authorized := protectedAuthorized(c)
 	viewArrays(c, "files_changed", "protected_paths_touched", "contributing_providers", "parent_candidate_ids")
 	viewBools(c, "has_code_changes", "is_high_risk")
-	c["protected_authorized"] = authorized || viewProtected(c)
-	gates, err := s.rows("SELECT * FROM workflow_candidate_gates WHERE mission_id=? AND candidate_id=? ORDER BY gate_index,created_at,rowid", mid, cid)
-	if err != nil {
-		return err
-	}
+	historical := c["status"] == "merged" || c["status"] == "superseded"
+	c["protected_authorized"] = c["status"] != "rejected" && (authorized || historical && legacyProtected(c))
+	gates := e.gates
 	current := map[int]Obj{}
 	expectedHash := viewText(c["gate_commands_sha256"], str(run["gate_commands_sha256"]))
 	for _, g := range gates {
@@ -234,11 +223,10 @@ func (s *Server) viewCandidate(c, run, snap, m Obj, nodes, req []Obj) error {
 	c["gates"] = viewEmpty(gates)
 	c["gates_configured"] = len(cmds) > 0
 	gateSHA := digest(jsonText(keys))
-	report, err := s.one("SELECT report_json FROM workflow_web_checks WHERE candidate_id=? AND head_sha=? AND gates_sha=?", cid, c["candidate_head_sha"], gateSHA)
-	if err != nil {
-		return err
+	var web Obj
+	if e.web != nil && e.web["head_sha"] == c["candidate_head_sha"] && e.web["gates_sha"] == gateSHA {
+		web = decode(str(e.web["report_json"]))
 	}
-	web := decode(str(report["report_json"]))
 	viewStripImages(web)
 	if len(web) > 0 && web["status"] != "skip" {
 		c["web"] = web
@@ -250,12 +238,8 @@ func (s *Server) viewCandidate(c, run, snap, m Obj, nodes, req []Obj) error {
 			passed = true
 		}
 	}
-	c["gates_passed"] = passed
-	reviews, err := s.rows(`SELECT r.*,t.verdict_raw,t.diff_truncated FROM workflow_candidate_reviews r LEFT JOIN review_receipts t USING(receipt_id)
- WHERE r.mission_id=? AND r.candidate_id=? ORDER BY r.created_at,r.rowid`, mid, cid)
-	if err != nil {
-		return err
-	}
+	c["gates_passed"] = passed && c["protected_authorized"] == true
+	reviews := e.reviews
 	providers := map[string]bool{}
 	for _, v := range viewArray(c["contributing_providers"]) {
 		providers[str(v)] = true
@@ -292,18 +276,8 @@ func (s *Server) viewCandidate(c, run, snap, m Obj, nodes, req []Obj) error {
 		}
 	}
 	c["reviews"] = viewEmpty(reviews)
-	eligible := []string{}
-	for _, n := range nodes {
-		if n["kind"] == "review" && str(n["provider"]) != "" && !strings.Contains("|"+strings.Join(eligible, "|")+"|", "|"+str(n["provider"])+"|") {
-			eligible = append(eligible, str(n["provider"]))
-		}
-	}
-	c["eligible_reviewer_providers"] = eligible
 	c["acceptance"] = viewAcceptance(snap, m, nodes, req, evidence, web)
-	auths, err := s.rows("SELECT * FROM workflow_merge_authorizations WHERE mission_id=? AND candidate_id=? ORDER BY created_at,rowid", mid, cid)
-	if err != nil {
-		return err
-	}
+	auths := e.authorizations
 	flight := false
 	for _, a := range auths {
 		viewBools(a, "cas_failed_explicitly")
@@ -312,8 +286,8 @@ func (s *Server) viewCandidate(c, run, snap, m Obj, nodes, req []Obj) error {
 	c["merge_authorizations"] = viewEmpty(auths)
 	c["has_inflight_merge"] = flight
 	var ready Obj
-	if !flight && (c["status"] == "active" || c["status"] == "ready_to_merge") {
-		ready = s.mergeSnapshot(mid, cid)
+	if authorized && !flight && (c["status"] == "active" || c["status"] == "ready_to_merge") {
+		ready = e.ready
 	}
 	c["pending_merge_confirmation"] = ready
 	c["ready_to_merge"] = len(ready) > 0
@@ -321,5 +295,4 @@ func (s *Server) viewCandidate(c, run, snap, m Obj, nodes, req []Obj) error {
 		c["gates_passed"] = true
 		delete(c, "gate_failure")
 	}
-	return nil
 }

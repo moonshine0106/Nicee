@@ -8,6 +8,22 @@ import (
 )
 
 var (
+	webTheme         = regexp.MustCompile(`夜间模式|暗色模式|亮色模式|深色模式|浅色模式|主题切换|切换.{0,6}主题|明暗切换|(?:dark|light|night) (?:theme|mode)|theme (?:toggle|switch)|(?:toggle|switch) (?:the )?theme`)
+	webPersist       = regexp.MustCompile(`记住|记忆|保存|持久化|刷新.{0,16}(?:保持|保留|恢复|记|仍|不变|不丢|还在)|remember|persist|survive.{0,8}reload`)
+	webSpeed         = regexp.MustCompile(`调速|变速|倍速|(?:调|改变|控制|滑块|拖动|快慢).{0,10}速度|速度.{0,8}(?:调|滑|控制|改变)|speed (?:control|slider|range)|(?:change|adjust|control|vary).{0,12}speed`)
+	webAnimation     = regexp.MustCompile(`动画|动效|骑行|骑自行车|animate|animation`)
+	webVisual        = regexp.MustCompile(`画|绘制|游戏|骑自行车|\bgame\b|canvas|draw`)
+	webPlayback      = regexp.MustCompile(`暂停|开始播放|播放按钮|停止播放|\bpause\b|\bplay button\b`)
+	webResume        = regexp.MustCompile(`继续(?:播放|动画|运动|骑行)|恢复播放|暂停.{0,8}继续|\bresume\b`)
+	webSaveSpeed     = regexp.MustCompile(`(?:速度|倍速|调速|speed)[^，]{0,32}(?:记住|保存|记忆|持久化|刷新|persist|remember)|(?:记住|保存|记忆|持久化|刷新|persist|remember)[^，]{0,32}(?:速度|倍速|调速|speed)|速度，刷新.{0,8}(?:保持|保留|恢复|记|仍|不变|不丢)`)
+	webSpeedTerm     = regexp.MustCompile(`速度|倍速|调速|speed`)
+	webReset         = regexp.MustCompile(`重置|恢复初始|reset\b`)
+	webScroll        = regexp.MustCompile(`阅读位置|滚动位置|阅读进度|scroll position`)
+	webChapter       = regexp.MustCompile(`章节|章名|chapter`)
+	webTodo          = regexp.MustCompile(`待办|todo\b|to-do\b`)
+	webAdd           = regexp.MustCompile(`添加|新增|输入|新建|add\b`)
+	webEnter         = regexp.MustCompile(`回车|enter\b`)
+	webDone          = regexp.MustCompile(`勾选|标记.{0,3}完成|完成状态|check(?:ed)?\b|complete`)
 	webStepHeader    = regexp.MustCompile(`(?m)^[ \t]*网页步骤[：:][ \t]*([^\r\n]*)`)
 	webStepSeparator = regexp.MustCompile(`[；;]`)
 	webClick         = regexp.MustCompile(`^点击\s*(#[A-Za-z][A-Za-z0-9_-]{0,79})$`)
@@ -68,13 +84,12 @@ func webPlan(text, raw string) (Obj, []Obj, error) {
 		}
 	}
 	goal := strings.Join(active, "，")
-	has := func(expr string) bool { return regexp.MustCompile(expr).MatchString(goal) }
-	theme := has(`夜间模式|暗色模式|亮色模式|深色模式|浅色模式|主题切换|切换.{0,6}主题|明暗切换|(?:dark|light|night) (?:theme|mode)|theme (?:toggle|switch)|(?:toggle|switch) (?:the )?theme`)
-	persist := has(`记住|记忆|保存|持久化|刷新.{0,16}(?:保持|保留|恢复|记|仍|不变|不丢|还在)|remember|persist|survive.{0,8}reload`)
-	speed := has(`调速|变速|倍速|(?:调|改变|控制|滑块|拖动|快慢).{0,10}速度|速度.{0,8}(?:调|滑|控制|改变)|speed (?:control|slider|range)|(?:change|adjust|control|vary).{0,12}speed`)
+	theme := webTheme.MatchString(goal)
+	persist := webPersist.MatchString(goal)
+	speed := webSpeed.MatchString(goal)
 	goals := Obj{"theme": theme, "persistTheme": theme && persist, "speed": speed,
-		"animation": has(`动画|动效|骑行|骑自行车|animate|animation`), "visual": has(`画|绘制|游戏|骑自行车|\bgame\b|canvas|draw`),
-		"playback": has(`暂停|开始播放|播放按钮|停止播放|\bpause\b|\bplay button\b`), "resume": has(`继续(?:播放|动画|运动|骑行)|恢复播放|暂停.{0,8}继续|\bresume\b`)}
+		"animation": webAnimation.MatchString(goal), "visual": webVisual.MatchString(goal),
+		"playback": webPlayback.MatchString(goal), "resume": webResume.MatchString(goal)}
 	if steps, err := webExplicit(raw); err != nil || steps != nil {
 		return goals, steps, err
 	}
@@ -93,8 +108,8 @@ func webPlan(text, raw string) (Obj, []Obj, error) {
 	compare := func(target, prop, slot, comparison string) {
 		add("assert", target, Obj{"property": prop, "slot": slot, "comparison": comparison})
 	}
-	saveSpeed := has(`(?:速度|倍速|调速|speed)[^，]{0,32}(?:记住|保存|记忆|持久化|刷新|persist|remember)|(?:记住|保存|记忆|持久化|刷新|persist|remember)[^，]{0,32}(?:速度|倍速|调速|speed)|速度，刷新.{0,8}(?:保持|保留|恢复|记|仍|不变|不丢)`)
-	reset := (speed || has(`速度|倍速|调速|speed`)) && has(`重置|恢复初始|reset\b`)
+	saveSpeed := webSaveSpeed.MatchString(goal)
+	reset := (speed || webSpeedTerm.MatchString(goal)) && webReset.MatchString(goal)
 	if saveSpeed || reset {
 		capture("@speed", "value", "initial")
 		add("key", "@speed", Obj{"key": "End"})
@@ -113,8 +128,8 @@ func webPlan(text, raw string) (Obj, []Obj, error) {
 			}
 		}
 	}
-	if theme && has(`阅读位置|滚动位置|阅读进度|scroll position`) {
-		chapter := has(`章节|章名|chapter`)
+	if theme && webScroll.MatchString(goal) {
+		chapter := webChapter.MatchString(goal)
 		if chapter {
 			capture("@chapter", "text", "chapter")
 		}
@@ -128,17 +143,17 @@ func webPlan(text, raw string) (Obj, []Obj, error) {
 			compare("@chapter", "text", "chapter", "same")
 		}
 	}
-	if has(`待办|todo\b|to-do\b`) && has(`添加|新增|输入|新建|add\b`) {
+	if webTodo.MatchString(goal) && webAdd.MatchString(goal) {
 		marker := "Nice 验收 42"
 		add("input", "@todoInput", Obj{"value": marker})
-		if has(`回车|enter\b`) {
+		if webEnter.MatchString(goal) {
 			add("key", "@todoInput", Obj{"key": "Enter"})
 		} else {
 			add("click", "@todoAdd", nil)
 		}
 		check := Obj{"property": "text", "comparison": "contains", "expected": marker}
 		add("assert", "@todoItem", check)
-		done := has(`勾选|标记.{0,3}完成|完成状态|check(?:ed)?\b|complete`)
+		done := webDone.MatchString(goal)
 		if done {
 			add("click", "@todoDone", nil)
 			add("assert", "@todoDone", Obj{"property": "checked", "expected": true})

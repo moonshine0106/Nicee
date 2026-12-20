@@ -4,38 +4,13 @@ package missiondb
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
-	"unsafe"
+
+	"nice.studio/mygo/internal/storedb"
 )
-
-var (
-	dll         = syscall.NewLazyDLL(filepath.Join(os.Getenv("SystemRoot"), "System32", "winsqlite3.dll"))
-	openDB      = dll.NewProc("sqlite3_open_v2")
-	closeDB     = dll.NewProc("sqlite3_close_v2")
-	busy        = dll.NewProc("sqlite3_busy_timeout")
-	prepare     = dll.NewProc("sqlite3_prepare_v2")
-	step        = dll.NewProc("sqlite3_step")
-	finish      = dll.NewProc("sqlite3_finalize")
-	paramText   = dll.NewProc("sqlite3_bind_text")
-	paramInt    = dll.NewProc("sqlite3_bind_int64")
-	columnInt   = dll.NewProc("sqlite3_column_int64")
-	columnText  = dll.NewProc("sqlite3_column_text")
-	columnBytes = dll.NewProc("sqlite3_column_bytes")
-	columnType  = dll.NewProc("sqlite3_column_type")
-	copyBytes   = syscall.NewLazyDLL("kernel32.dll").NewProc("RtlMoveMemory")
-)
-
-type database struct{ h uintptr }
-type row uintptr
-
-func sqliteError(op string, code uintptr) error {
-	return fmt.Errorf("mission database %s: SQLite %d", op, int32(code))
-}
 
 // Never create a database during recovery. Only per-project state directories
 // created by the worker can be opened. Refuse aliases, junctions and sidecars
@@ -93,112 +68,29 @@ func checkedPath(stateRoot, path string) (string, error) {
 	return path, nil
 }
 
-func open(stateRoot, path string, writable bool, waitMS int) (*database, error) {
-	path, err := checkedPath(stateRoot, path)
-	if err != nil {
+func open(stateRoot, path string, writable bool, waitMS int) (*storedb.DB, error) {
+	if _, err := checkedPath(stateRoot, path); err != nil {
 		return nil, err
 	}
-	for _, p := range []*syscall.LazyProc{openDB, closeDB, busy, prepare, step, finish, paramText, paramInt, columnInt, columnText, columnBytes, columnType, copyBytes} {
-		if err = p.Find(); err != nil {
-			return nil, err
-		}
-	}
-	raw, err := syscall.BytePtrFromString(path)
-	if err != nil {
-		return nil, err
-	}
-	db := new(database)
-	flags := uintptr(1) // SQLITE_OPEN_READONLY
+	var db *storedb.DB
+	var err error
 	if writable {
-		flags = 2
-	} // SQLITE_OPEN_READWRITE without CREATE
-	rc, _, _ := openDB.Call(uintptr(unsafe.Pointer(raw)), uintptr(unsafe.Pointer(&db.h)), flags, 0)
-	if rc != 0 {
-		db.close()
-		return nil, sqliteError("open", rc)
+		db, err = storedb.OpenExisting(path, waitMS)
+	} else {
+		db, err = storedb.OpenReadOnly(path, waitMS, false)
 	}
-	if rc, _, _ = busy.Call(db.h, uintptr(waitMS)); rc != 0 {
-		db.close()
-		return nil, sqliteError("timeout", rc)
+	if err != nil {
+		return nil, err
 	}
-	for _, q := range []string{"PRAGMA trusted_schema=OFF", "PRAGMA temp_store=MEMORY"} {
-		if err := db.query(q, nil); err != nil {
-			db.close()
-			return nil, err
-		}
+	if writable {
+		_, err = db.Execute("PRAGMA trusted_schema=OFF")
+	}
+	if err == nil {
+		_, err = db.Execute("PRAGMA temp_store=MEMORY")
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
 	}
 	return db, nil
-}
-
-func (d *database) close() {
-	if d.h != 0 {
-		closeDB.Call(d.h)
-		d.h = 0
-	}
-}
-
-// query accepts only fixed application SQL. All paths, IDs and timestamps are bound.
-func (d *database) query(sql string, visit func(row) error, args ...any) error {
-	text, err := syscall.BytePtrFromString(sql)
-	if err != nil {
-		return err
-	}
-	var stmt uintptr
-	rc, _, _ := prepare.Call(d.h, uintptr(unsafe.Pointer(text)), uintptr(len(sql)), uintptr(unsafe.Pointer(&stmt)), 0)
-	if rc != 0 {
-		return sqliteError("prepare", rc)
-	}
-	defer finish.Call(stmt)
-	for i, v := range args {
-		switch a := v.(type) {
-		case int64:
-			rc, _, _ = paramInt.Call(stmt, uintptr(i+1), uintptr(a))
-		case string:
-			b, err := syscall.BytePtrFromString(a)
-			if err != nil {
-				return err
-			}
-			rc, _, _ = paramText.Call(stmt, uintptr(i+1), uintptr(unsafe.Pointer(b)), uintptr(len(a)), ^uintptr(0))
-			runtime.KeepAlive(b)
-		default:
-			return errors.New("unsupported database parameter")
-		}
-		if rc != 0 {
-			return sqliteError("bind", rc)
-		}
-	}
-	for {
-		rc, _, _ = step.Call(stmt)
-		switch rc {
-		case 101:
-			return nil // SQLITE_DONE
-		case 100: // SQLITE_ROW
-			if visit != nil {
-				if err := visit(row(stmt)); err != nil {
-					return err
-				}
-			}
-		default:
-			return sqliteError("step", rc)
-		}
-	}
-}
-
-func (r row) integer(col int) int64 {
-	n, _, _ := columnInt.Call(uintptr(r), uintptr(col))
-	return int64(n)
-}
-func (r row) isNull(col int) bool {
-	n, _, _ := columnType.Call(uintptr(r), uintptr(col))
-	return n == 5
-}
-func (r row) text(col int) string {
-	p, _, _ := columnText.Call(uintptr(r), uintptr(col))
-	n, _, _ := columnBytes.Call(uintptr(r), uintptr(col))
-	if p == 0 || n == 0 || n > 1<<20 {
-		return ""
-	}
-	buf := make([]byte, int(n))
-	copyBytes.Call(uintptr(unsafe.Pointer(&buf[0])), p, n)
-	return string(buf)
 }

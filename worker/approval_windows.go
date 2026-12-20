@@ -32,8 +32,8 @@ func (c *Client) resolveLiveApproval(req object) object {
 	}
 	approved := decision == "approve"
 	if approved {
-		if c.live.modelsDisabled {
-			return failApproval(&bridgeError{"LIVE_MODELS_DISABLED", "真实模型调用已关闭。"})
+		if err := c.requireLiveModelsEnabled(); err != nil {
+			return failApproval(err)
 		}
 		switch pending["operation_kind"] {
 		case "command_execution", "file_change", "permissions", "user_input", "model_escalation", "other":

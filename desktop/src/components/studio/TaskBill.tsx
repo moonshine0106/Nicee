@@ -4,7 +4,7 @@ import type { CostTotals, MissionDetailDto, ProjectBill, WorkflowRunDetailDto } 
 import { providerLabel } from "../../shared/types";
 import { buildTaskBill, costRow } from "../../shared/taskBill";
 import { NiceIcon } from "../ui/NiceIcon";
-import { runNodeStatusLabel } from "./WorkflowCanvas";
+import { runNodeStatusLabel } from "../../shared/runStatus";
 
 function UsageRow({ label, row }: { label: string; row: CostTotals & { tasks?: number; covered?: number } }) {
   const usage = costRow(row);

@@ -1,36 +1,28 @@
 package queue
 
-import (
-	"encoding/json"
-	"testing"
-)
+import "testing"
 
-func decide(t *testing.T, op string, q request) any {
+func eligible(t *testing.T, q Snapshot) bool {
 	t.Helper()
-	raw, err := json.Marshal(q)
+	ok, err := q.Claimable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := Handle("queue."+op, raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return got
+	return ok
 }
 
 func TestFIFOAndProjectExclusion(t *testing.T) {
-	q := request{ID: "z", Runs: []run{
+	q := Snapshot{ID: "z", Runs: []Run{
 		{ID: "a", Status: "queued", Row: 14, After: "p"},
 		{ID: "z", Status: "queued", Row: 9, After: "p"},
 		{ID: "p", Status: "completed", Row: 1},
 	}}
-	if decide(t, "front", q).(map[string]string)["front"] != "z" ||
-		decide(t, "tail", q).(map[string]string)["tail"] != "a" {
+	if tail, code, err := q.Tail(); err != nil || code != "" || q.front() != "z" || tail != "a" {
 		t.Fatal("queue did not use SQLite insertion order")
 	}
 	check := func(want bool) {
 		t.Helper()
-		if decide(t, "claim", q).(map[string]bool)["eligible"] != want {
+		if eligible(t, q) != want {
 			t.Fatalf("%+v expected eligible=%v", q, want)
 		}
 	}
@@ -44,7 +36,7 @@ func TestFIFOAndProjectExclusion(t *testing.T) {
 	q.CandidateBusy, q.MissionBusy = false, true
 	check(false)
 	q.MissionBusy = false
-	q.Runs = append(q.Runs, run{ID: "other", Row: 7})
+	q.Runs = append(q.Runs, Run{ID: "other", Row: 7})
 	for _, status := range []string{"running", "paused_for_human", "unknown"} {
 		q.Runs[3].Status = status
 		check(false)
@@ -65,17 +57,17 @@ func TestDependencyAndExplicitProceed(t *testing.T) {
 		{"", "", "missing", false, true},
 	} {
 		t.Run(tc.want+"_"+tc.mode, func(t *testing.T) {
-			q := request{ID: "job", Runs: []run{{ID: "job", Status: "queued", Row: 2, After: "parent"}}}
+			q := Snapshot{ID: "job", Runs: []Run{{ID: "job", Status: "queued", Row: 2, After: "parent"}}}
 			if tc.status != "" {
-				q.Runs = append(q.Runs, run{ID: "parent", Row: 1, Status: tc.status, Delivery: tc.mode, Ready: 1})
+				q.Runs = append(q.Runs, Run{ID: "parent", Row: 1, Status: tc.status, Delivery: tc.mode, Ready: 1})
 			}
-			if dep := decide(t, "dependency", q).(map[string]string); dep["status"] != tc.want {
+			if dep, err := q.Dependency(); err != nil || dep["status"] != tc.want {
 				t.Fatalf("dependency = %v, want %s", dep, tc.want)
 			}
 			for _, proceed := range []bool{false, true} {
 				q.Proceed = proceed
 				want := tc.auto || (proceed && tc.explicit)
-				if decide(t, "claim", q).(map[string]bool)["eligible"] != want {
+				if eligible(t, q) != want {
 					t.Fatalf("proceed=%v, want eligible=%v", proceed, want)
 				}
 			}
@@ -84,15 +76,15 @@ func TestDependencyAndExplicitProceed(t *testing.T) {
 }
 
 func TestIterationLineageAndPendingMerge(t *testing.T) {
-	q := request{Runs: []run{
+	q := Snapshot{Runs: []Run{
 		{ID: "first", Status: "completed", Row: 1, Delivery: "confirm", Ready: 1},
 		{ID: "second", Status: "failed", Row: 2, Source: "first"},
 	}}
 	check := func(tail, code string) {
 		t.Helper()
-		got := decide(t, "tail", q).(map[string]string)
-		if got["tail"] != tail || got["code"] != code {
-			t.Fatalf("tail=%v, want %q, %q", got, tail, code)
+		a, b, err := q.Tail()
+		if err != nil || a != tail || b != code {
+			t.Fatalf("tail=%q,%q,%v want %q,%q", a, b, err, tail, code)
 		}
 	}
 	check("first", "")
@@ -103,20 +95,22 @@ func TestIterationLineageAndPendingMerge(t *testing.T) {
 	q.Parent = q.Source
 	q.Runs[0].Status = "paused_for_human"
 	check("", "")
-	q.Runs = append(q.Runs, run{ID: "unrelated", Status: "paused_for_human", Row: 3})
+	q.Runs = append(q.Runs, Run{ID: "unrelated", Status: "paused_for_human", Row: 3})
 	check("", "ITERATION_BUSY")
 	q.Runs[1].Status = "running"
 	check("", "ITERATION_CHANGED")
 }
 
 func TestInvalidSnapshotFailsClosed(t *testing.T) {
-	for _, raw := range []string{
-		`{}`,
-		`{"mission_id":"x","runs":[{"mission_id":"x","status":"queued"}],"proceed":true}`,
-		`{"runs":[{"mission_id":"x","status":"failed"},{"mission_id":"x","status":"completed"}]}`,
+	for _, q := range []Snapshot{
+		{}, {ID: "x", Runs: []Run{{ID: "x", Status: "queued"}}, Proceed: true},
+		{Runs: []Run{{ID: "x", Status: "failed"}, {ID: "x", Status: "completed"}}},
 	} {
-		if _, err := Handle("queue.claim", json.RawMessage(raw)); err == nil {
-			t.Fatalf("accepted %s", raw)
+		if _, err := q.Claimable(); err == nil {
+			t.Fatal(q)
 		}
+	}
+	if _, err := FromRows([]map[string]any{{"source": true, "seq": int64(1), "review_ready": int64(0)}}); err == nil {
+		t.Fatal("malformed source")
 	}
 }

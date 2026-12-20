@@ -3,7 +3,6 @@ package gitmerge
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -30,7 +29,7 @@ func git(t *testing.T, g *gitexec.Runner, args ...string) string {
 	return strings.TrimSpace(string(res.Stdout))
 }
 
-func fixture(t *testing.T) (*gitexec.Runner, request) {
+func fixture(t *testing.T) (*gitexec.Runner, Request) {
 	t.Helper()
 	path, err := exec.LookPath("git")
 	if err != nil {
@@ -73,55 +72,60 @@ func fixture(t *testing.T) (*gitexec.Runner, request) {
 		Config:     digest([]byte(digest(cfg) + "|MISSING|" + digest(nil))),
 		Attributes: digest([]byte("MISSING|MISSING|" + digest(nil))),
 	}
-	return g, request{Target: "main", Candidate: "topic", Old: old, Head: head, Author: "Nice", Email: "nice@local", Approval: "ap-123", Receipt: "rc-1", Limit: 40}
+	return g, Request{Target: "main", Candidate: "topic", Old: old, Head: head, Author: "Nice", Email: "nice@local", Approval: "ap-123", Receipt: "rc-1"}
 }
 
-func call(t *testing.T, g *gitexec.Runner, r request, op string) reply {
+func call(t *testing.T, g *gitexec.Runner, run func(*gitexec.Runner) (*Result, error)) *Result {
 	t.Helper()
-	raw, err := json.Marshal(r)
+	v, err := run(g)
 	if err != nil {
 		t.Fatal(err)
 	}
-	value, err := Handle(g, "merge."+op, raw)
-	if err != nil {
-		t.Fatal(err)
+	return v
+}
+func TestEveryOperationRequiresFrozenContext(t *testing.T) {
+	g, r := fixture(t)
+	r.OID = r.Head
+	g.Frozen = nil
+	for _, run := range []func(*gitexec.Runner) (*Result, error){r.Precompute, r.Update, r.Rebase, r.Sync} {
+		if call(t, g, run).Rejected == "" {
+			t.Fatal("missing frozen context accepted")
+		}
 	}
-	return value.(reply)
 }
 
 func TestDualRefAndRecovery(t *testing.T) {
 	g, r := fixture(t)
-	r.OID = call(t, g, r, "precompute")["oid"].(string)
+	r.OID = call(t, g, r.Precompute).OID
 	if git(t, g, "show", "-s", "--format=%P", r.OID) != r.Old+" "+r.Head || !strings.Contains(git(t, g, "show", "-s", "--format=%B", r.OID), "Nice-Review-Receipt: rc-1") {
 		t.Fatal("parents or receipt mismatch")
 	}
 	git(t, g, "update-ref", "refs/heads/topic", r.Old)
-	if call(t, g, r, "update")["rejected"] == nil || git(t, g, "rev-parse", "main") != r.Old {
+	if call(t, g, r.Update).Rejected == "" || git(t, g, "rev-parse", "main") != r.Old {
 		t.Fatal("candidate CAS failed")
 	}
 	git(t, g, "update-ref", "refs/heads/topic", r.Head)
 	git(t, g, "update-ref", "refs/heads/main", r.Head)
-	if call(t, g, r, "update")["rejected"] == nil || git(t, g, "rev-parse", "main") != r.Head {
+	if call(t, g, r.Update).Rejected == "" || git(t, g, "rev-parse", "main") != r.Head {
 		t.Fatal("target CAS failed")
 	}
 	git(t, g, "update-ref", "refs/heads/main", r.Old)
-	if call(t, g, r, "update")["committed"] != true || call(t, g, r, "find")["oid"] != r.OID {
+	if call(t, g, r.Update).Committed != true || git(t, g, "rev-parse", "main") != r.OID {
 		t.Fatal("missing merge")
 	}
-	r.Approval = "ap-12"
-	if call(t, g, r, "find")["oid"] != nil {
-		t.Fatal("partial approval matched")
+	if !strings.Contains(git(t, g, "show", "-s", "--format=%B", "main"), "Nice-Approval-Id: ap-123") {
+		t.Fatal("approval missing")
 	}
-	probe := call(t, g, r, "probe")
-	if probe["is_landed"] != true || probe["target_worktree_clean"] != true {
-		t.Fatal(probe)
+	write(t, g.Dir, "file", "user edit\n")
+	if call(t, g, r.Sync).Status != "needs_human_sync" {
+		t.Fatal("dirty checkout should block sync")
 	}
-	if call(t, g, r, "sync")["changed"] != true || call(t, g, r, "sync")["changed"] != false {
+	git(t, g, "restore", "--worktree", "--", "file")
+	if call(t, g, r.Sync).Changed != true || call(t, g, r.Sync).Changed != false {
 		t.Fatal("sync must be idempotent")
 	}
 	git(t, g, "commit", "--allow-empty", "-m", "next")
-	r.Managed = true
-	if call(t, g, r, "probe")["is_landed"] != true || call(t, g, r, "sync")["status"] != "skipped_target_advanced" {
+	if call(t, g, r.Sync).Status != "skipped_target_advanced" {
 		t.Fatal("advanced target")
 	}
 }
@@ -131,14 +135,14 @@ func TestConflictAndInterruptedUpdate(t *testing.T) {
 	write(t, g.Dir, "file", "conflict\n")
 	git(t, g, "commit", "-am", "conflict")
 	r.Old = git(t, g, "rev-parse", "HEAD")
-	if call(t, g, r, "precompute")["rejected"] == nil {
+	if call(t, g, r.Precompute).Rejected == "" {
 		t.Fatal("conflict accepted")
 	}
 	r.OID = r.Head
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
 	g.Context = cancelled
-	if result, err := r.update(g); err == nil || result != nil {
+	if result, err := r.Update(g); err == nil || result != nil {
 		t.Fatal("interrupted update must have unknown outcome")
 	}
 }

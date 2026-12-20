@@ -1,6 +1,9 @@
 import type {
-  IterationInput, MissionSummaryDto, WorkflowCandidateDto, WorkflowRunDetailDto,
+  MissionSummaryDto, WorkflowCandidateDto, RetentionPolicy, VerificationStatus,
 } from "./types";
+
+export const VERIFICATION_LABELS: Record<VerificationStatus, string> = { passed: "通过", failed: "未通过", unverified: "待验证" };
+export const RETENTION_LABELS: Record<RetentionPolicy, string> = { keep: "必须保留", flexible: "允许调整", retired: "已废弃" };
 
 export function canContinue(candidate: WorkflowCandidateDto) {
   return ["active", "ready_to_merge", "superseded"].includes(candidate.status) && !candidate.has_inflight_merge;
@@ -9,24 +12,6 @@ export function canContinue(candidate: WorkflowCandidateDto) {
 export function versionName(candidate: { node_id: string; version_no: number }) {
   const side = candidate.node_id === "variant_a" ? "方案 A · " : candidate.node_id === "variant_b" ? "方案 B · " : "";
   return side + "版本 " + candidate.version_no;
-}
-
-export function validIteration(run: WorkflowRunDetailDto | null | undefined, value: unknown, launch: boolean): boolean {
-  if (!run || !value || typeof value !== "object" || Array.isArray(value)) return false;
-  const obj = value as Partial<IterationInput> & { token?: unknown; route?: unknown };
-  const keys = launch ? ["source", "policies", "token", "route"] : ["source", "policies"];
-  if (Object.keys(obj).some(k => !keys.includes(k)) || !obj.policies || typeof obj.policies !== "object"
-      || Array.isArray(obj.policies) || Object.keys(obj.policies).length > 128
-      || Object.entries(obj.policies).some(([id, v]) => !/^[\w-]{1,128}$/.test(id) ||
-        !["keep", "flexible", "retired"].includes(v))) return false;
-  if (launch && (typeof obj.token !== "string" || !/^[a-f0-9]{64}$/.test(obj.token) ||
-      typeof obj.route !== "string" || !["auto", "micro", "fix", "feature", "deep", "competition", "original"].includes(obj.route))) return false;
-  const ref = obj.source;
-  if (ref === null) return run.status === "completed";
-  return !!ref && ["completed", "paused_for_human"].includes(run.status)
-    && Object.keys(ref).length === 2 && !!run.candidates?.some(c =>
-      c.mission_id === run.mission_id && canContinue(c) && c.candidate_id === ref.candidate_id
-      && c.candidate_head_sha === ref.candidate_head_sha);
 }
 
 // Keep sibling iterations visible even if the user opens an older version.

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -229,25 +228,7 @@ func (s *session) blocks() ([]any, error) {
 	out := []any{Object{"type": "text", "text": s.Prompt}}
 	bad := errors.New("图片附件必须为可读的本地 PNG、JPEG、GIF 或 WebP 文件，总计不超过 10 MiB")
 	left := int64(10 << 20)
-	images := slices.Clone(s.InlineImages)
-	for _, path := range s.Images {
-		if !exists(path) {
-			return nil, bad
-		}
-		file, e := os.Open(path)
-		if e != nil {
-			return nil, bad
-		}
-		b, e := io.ReadAll(io.LimitReader(file, left+1))
-		file.Close()
-		if e != nil || int64(len(b)) > left {
-			return nil, bad
-		}
-		images = append(images, b)
-		left -= int64(len(b))
-	}
-	left = 10 << 20
-	for _, b := range images {
+	for _, b := range s.InlineImages {
 		left -= int64(len(b))
 		if left < 0 || len(b) < 12 {
 			return nil, bad

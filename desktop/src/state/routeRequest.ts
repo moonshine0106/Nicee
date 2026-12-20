@@ -1,5 +1,5 @@
 import type { BridgeErrorPayload, NiceDesktopApi, WorkflowRoutePreviewDto } from "../shared/types";
-import { applyRoutePreviewLoaded, draftTestSettings, type MissionStudioState } from "./missionState";
+import { applyRoutePreviewLoaded, applySuggestedModels, draftTestSettings, type MissionStudioState } from "./missionState";
 
 type RouteAction = "preview_route" | "generate_dag";
 type RouteApi = Pick<NiceDesktopApi, "previewWorkflowRoute" | "generateWorkflowDag">;
@@ -56,4 +56,13 @@ export async function runWorkflowRoute(
       code, message: preview ? "智能匹配模板失败" : "按需生成 DAG 失败",
     } };
   });
+}
+
+export function replaceDraftModels(
+  sequence: { current: number },
+  update: (reduce: (current: MissionStudioState) => MissionStudioState) => void,
+) {
+  ++sequence.current;
+  update(state => applySuggestedModels(state.busyAction === "preview_route" || state.busyAction === "generate_dag"
+    ? { ...state, busyAction: null } : state));
 }

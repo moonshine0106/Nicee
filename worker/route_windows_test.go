@@ -10,6 +10,7 @@ func TestLiveDiscoveryRequiresProviderOptInAndPrefersOpenKodo(t *testing.T) {
 				object{"provider": "codex", "native_model": "codex-test-model", "available": true},
 				object{"provider": liveProvider, "native_model": liveModel, "available": true},
 				object{"provider": liveProvider, "native_model": "deepseek-official/other", "available": true},
+				object{"provider": "codex", "native_model": "test+fast", "available": true},
 				object{"provider": "unknown", "native_model": "unknown-model", "available": true},
 			}}
 			filterLiveDiscovery(out)

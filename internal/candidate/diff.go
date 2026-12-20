@@ -11,8 +11,8 @@ import (
 )
 
 type change struct {
-	Status string   `json:"status"`
-	Paths  []string `json:"paths"`
+	Status string
+	Paths  []string
 }
 
 func listChanges(g *gitexec.Runner, base, head string) ([]change, error) {
@@ -53,51 +53,6 @@ func parseChanges(data []byte) ([]change, error) {
 	return out, nil
 }
 
-func versions(g *gitexec.Runner, q request) (row, error) {
-	missing := row{"code": "ITERATION_SOURCE_COMMIT_MISSING"}
-	for _, sha := range []string{q.Base, q.Head} {
-		if !oid.MatchString(sha) {
-			return missing, nil
-		}
-		r, err := g.Run("rev-parse", "--verify", "--end-of-options", sha+"^{commit}")
-		if err != nil {
-			return nil, err
-		}
-		if r.Code != 0 || string(bytes.TrimSpace(r.Stdout)) != sha {
-			return missing, nil
-		}
-	}
-	r, err := g.Run("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-status", "-z", q.Base, q.Head, "--")
-	if err != nil {
-		return nil, err
-	}
-	if r.Code != 0 {
-		return row{"code": "DIFF_UNAVAILABLE"}, nil
-	}
-	return versionChanges(r.Stdout)
-}
-
-func versionChanges(data []byte) (row, error) {
-	changes := []row{}
-	size := 0
-	for len(data) > 0 {
-		status, rest, ok := bytes.Cut(data, []byte{0})
-		name, tail, complete := bytes.Cut(rest, []byte{0})
-		if !ok || !complete || len(status) != 1 || len(name) == 0 {
-			return nil, fmt.Errorf("malformed version diff")
-		}
-		size += len(name)
-		if len(changes) >= 500 || size > 128000 {
-			return row{"changes": changes, "truncated": true}, nil
-		}
-		changes = append(changes, row{"status": string(status), "path": decodeUTF8(name)})
-		data = tail
-	}
-	return row{"changes": changes, "truncated": false}, nil
-}
-
-// Match Python's errors="replace": an incomplete multibyte prefix produces
-// one replacement character, not one per byte. This affects receipt hashes.
 func decodeUTF8(b []byte) string {
 	if utf8.Valid(b) {
 		return string(b)
@@ -121,73 +76,86 @@ func gitText(b []byte) string {
 	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
 }
 
-func names(s string) []string {
+// Range uses immutable commits for every read, including paged diffs.
+type Range struct{ Base, Head string }
+
+func (q Range) read(g *gitexec.Runner, flag string) (string, error) {
+	if !oid.MatchString(q.Base) || !oid.MatchString(q.Head) {
+		return "", fmt.Errorf("candidate range requires full commit IDs")
+	}
+	r, err := g.Run("diff", flag, "--no-ext-diff", "--no-textconv", q.Base, q.Head, "--")
+	if err != nil {
+		return "", err
+	}
+	if r.Code != 0 {
+		return "", fmt.Errorf("git diff %s failed for %s..%s: %s", flag, q.Base, q.Head, bytes.TrimSpace(r.Stderr))
+	}
+	return gitText(r.Stdout), nil
+}
+
+func (q Range) Text(g *gitexec.Runner) (string, error) { return q.read(g, "--no-color") }
+
+type Changes struct {
+	SHA256 string
+	Files  []string
+}
+
+// Include both sides of copies and renames, even for paths containing newlines.
+func (q Range) Inspect(g *gitexec.Runner) (Changes, error) {
+	body, err := q.Text(g)
+	if err != nil {
+		return Changes{}, err
+	}
+	changes, err := listChanges(g, q.Base, q.Head)
+	if err != nil {
+		return Changes{}, err
+	}
+	if len(changes) > 0 && strings.TrimSpace(body) == "" {
+		return Changes{}, fmt.Errorf("empty diff for changed files")
+	}
+	return Changes{SHA256: hash(body), Files: changedPaths(changes)}, nil
+}
+
+func changedPaths(changes []change) []string {
 	files := []string{}
-	for line := range strings.SplitSeq(s, "\n") {
-		if name := strings.TrimSpace(line); name != "" {
-			files = append(files, name)
+	seen := make(map[string]bool, len(changes))
+	for _, change := range changes {
+		for _, path := range change.Paths {
+			if !seen[path] {
+				seen[path] = true
+				files = append(files, path)
+			}
 		}
 	}
 	return files
 }
+func hash(body string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(body))) }
 
-func diff(g *gitexec.Runner, q request, page bool) (row, error) {
-	read := func(flag string) (string, error) {
-		r, err := g.Run("diff", flag, "--no-ext-diff", "--no-textconv", q.Base, q.Head, "--")
-		if err != nil {
-			return "", err
-		}
-		if r.Code != 0 {
-			return "", fmt.Errorf("git diff %s failed for %s..%s: %s", flag, q.Base, q.Head, bytes.TrimSpace(r.Stderr))
-		}
-		return gitText(r.Stdout), nil
-	}
-	var files []string
-	if !page {
-		list, err := read("--name-only")
-		if err != nil {
-			return nil, err
-		}
-		files = names(list)
-	}
-	stat, err := read("--stat")
-	if err != nil {
-		return nil, err
-	}
-	body, err := read("--no-color")
-	if err != nil {
-		return nil, err
-	}
-	if len(files) > 0 && strings.TrimSpace(body) == "" {
-		return nil, fmt.Errorf("git diff returned empty body despite %d changed files", len(files))
-	}
-	return renderDiff(q, page, files, stat, body), nil
+type Page struct {
+	Range
+	Offset, Limit int
 }
 
-func renderDiff(q request, page bool, files []string, stat, body string) row {
+func (q Page) Read(g *gitexec.Runner) (map[string]any, error) {
+	stat, err := q.read(g, "--stat")
+	if err != nil {
+		return nil, err
+	}
+	body, err := q.Text(g)
+	if err != nil {
+		return nil, err
+	}
+	return q.render(stat, body), nil
+}
+func (q Page) render(stat, body string) map[string]any {
 	total := utf8.RuneCountInString(body)
-	out := row{"diff_sha256": fmt.Sprintf("%x", sha256.Sum256([]byte(body))), "diff_stat": strings.TrimSpace(stat)}
-	if page {
-		offset, limit := max(0, q.Offset), min(200000, max(1, q.Limit))
-		begin := min(offset, total)
-		end := begin + min(limit, total-begin)
-		out["offset_chars"], out["limit_chars"], out["total_chars"] = offset, limit, total
-		out["diff_chunk"], out["has_more"], out["next_offset"] = substring(body, begin, end), end < total, nil
-		if end < total {
-			out["next_offset"] = end
-		}
-		return out
+	offset, limit := max(0, q.Offset), min(200000, max(1, q.Limit))
+	begin := min(offset, total)
+	end := begin + min(limit, total-begin)
+	out := map[string]any{"diff_sha256": hash(body), "diff_stat": strings.TrimSpace(stat), "offset_chars": offset, "limit_chars": limit, "total_chars": total, "diff_chunk": substring(body, begin, end), "has_more": end < total, "next_offset": nil}
+	if end < total {
+		out["next_offset"] = end
 	}
-	out["changed_files"], out["diff_total_chars"] = files, total
-	out["diff_complete"], out["diff_truncated"] = true, total > q.Limit
-	if total > q.Limit {
-		end := q.Limit
-		if end < 0 {
-			end = max(0, total+end)
-		}
-		body = substring(body, 0, end) + fmt.Sprintf("\n... [DIFF TRUNCATED: %d total chars > %d inline limit; inspect COMPLETE diff by fixed SHA via `git diff --no-color --no-ext-diff --no-textconv %s %s`]", total, q.Limit, q.Base, q.Head)
-	}
-	out["unified_diff"] = body
 	return out
 }
 

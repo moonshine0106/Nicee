@@ -141,7 +141,9 @@ func (j *flowJob) mockTurn(ctx context.Context, dir string, candidate Obj) (stri
 		out["verdict"] = "approved"
 		out["approved"] = true
 		out["blocking_issues"] = []any{}
-		if scenario == "review_changes_requested" || scenario == "plan_rework_once" && j.spec["review_target"] == "plan" && j.attempt == 1 {
+		once := scenario == "plan_rework_once" && j.spec["review_target"] == "plan" ||
+			scenario == "code_rework_once" && j.spec["review_target"] == "candidate_diff"
+		if scenario == "review_changes_requested" || once && j.attempt == 1 {
 			out["verdict"] = "changes_requested"
 			out["approved"] = false
 			out["blocking_issues"] = []string{"请补充边界条件。"}
@@ -184,8 +186,8 @@ func (j *flowJob) prompt(candidate Obj, diff string) (string, []Obj, error) {
 		if n["status"] != "completed" {
 			continue
 		}
-		text := flowTrim(str(n["output_text"]), min(14000, 90000/len(g.order)))
-		src := Obj{"source_node_id": k, "title": n["title"], "kind": n["kind"], "review_verdict": n["review_verdict"], "summary": flowTrim(text, 500), "output_text": text}
+		text := viewClip(str(n["output_text"]), min(14000, 90000/len(g.order)))
+		src := Obj{"source_node_id": k, "title": n["title"], "kind": n["kind"], "review_verdict": n["review_verdict"], "summary": viewClip(text, 500), "output_text": text}
 		if n["candidate_id"] != nil {
 			src["candidate_id"] = n["candidate_id"]
 			src["candidate_head_sha"] = n["candidate_head_sha"]
@@ -227,7 +229,7 @@ func (j *flowJob) prompt(candidate Obj, diff string) (string, []Obj, error) {
 			if summary == "" {
 				summary = str(row["output_text"])
 			}
-			fmt.Fprintf(&b, "附件摘要（仅供参考）\n%s\n", flowTrim(summary, 4000))
+			fmt.Fprintf(&b, "附件摘要（仅供参考）\n%s\n", viewClip(summary, 4000))
 		}
 	}
 	switch j.spec["kind"] {
@@ -271,23 +273,17 @@ func (j *flowJob) turn(ctx context.Context, dir, prompt string, candidate Obj) (
 		return "", e
 	}
 	reservation := id("br_")
-	e := s.tx(func(db *storedb.DB) error {
-		if e := r.guard(db); e != nil {
-			return e
-		}
+	e := r.guardedTx(func(db *storedb.DB) error {
 		cap := num(r.snap["project_policy_max_calls"])
 		if cap <= 0 {
 			cap = 64
 		}
-		result, err := db.Execute("UPDATE workflow_runs SET project_calls_dispatched=project_calls_dispatched+1 WHERE mission_id=? AND project_calls_dispatched<?", r.mid, cap)
-		if err != nil {
+		if err := execOne(db, "POLICY_CALL_BUDGET_EXHAUSTED", "当前任务已用完可调用次数。",
+			"UPDATE workflow_runs SET project_calls_dispatched=project_calls_dispatched+1 WHERE mission_id=? AND project_calls_dispatched<?", r.mid, cap); err != nil {
 			return err
 		}
-		if result.RowCount != 1 {
-			return fail("POLICY_CALL_BUDGET_EXHAUSTED", "当前任务已用完可调用次数。")
-		}
 		ts := now()
-		_, err = db.Execute(`INSERT INTO budget_reservations(reservation_id,mission_id,owner_generation,scope_kind,scope_key,node_id,candidate_id,attempt_no,provider,native_model,status,created_at,updated_at)
+		_, err := db.Execute(`INSERT INTO budget_reservations(reservation_id,mission_id,owner_generation,scope_kind,scope_key,node_id,candidate_id,attempt_no,provider,native_model,status,created_at,updated_at)
  VALUES(?,?,?,'dag_node',?,?,?,?,?,?,'dispatched',?,?)`, reservation, r.mid, r.gen, "dag:"+j.nid+":"+reservation, j.nid, cid, j.attempt, model["provider"], model["native_model"], ts, ts)
 		return err
 	})
@@ -301,7 +297,9 @@ func (j *flowJob) turn(ctx context.Context, dir, prompt string, candidate Obj) (
 		if ctx.Err() != nil || chunk == "" {
 			return
 		}
-		s.flowEvent(r.mid, j.nid, "stream_delta", Obj{"attempt_no": j.attempt, "native_model": model["native_model"], "text": viewScrub(flowTrim(chunk, 4000))})
+		if err := s.flowEvent(r.mid, j.nid, "stream_delta", Obj{"attempt_no": j.attempt, "native_model": model["native_model"], "text": viewScrub(viewClip(chunk, 4000))}); err == nil {
+			r.speechDirty.Store(true)
+		}
 	}
 	if s.mock {
 		text, e = j.mockTurn(ctx, dir, candidate)

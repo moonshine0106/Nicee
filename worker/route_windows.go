@@ -1,33 +1,16 @@
 package worker
 
 import (
-	"os"
 	"sort"
-	"strings"
+
+	"nice.studio/mygo/internal/modelpolicy"
 )
 
-func extraProvidersEnabled() bool {
-	return os.Getenv("NICE_MYGO_PROVIDERS") == "all"
-}
+func extraProvidersEnabled() bool { return modelpolicy.Extras() }
 
-func enabledLiveProvider(provider string) bool {
-	if provider == liveProvider {
-		return true
-	}
-	if !extraProvidersEnabled() {
-		return false
-	}
-	switch provider {
-	case "antigravity", "codex", "opencode", "claude_code":
-		return true
-	default:
-		return false
-	}
-}
-
-func isLiveModel(model object) bool {
-	provider, native := asString(model["provider"]), asString(model["native_model"])
-	return enabledLiveProvider(provider) && strings.TrimSpace(native) != "" && (provider != liveProvider || native == liveModel)
+func workflowModel(model object) bool {
+	id := asString(model["native_model"])
+	return modelpolicy.WorkflowID(id) && modelpolicy.Allowed(asString(model["provider"]), id)
 }
 
 func filterLiveDiscovery(discovery object) {
@@ -36,8 +19,8 @@ func filterLiveDiscovery(discovery object) {
 		allowed := make([]any, 0, len(entries))
 		for _, item := range entries {
 			model := asObject(item)
-			if field == "models_catalog" && isLiveModel(model) ||
-				field == "providers_status" && enabledLiveProvider(asString(model["provider"])) {
+			if field == "models_catalog" && workflowModel(model) ||
+				field == "providers_status" && modelpolicy.Enabled(asString(model["provider"])) {
 				allowed = append(allowed, model)
 			}
 		}
@@ -52,7 +35,7 @@ func liveModelAvailable(discovery object) bool {
 	entries, _ := discovery["models_catalog"].([]any)
 	for _, item := range entries {
 		model := asObject(item)
-		if isLiveModel(model) && model["available"] == true {
+		if workflowModel(model) && model["available"] == true {
 			return true
 		}
 	}
@@ -66,7 +49,7 @@ func validateLiveGraph(graph object, allowWrite bool) error {
 	}
 	for _, item := range nodes {
 		node := asObject(item)
-		if !isLiveModel(asObject(node["model"])) {
+		if !workflowModel(asObject(node["model"])) {
 			return &bridgeError{"LIVE_MODEL_REQUIRED", "请为每个节点选择已启用的模型。DeepSeek Harness 固定使用 OpenKodo 1214。"}
 		}
 		if !allowWrite && node["kind"] == "execute" && node["execution_mode"] == "modify_code" {

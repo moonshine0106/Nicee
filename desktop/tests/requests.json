@@ -1,0 +1,30 @@
+{
+  "confirmWorkflowCandidateMerge": {
+    "mission_handle": "msn_123456abcdef",
+    "mission_id": "msn_123456abcdef",
+    "owner_generation": 1,
+    "candidate_id": "cand_123456abcdef",
+    "receipt_id": "review-1",
+    "binding_snapshot_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "target_base_commit_sha": "cccccccccccccccccccccccccccccccccccccccc",
+    "candidate_ref": "refs/heads/candidate",
+    "reviewed_candidate_sha": "dddddddddddddddddddddddddddddddddddddddd",
+    "target_ref": "refs/heads/main",
+    "old_target_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "diff_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "gate_receipt_ids_sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "resolveApproval": {
+    "mission_handle": "msn_123456abcdef",
+    "mission_id": "msn_123456abcdef",
+    "approval_handle": "apr_123456abcdef",
+    "owner_generation": 1,
+    "operation_summary_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "decision": "approve"
+  },
+  "recoverMission": {
+    "mission_handle": "msn_123456abcdef",
+    "owner_generation": 2,
+    "action": "force_takeover"
+  }
+}

@@ -2,11 +2,8 @@ package engine
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,9 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"nice.studio/mygo/internal/candidate"
 	"nice.studio/mygo/internal/gitexec"
-	"nice.studio/mygo/internal/gitmerge"
 	"nice.studio/mygo/internal/records"
 	"nice.studio/mygo/internal/storedb"
 	"nice.studio/mygo/internal/worktree"
@@ -28,42 +23,24 @@ func localDir(dir string) bool {
 	root, e := filepath.EvalSymlinks(dir)
 	return e == nil && filepath.IsAbs(dir) && strings.EqualFold(filepath.Clean(dir), root) && !strings.HasPrefix(root, "\\\\")
 }
-func fileHashes(names ...string) (string, error) {
-	items := []string{}
-	for _, name := range names {
-		f, e := os.Open(name)
-		if os.IsNotExist(e) {
-			items = append(items, "MISSING")
-			continue
-		}
-		if e != nil {
-			return "", e
-		}
-		h := sha256.New()
-		_, e = io.Copy(h, f)
-		f.Close()
-		if e != nil {
-			return "", e
-		}
-		items = append(items, fmt.Sprintf("%x", h.Sum(nil)))
+func gitError(err error) error {
+	if errors.Is(err, gitexec.ErrConfigChanged) {
+		return fail("GIT_CONFIG_CHANGED", "仓库配置已改变，请重新打开项目。")
 	}
-	return digest(strings.Join(items, "|")), nil
+	return err
 }
 func runGit(g *gitexec.Runner, args ...string) (string, error) {
 	r, e := g.Run(args...)
 	if e != nil {
-		return "", e
+		return "", gitError(e)
 	}
 	if r.Code != 0 {
-		text := strings.TrimSpace(string(r.Stderr))
-		if len(text) > 1000 {
-			text = text[:1000]
-		}
+		text := viewClip(strings.TrimSpace(string(r.Stderr)), 1000)
 		return "", fail("GIT_FAILED", fmt.Sprintf("git %s 失败。%s", args[0], text))
 	}
 	return strings.TrimRight(string(r.Stdout), "\r\n"), nil
 }
-func (s *Server) runner(ctx context.Context, dir string) (*gitexec.Runner, error) {
+func (s *Server) gitContext(ctx context.Context, dir string) (*gitexec.Runner, error) {
 	if !localDir(dir) {
 		return nil, fail("WORKSPACE_UNSAFE", "工作树路径不存在或经过重定向。")
 	}
@@ -85,19 +62,30 @@ func (s *Server) runner(ctx context.Context, dir string) (*gitexec.Runner, error
 			return nil, fail("WORKSPACE_UNSAFE", "不允许单独覆盖工作树配置。")
 		}
 	}
-	config, e := fileHashes(filepath.Join(s.common, "config"), filepath.Join(gitDir, "config.worktree"), filepath.Join(s.home, "empty_gitconfig"))
-	if e != nil || config != s.frozenConfig {
-		return nil, fail("GIT_CONFIG_CHANGED", "仓库配置已改变，请重新打开项目。")
-	}
-	attrs, e := fileHashes(filepath.Join(s.common, "info", "attributes"), filepath.Join(gitDir, "info", "attributes"), filepath.Join(s.home, "empty_gitattributes"))
+	f := &gitexec.Frozen{GitDir: gitDir, Common: s.common, Config: s.frozenConfig}
+	attrs, e := f.AttributesHash(s.home)
 	if e != nil {
 		return nil, e
 	}
-	g.Frozen = &gitexec.Frozen{GitDir: gitDir, Common: s.common, Config: config, Attributes: attrs}
+	f.Attributes = attrs
+	g.Frozen = f
+	return g, nil
+}
+
+// Multi-step operations also check the frozen configuration at entry.
+// A single command goes directly to Run, which checks it before every spawn.
+func (s *Server) runner(ctx context.Context, dir string) (*gitexec.Runner, error) {
+	g, e := s.gitContext(ctx, dir)
+	if e != nil {
+		return nil, e
+	}
+	if config, e := g.Frozen.ConfigHash(g.Home); e != nil || config != g.Frozen.Config {
+		return nil, gitError(gitexec.ErrConfigChanged)
+	}
 	return g, nil
 }
 func (s *Server) git(ctx context.Context, dir string, args ...string) (string, error) {
-	g, e := s.runner(ctx, dir)
+	g, e := s.gitContext(ctx, dir)
 	if e != nil {
 		return "", e
 	}
@@ -107,35 +95,23 @@ func (s *Server) git(ctx context.Context, dir string, args ...string) (string, e
 	s.count("git." + args[0])
 	return runGit(g, args...)
 }
-func (s *Server) operation(ctx context.Context, dir, op string, p Obj) (Obj, error) {
-	g, e := s.runner(ctx, dir)
-	if e != nil {
-		return nil, e
+
+// Each operation gets a freshly verified runner. Keep the process boundary in the RPC layer.
+func gitOperation[T any](s *Server, ctx context.Context, dir, op string, run func(*gitexec.Runner) (T, error)) (T, error) {
+	g, err := s.runner(ctx, dir)
+	if err != nil {
+		var zero T
+		return zero, err
 	}
-	b, e := json.Marshal(p)
-	if e != nil {
-		return nil, e
+	result, err := run(g)
+	if err == nil {
+		s.count(op)
 	}
-	var v any
-	switch strings.SplitN(op, ".", 2)[0] {
-	case "worktree":
-		v, e = worktree.Handle(g, op, b)
-	case "candidate":
-		v, e = candidate.Handle(g, op, b)
-	case "merge":
-		v, e = gitmerge.Handle(g, op, b)
-	default:
-		return nil, errors.New("unknown Git operation")
-	}
-	if e != nil {
-		return nil, e
-	}
-	result := decode(jsonText(v))
-	if r := str(result["rejected"]); r != "" {
-		return nil, fail("GIT_PRECONDITION", r)
-	}
-	s.count(op)
-	return result, nil
+	return result, gitError(err)
+}
+func (s *Server) verifyWorktree(ctx context.Context, dir string) (worktree.Verification, error) {
+	q := worktree.Request{Root: s.treeRoot(), ExpectedRepo: s.repo, Protected: []string{s.branch}}
+	return gitOperation(s, ctx, dir, "worktree.verify", q.Verify)
 }
 func (s *Server) treeRoot() string { return filepath.Join(filepath.Dir(s.dbPath), "worktrees") }
 
@@ -172,23 +148,18 @@ func openProject(path string) (db *storedb.DB, err error) {
 	if n := num(v.Rows[0][0]); n != 0 && n != 12 {
 		return nil, fail("DATABASE_VERSION", "请先使用兼容的 Nice 版本迁移此数据库。")
 	}
-	for _, q := range []string{"PRAGMA trusted_schema=OFF", "PRAGMA foreign_keys=ON", "PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL", "BEGIN IMMEDIATE"} {
+	for _, q := range []string{"PRAGMA trusted_schema=OFF", "PRAGMA foreign_keys=ON", "PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL"} {
 		if _, e = d.Execute(q); e != nil {
 			return nil, e
 		}
 	}
-	defer func() {
-		if d.InTransaction() {
-			d.Execute("ROLLBACK")
+	if e = d.Tx(func(db *storedb.DB) error {
+		if err := records.InitSchema(db); err != nil {
+			return err
 		}
-	}()
-	if _, e = records.Handle(d, "records.schema", nil); e != nil {
-		return nil, e
-	}
-	if _, e = d.Execute("PRAGMA user_version=12"); e != nil {
-		return nil, e
-	}
-	if _, e = d.Execute("COMMIT"); e != nil {
+		_, err := db.Execute("PRAGMA user_version=12")
+		return err
+	}); e != nil {
 		return nil, e
 	}
 	return d, nil
@@ -214,7 +185,7 @@ func (s *Server) bind(ctx context.Context, p Obj) (Obj, error) {
 	}
 	g := &gitexec.Runner{Dir: repo, Home: home, Git: exe, Context: ctx}
 	if p["create_project"] == true || s.mock {
-		if _, err := worktree.Handle(g, "worktree.init", []byte("{}")); err != nil {
+		if _, err := worktree.Initialize(g); err != nil {
 			return nil, err
 		}
 	}
@@ -230,7 +201,8 @@ func (s *Server) bind(ctx context.Context, p Obj) (Obj, error) {
 	if !strings.EqualFold(common, filepath.Join(repo, ".git")) || !localDir(common) {
 		return nil, fail("WORKSPACE_UNSAFE", "请选择项目主工作区。")
 	}
-	frozen, e := fileHashes(filepath.Join(common, "config"), filepath.Join(common, "config.worktree"), filepath.Join(home, "empty_gitconfig"))
+	baseline := &gitexec.Frozen{Common: common, GitDir: common}
+	frozen, e := baseline.ConfigHash(home)
 	if e != nil {
 		return nil, e
 	}
@@ -248,8 +220,9 @@ func (s *Server) bind(ctx context.Context, p Obj) (Obj, error) {
 			}
 		}
 	}
-	g.Frozen = &gitexec.Frozen{Common: common, GitDir: common, Config: frozen}
-	g.Frozen.Attributes, e = fileHashes(filepath.Join(common, "info", "attributes"), filepath.Join(common, "info", "attributes"), filepath.Join(home, "empty_gitattributes"))
+	baseline.Config = frozen
+	g.Frozen = baseline
+	baseline.Attributes, e = baseline.AttributesHash(home)
 	if e != nil {
 		return nil, e
 	}
@@ -309,12 +282,13 @@ func (s *Server) nodeDir(ctx context.Context, mid, nid string, attempt int, writ
 	}
 	slug := id("wt_")
 	s.gitMu.Lock()
-	wt, e := s.operation(ctx, s.repo, "worktree.add", Obj{"root": root, "sha": base, "slug": slug, "detached": !write, "protected": []string{s.branch}})
+	q := worktree.Request{Root: root, SHA: base, Slug: slug, Detached: !write, Protected: []string{s.branch}}
+	wt, e := gitOperation(s, ctx, s.repo, "worktree.add", q.Add)
 	s.gitMu.Unlock()
 	if e != nil {
 		return "", noop, e
 	}
-	dir := str(wt["path"])
+	dir := wt["path"]
 	if write {
 		r, e := s.one("SELECT status,worktree_path FROM workflow_node_runs WHERE mission_id=? AND node_id=? AND attempt_no=?", mid, nid, attempt)
 		if e != nil || r == nil {
@@ -326,6 +300,7 @@ func (s *Server) nodeDir(ctx context.Context, mid, nid string, attempt int, writ
 	return dir, func() {
 		s.gitMu.Lock()
 		defer s.gitMu.Unlock()
-		_, _ = s.operation(context.Background(), s.repo, "worktree.remove", Obj{"root": root, "path": dir, "detached": true, "sha": base, "status": "completed"})
+		remove := worktree.Request{Root: root, Path: dir, Detached: true, SHA: base, Status: "completed"}
+		_, _ = gitOperation(s, context.Background(), s.repo, "worktree.remove", remove.Remove)
 	}, nil
 }

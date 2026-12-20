@@ -106,7 +106,17 @@ function parseWebInteractionSteps(value) {
     });
 }
 // Runs in an isolated browser world. The only page operations are local observations, scrolling and focus.
-function inspectTarget(playback, theme, selector, intent, property, todoText = "", rangeValue) {
+function elementLabel(el, control = false) {
+    const labelledBy = (el.getAttribute("aria-labelledby") || "").split(/\s+/)
+        .map(id => document.getElementById(id)?.textContent || "").join(" ").trim();
+    const native = el instanceof HTMLInputElement || (!control && el instanceof HTMLTextAreaElement) ? el : null;
+    const value = native?.type === "button" || (!control && native?.type === "submit") ? native.value : "";
+    const label = el.getAttribute("aria-label") || labelledBy ||
+        Array.from(native?.labels || []).map(item => item.innerText).join(" ") ||
+        el.getAttribute("title") || (control ? el.innerText || value : value || (el instanceof HTMLElement ? el.innerText : el.textContent));
+    return (label || "").replace(/\s+/g, " ").trim();
+}
+function inspectTarget(label, playback, theme, selector, intent, property, todoText = "", rangeValue) {
     const problem = (message) => ({ problem: message });
     const text = (value) => value.replace(/\s+/g, " ").trim();
     const shown = (el) => el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && el.getClientRects().length > 0;
@@ -130,15 +140,6 @@ function inspectTarget(playback, theme, selector, intent, property, todoText = "
         }
         return right > left && bottom > top;
     };
-    const label = (el) => {
-        const labelledBy = (el.getAttribute("aria-labelledby") || "").split(/\s+/)
-            .map(id => document.getElementById(id)?.textContent || "").join(" ");
-        const native = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el : null;
-        return text(el.getAttribute("aria-label") || labelledBy.trim() ||
-            Array.from(native?.labels || []).map(item => item.innerText).join(" ") ||
-            el.getAttribute("title") || (native?.type === "button" || native?.type === "submit" ? native.value : "") ||
-            (el instanceof HTMLElement ? el.innerText : el.textContent) || "");
-    };
     const select = (value) => Array.from(document.querySelectorAll(value));
     const buttons = 'button,input[type="button"],input[type="submit"],[role="button"],a[href]';
     const labelled = (elements, pattern) => elements.filter(el => pattern.test(label(el)));
@@ -152,9 +153,8 @@ function inspectTarget(playback, theme, selector, intent, property, todoText = "
             case "@speed":
                 return select('input[type="range"]').filter(el => /速度|速率|倍速|speed|playback.?rate|animation.?rate/i.test(label(el) + " " + el.id + " " + el.getAttribute("name")));
             case "@play":
-                return select(buttons).filter(el => playback(label(el)) === "play");
             case "@pause":
-                return select(buttons).filter(el => playback(label(el)) === "pause");
+                return select(buttons).filter(el => playback(label(el)) === alias.slice(1));
             case "@reset":
                 return labelled(select(buttons + ',input[type="reset"]'), /^(?:重置|复位|恢复默认)(?:设置|速度|场景|模拟|骑行)?$|^(?:reset|restore defaults)(?: (?:speed|settings|simulation))?$/i);
             case "@theme":
@@ -228,16 +228,15 @@ function inspectTarget(playback, theme, selector, intent, property, todoText = "
             case "checked":
                 if (input?.type === "checkbox" || input?.type === "radio")
                     return { value: input.checked };
-                if (el.getAttribute("aria-checked") === "true" || el.getAttribute("aria-checked") === "false")
-                    return { value: el.getAttribute("aria-checked") === "true" };
+                // Fall through to the matching ARIA state for custom controls.
+            case "pressed": {
+                const state = el.getAttribute("aria-" + property);
+                if (state === "true" || state === "false") return { value: state === "true" };
                 break;
-            case "pressed":
-                if (el.getAttribute("aria-pressed") === "true" || el.getAttribute("aria-pressed") === "false")
-                    return { value: el.getAttribute("aria-pressed") === "true" };
-                break;
+            }
             case "scrollTop": return { value: el.scrollTop };
-            case "color": return { value: getComputedStyle(el).color };
-            case "backgroundColor": return { value: getComputedStyle(el).backgroundColor };
+            case "color":
+            case "backgroundColor": return { value: getComputedStyle(el)[property] };
         }
         return problem("元素没有可核对的属性");
     }
@@ -301,20 +300,9 @@ function inspectTarget(playback, theme, selector, intent, property, todoText = "
 async function runWebInteractionSteps(wc, steps, reload) {
     const slots = new Map();
     let todoText = "";
-    const inspect = (target, intent, property, value) => wc.executeJavaScriptInIsolatedWorld(1001, [{ code: `(${inspectTarget.toString()})(${playbackLabel.toString()}, ${themeLabel.toString()},
-      ...${JSON.stringify([target, intent, property, todoText, value])})` }]);
-    const click = ({ x, y }) => {
-        wc.sendInputEvent({ type: "mouseMove", x, y });
-        wc.sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: 1 });
-        wc.sendInputEvent({ type: "mouseUp", x, y, button: "left", clickCount: 1 });
-    };
-    const key = (code) => {
-        const keyCode = code.replace(/^Arrow/, "");
-        wc.sendInputEvent({ type: "keyDown", keyCode });
-        if (code === "Enter" || code === "Space")
-            wc.sendInputEvent({ type: "char", keyCode: code === "Enter" ? "\r" : " " });
-        wc.sendInputEvent({ type: "keyUp", keyCode });
-    };
+    const { click, key } = wc;
+    const inspect = (target, intent, property, value) =>
+        wc.evaluate(inspectTarget, elementLabel, playbackLabel, themeLabel, target, intent, property, todoText, value);
     const show = (value) => typeof value === "string" ? value.trim().slice(0, 300) || "（空文本）" : String(value);
     const equal = (actual, expected) => typeof expected === "number" &&
         (typeof actual === "number" || (typeof actual === "string" && actual.trim() !== ""))
@@ -449,7 +437,7 @@ async function runWebInteractionSteps(wc, steps, reload) {
     return results;
 }
 const controlSelector = 'button,input[type="button"],input[type="range"],[role="button"],[role="switch"]';
-const readControls = (selector) => {
+const readControls = (label, selector) => {
     const list = [];
     Array.from(document.querySelectorAll(selector)).forEach((element, index) => {
         if (element.closest('a, [inert]') || element.matches(':disabled, [aria-disabled="true"]'))
@@ -462,16 +450,11 @@ const readControls = (selector) => {
         const hit = document.elementFromPoint(x, y);
         if (!hit || !element.contains(hit) || !element.checkVisibility({ opacityProperty: true, visibilityProperty: true }))
             return;
-        const labelledBy = (element.getAttribute("aria-labelledby") || "").split(/\s+/)
-            .map(id => document.getElementById(id)?.textContent || "").join(" ").trim();
         const input = element instanceof HTMLInputElement ? element : null;
-        const labels = Array.from(input?.labels || []).map(label => label.innerText).join(" ");
-        const label = element.getAttribute("aria-label") || labelledBy || labels ||
-            element.title || element.innerText || (input?.type === "button" ? input.value : "");
         list.push({
             index,
             type: input?.type === "range" ? "range" : "button",
-            label: label.replace(/\s+/g, " ").trim().slice(0, 300),
+            label: label(element, true).slice(0, 300),
             hint: (element.id + " " + (input?.name || "")).slice(0, 300),
             value: input?.value || "",
             bounds: [Number(input?.min || 0), Number(input?.max || 100)],
@@ -619,22 +602,15 @@ function changedColor(before, after) {
 const speedLabel = (c) => /速度|速率|倍速|\bspeed\b|\b(?:playback|animation)\s+rate\b/i.test(c.label) ||
     /(?:^|[ _-])(?:speed|playbackrate|animationrate)(?:$|[ _-])/i.test(c.hint);
 function helper(wc) {
-    const evaluate = (fn, ...args) => wc.executeJavaScriptInIsolatedWorld(1001, [{ code: "(" + fn.toString() + ")(..." + JSON.stringify(args) + ")" }]);
-    const controls = () => evaluate(readControls, controlSelector);
+    const { evaluate, click } = wc;
+    const controls = () => evaluate(readControls, elementLabel, controlSelector);
     const range = async (control, key) => {
         const fresh = (await controls()).find(c => c.index === control.index && c.type === "range");
         if (!fresh || !await evaluate(focusControl, controlSelector, fresh.index))
             return undefined;
-        wc.sendInputEvent({ type: "keyDown", keyCode: key });
-        wc.sendInputEvent({ type: "keyUp", keyCode: key });
+        wc.key(key);
         await delay(110);
         return (await controls()).find(c => c.index === fresh.index && c.type === "range")?.value;
-    };
-    const click = (control) => {
-        const { x, y } = control;
-        wc.sendInputEvent({ type: "mouseMove", x, y });
-        wc.sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: 1 });
-        wc.sendInputEvent({ type: "mouseUp", x, y, button: "left", clickCount: 1 });
     };
     return { evaluate, controls, range, click };
 }
@@ -722,10 +698,10 @@ async function checkWebInteractions(wc, options, observeMotion, initialMotion, r
     const input = helper(wc);
     const results = [];
     let moving = initialMotion === true;
-    const playback = (await input.controls()).filter(c => c.type === "button" && playbackLabel(c.label));
-    const playbackChoices = playback.filter(c => playbackLabel(c.label) === (moving ? "pause" : "play"));
-    const playbackControl = playbackChoices.length === 1 ? playbackChoices[0] : undefined;
     if (options.playback || options.resume || (options.animation && !moving)) {
+        const playbackChoices = (await input.controls()).filter(c => c.type === "button" &&
+            playbackLabel(c.label) === (moving ? "pause" : "play"));
+        const playbackControl = playbackChoices.length === 1 ? playbackChoices[0] : undefined;
         if (playbackControl) {
             const check = await checkPlayback(input, playbackControl, observeMotion, initialMotion);
             results.push(check.result);

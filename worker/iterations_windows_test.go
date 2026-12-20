@@ -88,6 +88,7 @@ func TestLiveIterationRejectsStaleHandlesAndInvalidArguments(t *testing.T) {
 	}{
 		{"projectNotes", []any{"w_old"}, "UNKNOWN_HANDLE"},
 		{"advanceQueue", []any{"msn_abcdef123456"}, "UNKNOWN_HANDLE"},
+		{"getProjectBill", []any{"msn_abcdef123456"}, "UNKNOWN_HANDLE"},
 		{"getVersionFileChanges", []any{object{"mission_handle": mission, "candidate_id": "cand_1", "candidate_head_sha": "HEAD"}}, "STALE_VERSION"},
 		{"previewIteration", []any{mission, float64(1.5), "修改网页", object{"source": nil, "policies": object{}}}, "INVALID_WISH"},
 		{"submitWish", []any{mission, float64(2), "修改网页", nil, choice}, "INVALID_WISH"},
@@ -163,5 +164,28 @@ func TestCompetitionIterationRechecksPreviewAndConfirmsBeforeLaunch(t *testing.T
 	}
 	if confirm != 2 || dispatched != 1 {
 		t.Fatalf("got %d confirmations and %d dispatches", confirm, dispatched)
+	}
+}
+
+func TestBoundProjectBill(t *testing.T) {
+	const mid = "msn_123456abcdef"
+	const repo = `D:\chosen`
+	c := liveTestClient(t, func(rpc testRPC) object {
+		if rpc.Method != "project_bill" || rpc.Params["mission_id"] != mid || rpc.Params["workspace_handle"] != "w_current" || rpc.Params["repo_path"] != repo {
+			t.Errorf("unbound bill request: %v", rpc)
+		}
+		return object{"mission_id": mid}
+	})
+	c.repo, c.live.handle = repo, "w_current"
+	c.live.missions = map[string]struct{}{mid: {}}
+	request := object{"args": []any{mid}}
+	got, err := c.Call("getProjectBill", request)
+	if err != nil || asObject(got)["ok"] != true || asObject(asObject(got)["bill"])["mission_id"] != mid {
+		t.Fatal(got, err)
+	}
+	c.closing.Store(true)
+	got, err = c.Call("getProjectBill", request)
+	if err != nil || asObject(got)["error"].(*bridgeError).Code != "BILL_UNAVAILABLE" {
+		t.Fatal(got, err)
 	}
 }

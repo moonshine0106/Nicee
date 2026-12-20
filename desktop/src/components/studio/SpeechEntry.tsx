@@ -4,7 +4,7 @@ import { AlertTriangle, Check, ChevronDown, Copy, Layers } from "reicon-react";
 import { localSpeechTime, type SpeechRow } from "../../shared/modelSpeech";
 import type { WorkflowNodeKind } from "../../shared/types";
 import { NiceIcon } from "../ui/NiceIcon";
-import { NODE_KIND_ICON } from "./WorkflowCanvas";
+import { NODE_KIND_ICON } from "./nodeKinds";
 
 // Model output is a transcript. Show link labels without navigating away or fetching images.
 const speechOptions = {

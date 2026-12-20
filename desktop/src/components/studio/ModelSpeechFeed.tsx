@@ -4,10 +4,11 @@ import { ChevronDown } from "reicon-react";
 import { NiceIcon } from "../ui/NiceIcon";
 import { StudioNotice } from "../ui/StudioNotice";
 import { modelSpeechRows } from "../../shared/modelSpeech";
-import type { ModelSpeechChunk, WorkflowNodeRunDto } from "../../shared/types";
+import { compareDecimalSeq, type ModelSpeechChunk, type WorkflowNodeRunDto } from "../../shared/types";
 
-export function ModelSpeechFeed({ mission, revision, nodes, selected }: {
+export function ModelSpeechFeed({ workspace, mission, generation, running, revision, nodes, selected }: {
   selected?: string;
+  workspace: string; generation: number; running: boolean;
   mission: string; revision: string; nodes: WorkflowNodeRunDto[];
 }) {
   const refresh = useRef<() => void>(() => {});
@@ -22,10 +23,11 @@ export function ModelSpeechFeed({ mission, revision, nodes, selected }: {
       try {
         do {
           dirty = false;
-          const result = await window.niceDesktop.getModelSpeech(mission, cursor);
+          const result = await window.niceDesktop.getModelSpeech(mission, cursor, generation);
           if (!active) return;
           const page = result.page;
-          if (!result.ok || !page || (page.has_more && page.cursor === cursor)) throw new Error();
+          if (!result.ok || !page || compareDecimalSeq(page.cursor, cursor) < 0 ||
+              ((page.has_more || page.chunks.length) && page.cursor === cursor)) throw new Error();
           cursor = page.cursor;
           if (page.chunks.length) setChunks(old => [...old, ...page.chunks]);
           if (page.has_more) dirty = true;
@@ -38,10 +40,31 @@ export function ModelSpeechFeed({ mission, revision, nodes, selected }: {
       dirty = true;
       if (!busy && timer === undefined) timer = setTimeout(() => { timer = undefined; void load(); }, 60);
     };
-    refresh.current();
-    return () => { active = false; clearTimeout(timer); refresh.current = () => {}; };
-  }, [mission]);
-  useEffect(() => { refresh.current(); }, [revision]);
+    const wake = refresh.current;
+    const unsubscribe = window.niceDesktop.onWorkflowEvent(event => {
+      if (event.type === "workflow_worker_status" && event.connected) wake();
+      if (event.type === "speech_available" && event.workspace_handle === workspace &&
+          event.mission_handle === mission && event.owner_generation === generation &&
+          compareDecimalSeq(event.cursor, cursor) > 0) wake();
+    });
+    window.addEventListener("focus", wake);
+    return () => {
+      active = false;
+      unsubscribe();
+      window.removeEventListener("focus", wake);
+      clearTimeout(timer);
+      refresh.current = () => {};
+    };
+  }, [workspace, mission, generation]);
+  useEffect(() => { refresh.current(); }, [workspace, mission, generation, running, revision]);
+  useEffect(() => {
+    if (!running) return;
+    // Notifications are lossy when the desktop event queue is busy.
+    const timer = window.setInterval(() => {
+      if (!document.hidden) refresh.current();
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [running]);
 
   const [onlySelected, setOnlySelected] = useState(false);
   const [speaker, setSpeaker] = useState("");

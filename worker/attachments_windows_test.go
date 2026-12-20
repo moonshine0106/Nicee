@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"nice.studio/mygo/internal/attachment"
 )
 
 func TestMyGoAttachmentsForwardOnlyValidatedInlineContent(t *testing.T) {
@@ -25,7 +27,7 @@ func TestMyGoAttachmentsForwardOnlyValidatedInlineContent(t *testing.T) {
 		{"name": "invalid.txt", "mime": "text/plain", "data": "AA=="},
 		{"name": "empty.txt", "mime": "text/plain", "data": "IA=="},
 		{"name": "invalid.png", "mime": "image/png", "data": "YQ=="},
-		{"name": "huge.txt", "mime": "text/plain", "data": base64.StdEncoding.EncodeToString([]byte(strings.Repeat("汉", attachmentMaxTextRunes+1)))},
+		{"name": "huge.txt", "mime": "text/plain", "data": base64.StdEncoding.EncodeToString([]byte(strings.Repeat("汉", attachment.MaxTextRunes+1)))},
 	} {
 		payload := object{}
 		if err := prepareLiveAttachments(object{"attachments": []any{text, file}}, payload); err == nil || payload["attachments"] != nil {

@@ -44,7 +44,7 @@
 
 /* Candidate selection */
 .wf-run-split[data-view="candidates"] { display: none; }
-.wf-candidates-panel { padding-top: 0; gap: 20px; min-width: 0; }
+.wf-candidates-panel { display: flex; flex-direction: column; padding-top: 0; gap: 20px; min-width: 0; }
 .wf-candidate-results { display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: center; }
 .wf-candidate-detail-head .wf-inspector-kind { min-width: 0; max-width: 100%; flex-wrap: wrap; }
 .wf-candidate-detail-head select { min-width: 0; max-width: 100%; width: auto; }
@@ -57,7 +57,10 @@
 .wf-review-feedback { background: var(--bg-raised); border-left: 3px solid var(--accent-primary); padding: 12px 16px; }
 .wf-review-feedback .wf-action-buttons, .wf-review-feedback details { margin-top: 10px; }
 .wf-review-feedback li { line-height: 1.65; }
-.wf-candidate-detail { padding-top: 0; border: 0; gap: 18px; overflow-wrap: anywhere; }
+.wf-candidate-detail {
+  display: flex; flex-direction: column; padding-top: 0; border: 0; gap: 18px;
+  overflow-wrap: anywhere;
+}
 .wf-candidate-detail-head h3 { font-size: var(--fs-body); }
 .wf-candidate-detail-head .nice-icon { color: var(--accent-primary); }
 .wf-candidate-detail-head .wf-run-node-sub { font-family: var(--font-mono); font-size: var(--fs-caption); }
@@ -155,7 +158,10 @@
 .candidate-diff[data-wrap="true"] .patch-line { width: 100%; }
 
 /* Completed run */
-.run-bill { border: 1px solid var(--border-hairline); border-radius: 12px; overflow-wrap: anywhere; }
+.run-bill {
+  background: var(--bg-surface); padding: 10px 16px; border: 1px solid var(--border-hairline);
+  border-radius: 12px; overflow-wrap: anywhere;
+}
 .run-bill > summary, .run-bill > summary strong, .bill-metrics dt { display: flex; gap: 8px; align-items: center; }
 .run-bill > summary { gap: 20px; color: var(--text-secondary); font-size: var(--fs-ui); }
 .run-bill > summary strong { margin-right: auto; color: var(--text-primary); font-size: var(--fs-sm); white-space: nowrap; }

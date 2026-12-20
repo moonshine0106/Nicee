@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -204,10 +205,7 @@ func (s *Server) flowRequirement(p Obj) (Obj, error) {
 	if !flowWrite(r.graph.specs[target]) {
 		return nil, fail("INVALID_CHANGE_TARGET", "只能向写入节点追加要求。")
 	}
-	e = s.tx(func(db *storedb.DB) error {
-		if err := r.guard(db); err != nil {
-			return err
-		}
+	e = r.guardedTx(func(db *storedb.DB) error {
 		current, e := flowLatest(db, mid)
 		if e != nil {
 			return e
@@ -258,7 +256,7 @@ func (r *flowRun) rework(db *storedb.DB, latest map[string]Obj, target, kind, fe
 		}
 		info := Obj{}
 		if k == target {
-			info = Obj{"feedback": flowTrim(feedback, 6000), "dispatch_kind": kind}
+			info = Obj{"feedback": viewClip(feedback, 6000), "dispatch_kind": kind}
 			if row["candidate_id"] != nil && flowWrite(r.graph.specs[k]) {
 				info["picked_candidate_id"] = row["candidate_id"]
 			}
@@ -296,9 +294,7 @@ func (r *flowRun) changes(db *storedb.DB, latest map[string]Obj, active map[stri
 		if e != nil {
 			return e
 		}
-		for k, v := range next {
-			latest[k] = v
-		}
+		maps.Copy(latest, next)
 	}
 	return nil
 }

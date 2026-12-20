@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { versionName } from "../../shared/iteration";
+import { versionName, VERIFICATION_LABELS, RETENTION_LABELS } from "../../shared/iteration";
 import type {
   AcceptanceCriterionDto, MissionDetailDto, MissionSummaryDto, NiceDesktopApi, VersionRef,
   WorkflowCandidateDto, WorkflowRunDetailDto,
@@ -115,15 +115,13 @@ function ComparedVersion({ side, missions, selected, onMission, onCandidate, cho
   </article>;
 }
 
-const verification = { passed: "通过", failed: "未通过", unverified: "待验证" };
-const retention = { keep: "必须保留", flexible: "允许调整", retired: "已废弃" };
 const requirementChange = { added: "新增", removed: "移除", modified: "修改", verification: "验收变化" };
 
 function RequirementRecord({ item }: { item?: AcceptanceCriterionDto }) {
   if (!item) return <span className="text-muted">清单中无此项</span>;
   return <div className="version-compare-record">
     <span>{item.requirement}</span>
-    <small>{retention[item.policy ?? "keep"]}{item.policy === "retired" ? "" : ` · ${verification[item.status]}`}</small>
+    <small>{RETENTION_LABELS[item.policy ?? "keep"]}{item.policy === "retired" ? "" : ` · ${VERIFICATION_LABELS[item.status]}`}</small>
     {item.evidence && <p className="text-muted">{item.evidence}</p>}
     {item.verification && <p className="text-muted">{item.verification}</p>}
   </div>;
@@ -147,7 +145,7 @@ function ComparedRequirements({ left, right, leftRun, rightRun }: {
             <strong>{change.after?.requirement ?? change.before?.requirement}</strong>
             {change.before?.status !== change.after?.status && change.before && change.after &&
               change.before.policy !== "retired" && change.after.policy !== "retired" &&
-              <span>{verification[change.before.status]} → {verification[change.after.status]}</span>}
+              <span>{VERIFICATION_LABELS[change.before.status]} → {VERIFICATION_LABELS[change.after.status]}</span>}
           </summary>
           <div className="version-compare-grid">
             <div><small>基准版本</small><RequirementRecord item={change.before} /></div>

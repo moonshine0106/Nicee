@@ -1,14 +1,14 @@
+import { VERIFICATION_LABELS } from "../../shared/iteration";
 import { ChevronRight } from "reicon-react";
 import type { AcceptanceCriterionDto, VerificationStatus, WorkflowCandidateDto } from "../../shared/types";
 import { NiceIcon } from "../ui/NiceIcon";
 import "./acceptanceEvidence.css";
 
-const STATUS_LABELS = { passed: "通过", failed: "未通过", unverified: "待验证" } as const;
 const SOURCE_LABELS = { review: "模型审阅", plan: "任务计划", user: "用户要求", web: "浏览器实测" } as const;
 
 function EvidenceStatus({ status, count }: { status: VerificationStatus; count?: number }) {
   return <span className="evidence-status" data-status={status}>
-    {STATUS_LABELS[status]}{count === undefined ? "" : ` ${count}`}
+    {VERIFICATION_LABELS[status]}{count === undefined ? "" : ` ${count}`}
   </span>;
 }
 
@@ -57,7 +57,7 @@ export function AcceptanceChecklist({ candidate, planned = [], onRepair }: {
             <EvidenceStatus status={item.status} />
           </summary>
           <dl className="evidence-detail">
-            {item.previous_status && <><dt>上一版</dt><dd>{STATUS_LABELS[item.previous_status]}</dd></>}
+            {item.previous_status && <><dt>上一版</dt><dd>{VERIFICATION_LABELS[item.previous_status]}</dd></>}
             <dt>证据</dt><dd>{item.evidence || "暂无记录"}</dd>
             {item.verification && <><dt>验证方式</dt><dd>{item.verification}</dd></>}
             {item.status === "failed" && onRepair && <dd className="evidence-repair">
@@ -120,7 +120,7 @@ export function WebInteractionEvidence({ candidate }: { candidate: WorkflowCandi
             <dt>操作</dt><dd>{check.action || "暂无记录"}</dd>
             <dt>操作前</dt><dd>{check.before || "暂无观测"}</dd>
             <dt>操作后</dt><dd>{check.after || "暂无观测"}</dd>
-            <dt>结论</dt><dd>{check.detail || STATUS_LABELS[check.status]}</dd>
+            <dt>结论</dt><dd>{check.detail || VERIFICATION_LABELS[check.status]}</dd>
           </dl>
         </details>
       </li>)}

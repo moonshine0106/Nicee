@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"nice.studio/mygo/internal/consent"
 	"nice.studio/mygo/internal/storedb"
 )
 
@@ -121,10 +122,7 @@ func (j *flowJob) execute(ctx context.Context) error {
 	for _, c := range candidates {
 		parents = append(parents, str(c["candidate_id"]))
 	}
-	e = s.tx(func(db *storedb.DB) error {
-		if err := r.guard(db); err != nil {
-			return err
-		}
+	e = r.guardedTx(func(db *storedb.DB) error {
 		return flowWriteOne(db, "UPDATE workflow_node_runs SET input_sources_json=?,parent_candidate_ids_json=? WHERE id=? AND status='running'", jsonText(sources), jsonText(parents), j.row["id"])
 	})
 	if e != nil {
@@ -154,7 +152,7 @@ func (j *flowJob) execute(ctx context.Context) error {
 	}
 	body := flowObject(text)
 	if body == nil {
-		body = Obj{"summary": flowTrim(text, 1800)}
+		body = Obj{"summary": viewClip(text, 1800)}
 	}
 	if obj(r.snap["inputs"])["reader"] == j.nid && strings.Contains(text, "ATTACHMENT_UNREADABLE") {
 		return j.finish(ctx, text, body, "", candidate, fail("ATTACHMENT_UNREADABLE", "模型未读取到附件，已停止后续执行。"), write)
@@ -212,7 +210,7 @@ func (j *flowJob) finish(ctx context.Context, text string, output Obj, verdict s
 		}
 	case problem != nil:
 		reason = errorCode(problem)
-		message = flowTrim(problem.Error(), 2000)
+		message = viewClip(problem.Error(), 2000)
 		switch {
 		case reason == "PROTECTED_PATH_APPROVAL_REQUIRED":
 			status = "awaiting_approval"
@@ -259,11 +257,9 @@ func (j *flowJob) finish(ctx context.Context, text string, output Obj, verdict s
 		info["parent_candidate_ids"] = viewArray(j.row["parent_candidate_ids_json"])
 	}
 	retry := false
-	e := s.tx(func(db *storedb.DB) error {
-		if e := r.guard(db); e != nil {
-			return e
-		}
-		e := flowWriteOne(db, `UPDATE workflow_node_runs SET status=?,review_verdict=NULLIF(?,''),output_text=?,output_json=?,error_code=NULLIF(?,''),error_message=NULLIF(?,''),candidate_id=coalesce(?,candidate_id),candidate_head_sha=coalesce(?,candidate_head_sha),conflict_info_json=?,ended_at=? WHERE id=? AND status='running'`, status, verdict, flowTrim(text, 450000), jsonText(output), reason, message, c["candidate_id"], c["candidate_head_sha"], jsonText(info), now(), j.row["id"])
+	e := r.guardedTx(func(db *storedb.DB) error {
+		result := nodeResult{status: status, verdict: verdict, text: text, output: output, reason: reason, message: message, candidate: c, info: info}
+		e := (nodeAttempt{db, j.row}).finish(result)
 		if e != nil {
 			return e
 		}
@@ -305,10 +301,10 @@ func (j *flowJob) finish(ctx context.Context, text string, output Obj, verdict s
 		if e != nil {
 			return e
 		}
-		for id := range r.graph.descendants(target) {
-			if id != j.nid && latest[id]["status"] != "pending" {
-				return nil
-			}
+		if !consent.CanRework(target, j.nid, func(id string) (string, []string) {
+			return str(latest[id]["status"]), r.graph.children[id]
+		}) {
+			return nil
 		}
 		if e = r.rework(db, latest, target, kind, feedback); e != nil {
 			return e
@@ -335,5 +331,15 @@ func (s *Server) resumeGated(mid, cid string, gen int) error {
 	if e != nil || row == nil {
 		return e
 	}
-	return s.resumeFlow(mid, gen, str(row["node_id"]), num(row["attempt_no"]), "gated", "")
+	r, m, e := s.loadFlow(mid)
+	if e != nil {
+		return e
+	}
+	if r.gen != gen {
+		return fail("STALE_MISSION_GENERATION", "任务已更新。")
+	}
+	if e = flowModelGuard(s.mock, r.snap); e != nil {
+		return e
+	}
+	return r.resume(m, str(row["node_id"]), num(row["attempt_no"]), "gated", "", nil)
 }

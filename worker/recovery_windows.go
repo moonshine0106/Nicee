@@ -3,7 +3,7 @@ package worker
 import (
 	"encoding/json"
 	"fmt"
-	"math"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -11,29 +11,17 @@ import (
 	"unicode"
 )
 
-var recoveryNodeID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 var recoveryPolicyID = regexp.MustCompile(`^pol_[A-Za-z0-9_-]{6,64}$`)
-var recoveryGitSHA = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
 func recoveryInteger(v any) float64 {
-	n, valid := v.(float64)
-	if !valid || n < 1 || n > 9007199254740991 || math.Trunc(n) != n {
+	n, valid := safeJSONInt(v)
+	if !valid {
 		return 0
 	}
 	return n
 }
 
-func (c *Client) recoveryAction(method string, args []any) object {
-	if c.live == nil {
-		return fail(liveUnavailable("请在已绑定项目的桌面会话使用恢复和项目权限。"))
-	}
-	arg := argAt(args, 0)
-	req := asObject(arg)
-	switch method {
-	case "getProjectPolicy", "signProjectPolicy", "revokeProjectPolicy":
-		return c.projectPolicyAction(method, arg)
-	}
-
+func (c *Client) recoveryAction(method string, req object) object {
 	if req == nil || recoveryInteger(req["owner_generation"]) == 0 {
 		return fail(invalid("任务恢复请求缺少有效的归属代次。"))
 	}
@@ -114,6 +102,7 @@ func (c *Client) recoveryAction(method string, args []any) object {
 			return fail(candidateErr)
 		}
 		paths, _ := candidate["protected_paths_touched"].([]any)
+		payload["expected_protected_paths"] = paths
 		if approved {
 			quotedPaths, _ := json.Marshal(paths)
 			prompt = fmt.Sprintf("确认候选 %s 修改这些受保护路径？\n候选提交 %s\n目标基线 %s\n路径 %s",
@@ -132,8 +121,8 @@ func (c *Client) recoveryAction(method string, args []any) object {
 	}
 
 	safeAbort := method == "recoverMission" && action == "abort"
-	if c.live.modelsDisabled && !safeAbort {
-		return fail(&bridgeError{"LIVE_MODELS_DISABLED", "真实模型调用已关闭。"})
+	if err := c.requireLiveModelsEnabled(); err != nil && !safeAbort {
+		return fail(err)
 	}
 	if prompt != "" {
 		context := fmt.Sprintf("\n\n项目 %s\n任务 %s，归属代次 %v", c.repo, payload["mission_id"], payload["owner_generation"])
@@ -153,11 +142,7 @@ func (c *Client) recoveryAction(method string, args []any) object {
 		}
 		payload["human_confirmed_native_dialog"] = true
 	}
-	out, err := c.request(rpc, payload, requestLimit)
-	if err == nil && !c.registerLiveDetail(out) {
-		err = &bridgeError{"WORKSPACE_MISMATCH", "恢复结果与当前项目不一致，请刷新任务。"}
-	}
-	return envelope(out, err, "mission")
+	return c.missionResult(c.request(rpc, payload, requestLimit))
 }
 
 func nativeRecoveryDeclined() object {
@@ -172,12 +157,9 @@ func (c *Client) currentRecoveryMission(req object) (object, object, error) {
 	if id, present := req["mission_id"]; present && asString(id) != payload["mission_id"] {
 		return nil, nil, invalid("任务标识与当前任务不一致。")
 	}
-	detail, err := c.request("get_mission_detail", payload, requestLimit)
+	detail, err := c.fetchMissionDetail(payload)
 	if err != nil {
 		return nil, nil, err
-	}
-	if asObject(detail["summary"])["mission_id"] != payload["mission_id"] || !c.registerLiveDetail(detail) {
-		return nil, nil, &bridgeError{"WORKSPACE_MISMATCH", "任务不属于当前绑定的项目。"}
 	}
 	if asObject(detail["summary"])["owner_generation"] != req["owner_generation"] {
 		return nil, nil, &bridgeError{"STALE_GENERATION", "任务已由新的进程接管，请刷新后重试。"}
@@ -191,7 +173,7 @@ func (c *Client) currentRecoveryMission(req object) (object, object, error) {
 func recoveryNode(req, detail object) (object, error) {
 	nodeID := asString(req["node_id"])
 	attempt := recoveryInteger(req["attempt_no"])
-	if !recoveryNodeID.MatchString(nodeID) || attempt == 0 {
+	if !shortIDPattern.MatchString(nodeID) || attempt == 0 {
 		return nil, invalid("节点标识或尝试次数无效。")
 	}
 	list, _ := asObject(detail["workflow_run"])["nodes"].([]any)
@@ -211,7 +193,7 @@ func recoveryNode(req, detail object) (object, error) {
 func recoveryProtectedCandidate(req, detail object) (object, error) {
 	id := asString(req["candidate_id"])
 	head, base := asString(req["expected_candidate_head_sha"]), asString(req["expected_target_base_sha"])
-	if id == "" || !recoveryGitSHA.MatchString(head) || !recoveryGitSHA.MatchString(base) {
+	if id == "" || !gitSHAPattern.MatchString(head) || !gitSHAPattern.MatchString(base) {
 		return nil, invalid("受保护路径授权需要候选和目标基线的完整提交 SHA。")
 	}
 	var found object
@@ -229,7 +211,7 @@ func recoveryProtectedCandidate(req, detail object) (object, error) {
 		return nil, &bridgeError{"HASH_MISMATCH", "候选或目标基线已变化，请刷新后重新核对。"}
 	}
 	paths, _ := found["protected_paths_touched"].([]any)
-	if len(paths) == 0 || found["protected_authorized"] == true || found["status"] != "active" {
+	if len(paths) == 0 || found["protected_authorized"] == true || (found["status"] != "active" && found["status"] != "ready_to_merge") {
 		return nil, &bridgeError{"INVALID_RECOVERY_STATE", "该候选没有待授权的受保护路径。"}
 	}
 	return found, nil
@@ -271,16 +253,14 @@ func (c *Client) projectPolicyAction(method string, arg any) object {
 	rpc, timeout := "get_project_policy", requestLimit
 	switch method {
 	case "signProjectPolicy":
-		if c.workspace["git_isolation_ok"] != true {
-			return fail(&bridgeError{"WORKSPACE_UNSAFE", "请先解决项目的 Git 隔离问题。"})
+		if err := c.requireSafeWorkspace(); err != nil {
+			return fail(err)
 		}
 		terms, err := c.projectPolicyTerms(req)
 		if err != nil {
 			return fail(err)
 		}
-		for key, value := range terms {
-			payload[key] = value
-		}
+		maps.Copy(payload, terms)
 		// Go displays the canonical signed record in its native consent dialog.
 		rpc, timeout = "sign_project_policy", 7*time.Minute
 	case "revokeProjectPolicy":
@@ -378,19 +358,11 @@ func (c *Client) policyGateCommands(req object) ([][]string, error) {
 		}
 		return commands, nil
 	}
-	switch kind {
-	case "web":
-		if len(commands) == 0 {
-			return c.webGateCommands(), nil
-		}
-	case "none":
-		if len(commands) == 0 {
-			return commands, nil
-		}
-	case "custom":
-		if len(commands) > 0 {
-			return commands, nil
-		}
+	if kind == "web" && len(commands) == 0 {
+		return c.webGateCommands(), nil
+	}
+	if kind == "none" && len(commands) == 0 || kind == "custom" && len(commands) > 0 {
+		return commands, nil
 	}
 	return nil, invalid("验收类型与所填命令不一致。")
 }
@@ -430,7 +402,7 @@ func (c *Client) describePolicyGate(policy object) {
 	switch {
 	case len(commands) == 0:
 		policy["gate_kind"] = "none"
-	case slices.Equal(recoveryPolicyCommandSignatures(commands), recoveryCommandSignatures(c.webGateCommands())):
+	case samePolicyGateCommands(commands, c.webGateCommands()):
 		policy["gate_kind"] = "web"
 	default:
 		policy["gate_kind"] = "custom"
@@ -460,25 +432,21 @@ func (c *Client) bindLaunchProjectPolicy(req, payload object) error {
 	commands, valid := active["frozen_gate_commands"].([]any)
 	if active["policy_id"] != id || active["currently_valid"] != true || active["signed_by_human"] != true ||
 		active["allow_network"] != false || active["auto_merge_local"] != false || !valid ||
-		!slices.Equal(recoveryPolicyCommandSignatures(commands), recoveryCommandSignatures(launchCommands)) {
+		!samePolicyGateCommands(commands, launchCommands) {
 		return &bridgeError{"PROJECT_POLICY_INACTIVE", "项目权限已变化、已到期或与当前验收配置不一致，请刷新项目权限。"}
 	}
 	payload["project_policy_id"] = id
 	return nil
 }
 
-func recoveryPolicyCommandSignatures(commands []any) []string {
-	out := make([]string, 0, len(commands))
-	for _, item := range commands {
-		out = append(out, objectJSON(asObject(item)["argv"]))
-	}
-	return out
-}
-
-func recoveryCommandSignatures(commands [][]string) []string {
-	out := make([]string, 0, len(commands))
-	for _, argv := range commands {
-		out = append(out, objectJSON(argv))
-	}
-	return out
+func samePolicyGateCommands(stored []any, expected [][]string) bool {
+	return slices.EqualFunc(stored, expected, func(entry any, want []string) bool {
+		switch args := asObject(entry)["argv"].(type) {
+		case []string:
+			return args != nil && slices.Equal(args, want)
+		case []any:
+			return args != nil && slices.EqualFunc(args, want, func(got any, arg string) bool { return got == arg })
+		}
+		return false
+	})
 }

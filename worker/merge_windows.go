@@ -4,22 +4,12 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"nice.studio/mygo/internal/consent"
+	"nice.studio/mygo/internal/modelpolicy"
 )
 
-var mergeSnapshotKeys = [...]string{
-	"receipt_id",
-	"binding_snapshot_sha256",
-	"target_base_commit_sha",
-	"candidate_ref",
-	"reviewed_candidate_sha",
-	"target_ref",
-	"old_target_sha",
-	"diff_sha256",
-	"gate_receipt_ids_sha256",
-}
-
-func (c *Client) mergeAction(method string, args []any) object {
-	req := asObject(argAt(args, 0))
+func (c *Client) mergeAction(method string, req object) object {
 	payload, err := c.missionParams(req["mission_handle"])
 	if err != nil {
 		return fail(err)
@@ -27,29 +17,16 @@ func (c *Client) mergeAction(method string, args []any) object {
 	if id := req["mission_id"]; id != nil && id != payload["mission_id"] {
 		return fail(invalid("任务标识与当前任务不一致。"))
 	}
-	if c.live.modelsDisabled && (method == "runWorkflowCandidateReview" ||
+	if err := c.requireLiveModelsEnabled(); err != nil && (method == "runWorkflowCandidateReview" ||
 		(method == "resolveWorkflowConflict" && req["action"] == "pick_candidate")) {
-		return fail(&bridgeError{"LIVE_MODELS_DISABLED", "真实模型调用已关闭。"})
+		return fail(err)
 	}
-	detail, err := c.request("get_mission_detail", payload, requestLimit)
+	detail, err := c.fetchMissionDetail(payload)
 	if err != nil {
 		return fail(err)
 	}
-	if !c.registerLiveDetail(detail) {
-		return fail(&bridgeError{"WORKSPACE_MISMATCH", "任务不属于当前工作区。"})
-	}
-	run := asObject(detail["workflow_run"])
-	candidates, _ := run["candidates"].([]any)
 	candidateID := asString(req["candidate_id"])
-	var candidate object
-	for _, item := range candidates {
-		entry := asObject(item)
-		if candidateID != "" && entry["candidate_id"] == candidateID &&
-			entry["mission_id"] == payload["mission_id"] {
-			candidate = entry
-			break
-		}
-	}
+	candidate := findCandidate(detail, payload["mission_id"], candidateID)
 	if candidate == nil && (method != "resolveWorkflowConflict" || req["action"] != "abort_node") {
 		return fail(&bridgeError{"CANDIDATE_NOT_FOUND", "当前任务里找不到这个候选版本，请刷新。"})
 	}
@@ -68,7 +45,7 @@ func (c *Client) mergeAction(method string, args []any) object {
 		timeout = 5 * time.Minute
 	case "runWorkflowCandidateReview":
 		provider, model := asString(req["reviewer_provider"]), asString(req["reviewer_model"])
-		if !isLiveModel(object{"provider": provider, "native_model": model}) {
+		if !modelpolicy.Allowed(provider, model) {
 			return fail(&bridgeError{"LIVE_MODEL_REQUIRED", "请选择当前已启用的审阅模型。"})
 		}
 		reasoning := asString(req["reasoning_level"])
@@ -111,7 +88,7 @@ func mergeConfirmationPayload(req, candidate, payload object) (object, error) {
 		}
 		confirmed[key] = snapshot[key]
 	}
-	for _, key := range mergeSnapshotKeys {
+	for _, key := range consent.MergeEvidenceKeys() {
 		value := asString(snapshot[key])
 		if value == "" || req[key] != value {
 			return nil, stale

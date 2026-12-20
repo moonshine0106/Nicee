@@ -1,15 +1,14 @@
 package engine
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"os"
 	"slices"
 	"strings"
 	"unicode/utf8"
 
+	"nice.studio/mygo/internal/attachment"
 	"nice.studio/mygo/internal/queue"
 	"nice.studio/mygo/internal/storedb"
 )
@@ -21,53 +20,27 @@ func flowInt(x any) int {
 	}
 	return 0
 }
-func flowTrim(text string, limit int) string {
-	if len(text) <= limit {
-		return text
-	}
-	r := []rune(text)
-	return string(r[:min(limit, len(r))])
-}
 func flowInputs(raw any, g *flowGraph) ([]Obj, Obj, error) {
-	docs := arr(raw)
-	invalid := fail("INVALID_ATTACHMENT", "附件须为有效的 UTF-8 文本、PNG 或 JPEG，最多 4 个，共 480 KB、32000 字。")
-	if raw != nil && docs == nil || len(docs) > 4 {
-		return nil, nil, invalid
+	if raw == nil {
+		return nil, nil, nil
+	}
+	docs, err := attachment.Parse(arr(raw))
+	if err != nil {
+		return nil, nil, fail("INVALID_ATTACHMENT", err.Error())
 	}
 	if len(docs) == 0 {
 		return nil, nil, nil
 	}
 	files, manifest := []Obj{}, []Obj{}
-	total, chars := 0, 0
 	visual := false
-	for _, v := range docs {
-		d := obj(v)
-		name, mime, data := str(d["name"]), str(d["mime"]), str(d["data"])
-		if name == "" || strings.ContainsAny(name, "/\\\r\n\x00") || utf8.RuneCountInString(name) > 180 || len(data) > 640000 || strings.ContainsAny(data, "\r\n") {
-			return nil, nil, invalid
-		}
-		b, err := base64.StdEncoding.Strict().DecodeString(data)
-		total += len(b)
-		if err != nil || len(b) == 0 || total > 480000 {
-			return nil, nil, invalid
-		}
-		switch mime {
-		case "text/plain":
-			data = strings.TrimPrefix(string(b), "\ufeff")
-			chars += utf8.RuneCountInString(data)
-			if !utf8.ValidString(data) || strings.ContainsRune(data, 0) || strings.TrimSpace(data) == "" || chars > 32000 {
-				return nil, nil, invalid
-			}
-			data = viewScrub(data)
-		case "image/jpeg", "image/png":
-			if (mime == "image/jpeg" && !bytes.HasPrefix(b, []byte{0xff, 0xd8, 0xff})) || (mime == "image/png" && !bytes.HasPrefix(b, []byte("\x89PNG\r\n\x1a\n"))) {
-				return nil, nil, invalid
-			}
+	for _, file := range docs {
+		name, mime, data := file.Name, file.MIME, file.Encoded
+		if mime == "text/plain" {
+			data = viewScrub(strings.TrimPrefix(string(file.Content), "\ufeff"))
+		} else {
 			visual = true
-		default:
-			return nil, nil, invalid
 		}
-		hash := digest(string(b))
+		hash := digest(string(file.Content))
 		files = append(files, Obj{"name": name, "mime": mime, "sha256": hash, "data": data})
 		meta := Obj{"name": name, "mime": mime, "sha256": hash}
 		if mime == "text/plain" {
@@ -101,43 +74,36 @@ func flowRows(db *storedb.DB, q string, args ...any) ([]Obj, error) {
 	if e != nil {
 		return nil, e
 	}
-	out := make([]Obj, 0, len(r.Rows))
-	for _, row := range r.Rows {
-		x := Obj{}
-		for i, k := range r.Columns {
-			x[k] = row[i]
-		}
-		out = append(out, x)
-	}
-	return out, nil
+	return r.Maps(), nil
 }
 func flowWriteOne(db *storedb.DB, q string, args ...any) error {
+	return execOne(db, "STALE_MISSION_GENERATION", "任务或节点状态已变更，请刷新。", q, args...)
+}
+
+func execOne(db *storedb.DB, code, message, q string, args ...any) error {
 	r, e := db.Execute(q, args...)
 	if e != nil {
 		return e
 	}
 	if r.RowCount != 1 {
-		return fail("STALE_MISSION_GENERATION", "任务或节点状态已变更，请刷新。")
+		return fail(code, message)
 	}
 	return nil
 }
-func flowInsertNode(db *storedb.DB, mid string, n Obj, attempt int, info Obj) error {
-	model := obj(n["model"])
-	if info == nil {
-		info = Obj{}
-	}
-	_, err := db.Execute(`INSERT INTO workflow_node_runs
- (id,mission_id,node_id,kind,title,attempt_no,status,provider,native_model,reasoning_level,conflict_info_json)
- VALUES (?,?,?,?,?,?,'pending',?,?,?,?)`, id("wnr_"), mid, n["node_id"], n["kind"], n["title"], attempt, model["provider"], model["native_model"], str(model["reasoning_level"]), jsonText(info))
-	return err
-}
-func flowQueue(db *storedb.DB, common string) ([]Obj, error) {
-	return flowRows(db, `SELECT w.rowid AS seq,w.mission_id,w.status,m.title,
+
+const queueSelect = `SELECT w.rowid AS seq,w.mission_id,w.status,m.title,
  json_extract(w.snapshot_json,'$.after') AS after,
  json_extract(w.snapshot_json,'$.iteration.source.mission_id') AS source,
  json_extract(w.snapshot_json,'$.workflow.delivery_mode') AS delivery,
  EXISTS(SELECT 1 FROM workflow_candidates c WHERE c.mission_id=w.mission_id AND c.status='ready_to_merge') AS review_ready
- FROM workflow_runs w JOIN missions m USING(mission_id) WHERE m.repo_common_dir=? ORDER BY w.rowid`, common)
+ FROM workflow_runs w JOIN missions m USING(mission_id) WHERE m.repo_common_dir=?`
+
+func flowQueue(db *storedb.DB, common string) (queue.Snapshot, error) {
+	rows, err := flowRows(db, queueSelect+` ORDER BY w.rowid`, common)
+	if err != nil {
+		return queue.Snapshot{}, err
+	}
+	return queue.FromRows(rows)
 }
 
 func (s *Server) flowHead(ctx context.Context) (string, error) {
@@ -238,12 +204,12 @@ func (s *Server) flowCreate(ctx context.Context, p, iteration Obj) (Obj, error) 
 		return nil, fail("INVALID_PARAMS", "无效的验收配置。")
 	}
 	if s.mock {
-		if len(gates) > 0 && (len(gates) != 1 || jsonText(obj(gates[0])["argv"]) != `["nice:check-demo"]`) {
+		if len(gates) > 0 && (len(gates) != 1 || gates[0].JSON != `["nice:check-demo"]`) {
 			return nil, fail("INVALID_GATE_COMMANDS", "离线演示仅支持内置验收。")
 		}
 		if len(g.writers) > 0 && len(gates) == 0 {
 			source = "manual"
-			gates, hash, err = normalizeGates([][]string{{"nice:check-demo"}})
+			gates, hash, err = normalizeGates([]any{[]string{"nice:check-demo"}})
 			if err != nil {
 				return nil, err
 			}
@@ -252,7 +218,7 @@ func (s *Server) flowCreate(ctx context.Context, p, iteration Obj) (Obj, error) 
 		if len(g.writers) > 0 && source == "manual" && len(gates) == 0 {
 			return nil, fail("LIVE_GATE_REQUIRED", "写入任务需要选择验收方式。")
 		}
-		if len(gates) > 0 && iteration == nil && p["gate_commands_confirmed_native_dialog"] != true && !(len(gates) == 1 && jsonText(obj(gates[0])["argv"]) == `["nice:check-web"]`) {
+		if len(gates) > 0 && iteration == nil && p["gate_commands_confirmed_native_dialog"] != true && !webCommands(gates) {
 			return nil, fail("NATIVE_AUTH_REQUIRED", "自定义命令需要本机确认。")
 		}
 	}
@@ -270,7 +236,7 @@ func (s *Server) flowCreate(ctx context.Context, p, iteration Obj) (Obj, error) 
 	mid, ts := id("msn_"), now()
 	title := strings.TrimSpace(str(p["title"]))
 	if title == "" {
-		title = flowTrim(goal, 72)
+		title = viewClip(goal, 72)
 	}
 	snap := Obj{"workflow": graph, "goal": goal, "target_branch": s.branch, "base_commit_sha": head, "project_notes": notes,
 		"gate_commands": gates, "gate_commands_sha256": hash, "gate_source": source, "gate_mode": mode, "mock_mode": s.mock,
@@ -316,16 +282,16 @@ func (s *Server) flowCreate(ctx context.Context, p, iteration Obj) (Obj, error) 
 		if e != nil {
 			return e
 		}
-		out, e := queue.Handle("queue.tail", []byte(jsonText(Obj{"runs": runs, "parent": parent, "source": origin})))
+		runs.Parent, runs.Source = parent, origin
+		tail, code, e := runs.Tail()
 		if e != nil {
 			return e
 		}
-		tail := out.(map[string]string)
-		if tail["code"] != "" {
-			return fail(tail["code"], "之前的任务或候选版本仍在处理中。")
+		if code != "" {
+			return fail(code, "之前的任务或候选版本仍在处理中。")
 		}
-		if tail["tail"] != "" {
-			snap["after"] = tail["tail"]
+		if tail != "" {
+			snap["after"] = tail
 			status = "queued"
 			head = ""
 			snap["base_commit_sha"] = ""

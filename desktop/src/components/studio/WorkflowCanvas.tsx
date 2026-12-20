@@ -1,5 +1,7 @@
-import { type ComponentType, type DragEvent, type PointerEvent as ReactPointerEvent, useLayoutEffect, useRef, useState } from "react";
-import { Add, Copy, Edit, Layers, Layout, Maximize, Minus, Nodes, ShieldCheck, TerminalSquare, Trash } from "reicon-react";
+import { NODE_KIND_ICON, NODE_KIND_LABEL } from "./nodeKinds";
+import { runNodeStatusLabel, runNodeVerdictLabel, runStatusDotClass } from "../../shared/runStatus";
+import { type DragEvent, type PointerEvent as ReactPointerEvent, useLayoutEffect, useRef, useState } from "react";
+import { Add, Copy, Layout, Maximize, Minus, Nodes, Trash } from "reicon-react";
 import type {
   WorkflowAdvisory,
   WorkflowEdgeDto,
@@ -11,25 +13,11 @@ import type {
 } from "../../shared/types";
 import { providerLabel } from "../../shared/types";
 import { snapToWorkflowGrid } from "../../shared/workflowGraph";
-import { NiceIcon, type ReiconComponentProps } from "../ui/NiceIcon";
+import { NiceIcon } from "../ui/NiceIcon";
 
 export const NODE_WIDTH = 184;
 export const NODE_HEIGHT = 136;
 const PORT_OFFSET_Y = NODE_HEIGHT / 2;
-
-export const NODE_KIND_ICON: Record<WorkflowNodeKind, ComponentType<ReiconComponentProps>> = {
-  plan: Edit,
-  execute: TerminalSquare,
-  review: ShieldCheck,
-  summarize: Layers,
-};
-
-export const NODE_KIND_LABEL: Record<WorkflowNodeKind, string> = {
-  plan: "规划",
-  execute: "执行",
-  review: "审阅",
-  summarize: "汇总",
-};
 
 function computeEdgePath(x1: number, y1: number, x2: number, y2: number): string {
   const dx = x2 - x1;
@@ -42,41 +30,6 @@ function computeEdgePath(x1: number, y1: number, x2: number, y2: number): string
   const drop = Math.abs(y2 - y1) < 40 ? 96 : 56;
   const midY = Math.max(y1, y2) + drop;
   return `M ${x1} ${y1} C ${x1 + span} ${midY}, ${x2 - span} ${midY}, ${x2} ${y2}`;
-}
-
-export function runNodeStatusLabel(status: string): string {
-  switch (status) {
-    case "ready":
-      return "排队中";
-    case "running":
-      return "运行中";
-    case "awaiting_approval":
-      return "待授权";
-    case "awaiting_human":
-      return "待人工确认";
-    case "paused_conflict":
-      return "合并冲突";
-    case "paused_unknown":
-      return "待恢复";
-    case "completed":
-      return "已完成";
-    case "failed":
-      return "已失败";
-    case "blocked":
-      return "已阻塞";
-    case "cancelled":
-      return "已停止";
-    default:
-      return "待命";
-  }
-}
-
-export function runNodeVerdictLabel(verdict: string | null | undefined): string | null {
-  if (!verdict) return null;
-  if (verdict === "approved") return "审阅通过";
-  if (verdict === "changes_requested") return "建议修改";
-  if (verdict === "needs_human") return "需人工介入";
-  return verdict;
 }
 
 interface WorkflowCanvasProps {
@@ -470,20 +423,7 @@ export function WorkflowCanvas({
           const IconComp = NODE_KIND_ICON[node.kind];
           const nodeRun = nodeRunById?.get(node.node_id);
           const runStatus = nodeRun?.status ?? "pending";
-          const runDotClass =
-            runStatus === "running"
-              ? "status-dot is-accent"
-              : runStatus === "completed"
-                ? "status-dot is-ok"
-                : runStatus === "failed" || runStatus === "paused_conflict"
-                  ? "status-dot is-err"
-                  : runStatus === "blocked" ||
-                      runStatus === "ready" ||
-                      runStatus === "awaiting_approval" ||
-                      runStatus === "awaiting_human" ||
-                      runStatus === "paused_unknown"
-                    ? "status-dot is-warn"
-                    : "status-dot is-idle";
+          const runDotClass = runStatusDotClass(runStatus);
           const verdictLabel = runNodeVerdictLabel(nodeRun?.review_verdict);
 
           return (

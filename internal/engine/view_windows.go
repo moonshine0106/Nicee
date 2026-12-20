@@ -1,9 +1,11 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -13,10 +15,20 @@ import (
 )
 
 func viewClip(text string, n int) string {
-	if utf8.RuneCountInString(text) <= n {
-		return text
+	for i := range text {
+		if n == 0 {
+			return text[:i]
+		}
+		n--
 	}
-	return string([]rune(text)[:n])
+	return text
+}
+func clipNodeOutput(node, output Obj, limit int, keepCriteria bool) Obj {
+	preview := Obj{"summary": viewClip(str(output["summary"]), limit), "truncated": true}
+	if keepCriteria && node["kind"] == "plan" {
+		preview["acceptance_criteria"] = output["acceptance_criteria"]
+	}
+	return preview
 }
 func viewArray(v any) []any {
 	if text, ok := v.(string); ok {
@@ -30,19 +42,9 @@ func viewArray(v any) []any {
 	}
 	return []any{}
 }
-func viewFlag(v any) bool { return v == true || num(v) != 0 }
-func viewCount(v any, n int) int {
-	if num(v) == 0 {
-		return n
-	}
-	return num(v)
-}
-func viewText(v any, fallback string) string {
-	if x := str(v); x != "" {
-		return x
-	}
-	return fallback
-}
+func viewFlag(v any) bool                    { return v == true || num(v) != 0 }
+func viewCount(v any, n int) int             { return cmp.Or(num(v), n) }
+func viewText(v any, fallback string) string { return cmp.Or(str(v), fallback) }
 func viewEmpty(rows []Obj) []Obj {
 	if rows == nil {
 		return []Obj{}
@@ -53,7 +55,11 @@ func viewSame(a, b string) bool {
 	return a != "" && b != "" && strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
 }
 func (s *Server) viewMission(mid string) (Obj, error) {
-	m, err := s.one("SELECT * FROM missions WHERE mission_id=? AND status!='planner_scope'", mid)
+	return s.readMission(s, mid)
+}
+
+func (s *Server) readMission(q viewQueries, mid string) (Obj, error) {
+	m, err := q.one("SELECT * FROM missions WHERE mission_id=? AND status!='planner_scope'", mid)
 	if err != nil {
 		return nil, err
 	}
@@ -65,12 +71,9 @@ func (s *Server) viewMission(mid string) (Obj, error) {
 }
 func viewDecodeMission(m Obj) {
 	m["stage_models"] = decode(str(m["stage_models_json"]))
-	m["gate_commands"] = viewArray(m["gate_commands_json"])
 	delete(m, "stage_models_json")
-	delete(m, "gate_commands_json")
-	for _, k := range []string{"job_tree_cleaned", "high_risk_confirmed"} {
-		m[k] = viewFlag(m[k])
-	}
+	viewArrays(m, "gate_commands")
+	viewBools(m, "job_tree_cleaned", "high_risk_confirmed")
 }
 func (s *Server) view(ctx context.Context, method string, p Obj) (Obj, error) {
 	if h := str(p["workspace_handle"]); h != "" && h != s.handle {
@@ -140,75 +143,82 @@ func viewStage(n int) string {
 	return []string{"plan", "plan_review", "execute", "final_review"}[max(0, min(3, n-1))]
 }
 func (s *Server) viewList(limit int) (Obj, error) {
-	rows, err := s.rows(`SELECT m.*,w.mission_id IS NOT NULL AS dag,
+	var rows []Obj
+	var seq uint64
+	err := s.readView(func(q viewQueries) error {
+		seq = s.viewSeq.Add(1)
+		var err error
+		rows, err = q.rows(`SELECT m.*,w.mission_id IS NOT NULL AS dag,
     CASE WHEN json_valid(w.snapshot_json) THEN json_extract(w.snapshot_json,'$.parent_mission_id') END AS parent,
     CASE WHEN json_valid(w.snapshot_json) THEN json_extract(w.snapshot_json,'$.wish_text') END AS wish,
     CASE WHEN json_valid(w.snapshot_json) THEN json_extract(w.snapshot_json,'$.iteration.source') END AS source
     FROM missions m LEFT JOIN workflow_runs w USING(mission_id)
     WHERE m.status!='planner_scope' AND m.repo_root=? COLLATE NOCASE AND m.repo_common_dir=? COLLATE NOCASE
     ORDER BY m.updated_at DESC,m.created_at DESC LIMIT ?`, s.repo, s.common, limit)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
 	for _, m := range rows {
 		viewDecodeMission(m)
 		snap := Obj{"parent_mission_id": m["parent"], "wish_text": m["wish"], "iteration": Obj{"source": decode(str(m["source"]))}}
-		summary := s.viewSummary(m, snap, viewFlag(m["dag"]), len(s.pending(str(m["mission_id"]))) > 0)
+		summary := s.viewSummary(m, snap, viewFlag(m["dag"]), len(s.pendingView(m)) > 0)
 		for _, key := range []string{"parent", "wish", "source", "dag"} {
 			delete(m, key)
 		}
-		for k, v := range summary {
-			m[k] = v
-		}
+		maps.Copy(m, summary)
+		m["view_seq"] = fmt.Sprint(seq)
 	}
 	return Obj{"missions": viewEmpty(rows)}, nil
+}
+
+func (s *Server) pendingView(m Obj) Obj {
+	if viewTerminal(m["status"]) {
+		return nil
+	}
+	pending := s.pending(str(m["mission_id"]))
+	if pending == nil || num(pending["owner_generation"]) != num(m["owner_generation"]) {
+		return nil
+	}
+	return pending
 }
 
 func (s *Server) detail(mid string) (Obj, error) { return s.viewBundle(mid, 0, 200, false) }
 
 func (s *Server) viewBundle(mid string, since, limit int, history bool) (Obj, error) {
-	m, err := s.viewMission(mid)
+	var d detailSnapshot
+	err := s.readView(func(q viewQueries) error {
+		var e error
+		d, e = s.readDetail(q, mid, since, limit, history)
+		return e
+	})
 	if err != nil {
 		return nil, err
 	}
-	run, err := s.one("SELECT * FROM workflow_runs WHERE mission_id=?", mid)
-	if err != nil {
-		return nil, err
-	}
-	pending := s.pending(mid)
-	var snap Obj
+	// The snapshot is closed. Prompt lookup, decoding and rendering never hold dbMu.
+	m, run := d.mission, d.run
+	var snap, pending Obj
 	if run != nil {
+		pending = s.pendingView(m)
 		snap = decode(str(run["snapshot_json"]))
-		if err = s.viewRun(m, run, snap); err != nil {
+		if err = d.viewRun(m, run, snap); err != nil {
 			return nil, err
 		}
-	} else {
-		pending = nil
 	}
-	result := Obj{"mission": m, "summary": s.viewSummary(m, snap, run != nil, len(pending) > 0), "workflow_run": run,
-		"pending_approval": pending, "last_unanswered_approval": nil, "approvals": []Obj{}}
+	summary := s.viewSummary(m, snap, run != nil, len(pending) > 0)
+	summary["view_seq"] = d.seq
+	result := Obj{"mission": m, "summary": summary, "workflow_run": run,
+		"pending_approval": pending, "last_unanswered_approval": d.notice, "approvals": []Obj{}}
 	if run == nil {
-		result["legacy_steps"] = []Obj{}
-		legacy, e := s.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mission_steps'")
-		if e != nil {
-			return nil, e
-		}
-		if legacy != nil {
-			steps, e := s.rows("SELECT step_id,stage,round_no,provider,native_model,reasoning_level,status,started_at,ended_at FROM mission_steps WHERE mission_id=? ORDER BY rowid", mid)
-			if e == nil {
-				for _, step := range steps {
-					for _, k := range []string{"provider", "native_model", "reasoning_level", "status"} {
-						step[k] = viewClip(viewScrub(str(step[k])), 80)
-					}
-				}
-				result["legacy_steps"] = viewEmpty(steps)
+		for _, step := range d.steps {
+			for _, k := range []string{"provider", "native_model", "reasoning_level", "status"} {
+				step[k] = viewClip(viewScrub(str(step[k])), 80)
 			}
 		}
+		result["legacy_steps"] = viewEmpty(d.steps)
 	}
-	events, err := s.rows(`SELECT * FROM mission_events WHERE mission_id=? AND seq>? ORDER BY seq LIMIT ?`, mid, since, limit)
-	if err != nil {
-		return nil, err
-	}
+	events := d.events
 	for _, ev := range events {
 		data := decode(str(ev["payload_json"]))
 		delete(ev, "payload_json")
@@ -227,28 +237,14 @@ func (s *Server) viewBundle(mid string, since, limit int, history bool) (Obj, er
 		}
 	}
 	result["events"] = viewEmpty(events)
-	notice, err := s.one(`SELECT CASE WHEN status='pending' THEN 'expired' ELSE status END AS status,substr(summary,1,200) AS summary
- FROM approvals WHERE mission_id=? AND mission_generation=? AND (status IN ('timeout','expired')
- OR (status='pending' AND deadline_at<?) OR (status='cancelled' AND decided_by='cancellation_guard'))
- ORDER BY created_at DESC,rowid DESC LIMIT 1`, mid, m["owner_generation"], now())
-	if err != nil {
-		return nil, err
-	}
-	result["last_unanswered_approval"] = notice
 	if history {
-		all, e := s.rows("SELECT * FROM approvals WHERE mission_id=? ORDER BY created_at DESC", mid)
-		if e != nil {
-			return nil, e
-		}
-		for _, a := range all {
+		for _, a := range d.approvals {
 			a["request_payload"] = decode(str(a["request_json"]))
 			delete(a, "request_json")
 		}
-		result["approvals"] = viewEmpty(all)
+		result["approvals"] = viewEmpty(d.approvals)
 	}
-	if err = s.viewBilling(mid, result, viewTerminal(m["status"])); err != nil {
-		return nil, err
-	}
+	maps.Copy(result, d.billing)
 	viewFit(result)
 	return result, nil
 }
@@ -273,12 +269,7 @@ func viewFit(bundle Obj) {
 				n["output_truncated"] = true
 			}
 			if limit <= 512 {
-				output := obj(n["output_json"])
-				preview := Obj{"summary": viewClip(str(output["summary"]), 240), "truncated": true}
-				if limit > 0 && n["kind"] == "plan" {
-					preview["acceptance_criteria"] = output["acceptance_criteria"]
-				}
-				n["output_json"] = preview
+				n["output_json"] = clipNodeOutput(n, obj(n["output_json"]), 240, limit > 0)
 			}
 		}
 		if len(jsonText(bundle)) <= maxFrame {
@@ -304,17 +295,21 @@ func (s *Server) viewSpeech(mid string, p Obj) (Obj, error) {
 	if err != nil || len(cursor) > 19 {
 		return nil, fail("INVALID_PARAMS", "对话游标无效。")
 	}
-	m, err := s.viewMission(mid)
-	if err != nil {
-		return nil, err
-	}
 	if p["workspace_handle"] != s.handle {
 		return nil, fail("WORKSPACE_MISMATCH", "工作区已切换。")
 	}
-	if num(m["owner_generation"]) != num(p["owner_generation"]) {
-		return nil, fail("STALE_GENERATION", "任务已更新。")
-	}
-	rows, err := s.rows("SELECT seq,ts,step_id,payload_json FROM mission_events WHERE mission_id=? AND seq>? AND kind='stream_delta' ORDER BY seq LIMIT 33", mid, int64(seq))
+	var rows []Obj
+	err = s.readView(func(q viewQueries) error {
+		m, e := s.readMission(q, mid)
+		if e != nil {
+			return e
+		}
+		if num(p["owner_generation"]) <= 0 || num(m["owner_generation"]) != num(p["owner_generation"]) {
+			return fail("STALE_GENERATION", "任务已更新。")
+		}
+		rows, e = q.rows("SELECT seq,ts,step_id,payload_json FROM mission_events WHERE mission_id=? AND seq>? AND kind='stream_delta' ORDER BY seq LIMIT 33", mid, int64(seq))
+		return e
+	})
 	if err != nil {
 		return nil, err
 	}

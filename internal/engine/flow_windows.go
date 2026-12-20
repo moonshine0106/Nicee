@@ -2,11 +2,13 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"nice.studio/mygo/internal/orchestration"
-	"nice.studio/mygo/internal/queue"
+
 	"nice.studio/mygo/internal/storedb"
 )
 
@@ -48,7 +50,7 @@ func (s *Server) flow(ctx context.Context, method string, p Obj) (Obj, error) {
 	}
 }
 
-func (s *Server) flowEvent(mid, nid, kind string, data Obj) {
+func (s *Server) flowEvent(mid, nid, kind string, data Obj) error {
 	if nid != "" {
 		data["node_id"] = nid
 	}
@@ -56,20 +58,39 @@ func (s *Server) flowEvent(mid, nid, kind string, data Obj) {
 	if summary == "" {
 		summary = str(data["message"])
 	}
-	_ = s.exec("INSERT INTO mission_events(mission_id,step_id,kind,summary,payload_json,ts) VALUES(?,?,?,?,?,?)", mid, nid, kind, flowTrim(summary, 500), jsonText(data), now())
+	return s.exec("INSERT INTO mission_events(mission_id,step_id,kind,summary,payload_json,ts) VALUES(?,?,?,?,?,?)", mid, nid, kind, viewClip(summary, 500), jsonText(data), now())
+}
+
+// Coalesce all parallel node deltas on the existing scheduler wake-up. A hint
+// carries no model text. Pages remain the only source of speech for the feed.
+func (r *flowRun) flushSpeech() {
+	if !r.speechDirty.Swap(false) {
+		return
+	}
+	row, err := r.s.one("SELECT seq FROM mission_events WHERE mission_id=? AND kind='stream_delta' ORDER BY seq DESC LIMIT 1", r.mid)
+	if err != nil {
+		r.speechDirty.Store(true)
+		return
+	}
+	if row != nil {
+		r.s.emit("speech_available", Obj{"workspace_handle": r.s.handle, "mission_handle": r.mid, "owner_generation": r.gen, "cursor": fmt.Sprint(row["seq"])})
+	}
 }
 
 type flowRun struct {
-	s          *Server
-	mid        string
-	gen, limit int
-	snap       Obj
-	graph      *flowGraph
+	speechDirty atomic.Bool
+	s           *Server
+	mid         string
+	gen, limit  int
+	snap        Obj
+	graph       *flowGraph
 }
 
+const flowBindingSQL = `SELECT m.*,w.snapshot_json,w.snapshot_sha256,w.max_concurrency,w.status AS workflow_status
+ FROM missions m JOIN workflow_runs w USING(mission_id) WHERE m.mission_id=? AND m.repo_root=? COLLATE NOCASE AND m.repo_common_dir=? COLLATE NOCASE`
+
 func (s *Server) loadFlow(mid string) (*flowRun, Obj, error) {
-	row, e := s.one(`SELECT m.*,w.snapshot_json,w.snapshot_sha256,w.max_concurrency,w.status AS workflow_status
- FROM missions m JOIN workflow_runs w USING(mission_id) WHERE m.mission_id=? AND m.repo_root=? COLLATE NOCASE AND m.repo_common_dir=? COLLATE NOCASE`, mid, s.repo, s.common)
+	row, e := s.one(flowBindingSQL, mid, s.repo, s.common)
 	if e != nil {
 		return nil, nil, e
 	}
@@ -179,11 +200,12 @@ func (s *Server) advanceFlow(ctx context.Context, explicit string) error {
 		if e != nil {
 			return e
 		}
-		out, e := queue.Handle("queue.claim", []byte(jsonText(Obj{"runs": runs, "mission_id": mid, "proceed": explicit != ""})))
+		runs.ID, runs.Proceed = mid, explicit != ""
+		ok, e := runs.Claimable()
 		if e != nil {
 			return e
 		}
-		if !out.(map[string]bool)["eligible"] {
+		if !ok {
 			return fail("QUEUE_BLOCKED", "请先处理上一条任务。")
 		}
 		snap["base_commit_sha"] = head
@@ -228,6 +250,16 @@ func (r *flowRun) guard(db *storedb.DB) error {
 	return nil
 }
 
+// guardedTx only applies to an owned, running workflow, never to recovery.
+func (r *flowRun) guardedTx(fn func(*storedb.DB) error) error {
+	return r.s.tx(func(db *storedb.DB) error {
+		if err := r.guard(db); err != nil {
+			return err
+		}
+		return fn(db)
+	})
+}
+
 type flowJob struct {
 	run       *flowRun
 	nid       string
@@ -237,12 +269,8 @@ type flowJob struct {
 }
 
 func (r *flowRun) batch(active map[string]bool) (jobs []*flowJob, status string, err error) {
-	s := r.s
 	g := r.graph
-	err = s.tx(func(db *storedb.DB) error {
-		if e := r.guard(db); e != nil {
-			return e
-		}
+	err = r.guardedTx(func(db *storedb.DB) error {
 		latest, e := flowLatest(db, r.mid)
 		if e != nil {
 			return e
@@ -254,7 +282,7 @@ func (r *flowRun) batch(active map[string]bool) (jobs []*flowJob, status string,
 			return e
 		}
 		reader := str(obj(r.snap["inputs"])["reader"])
-		nodes := []Obj{}
+		nodes := make([]orchestration.Node, 0, len(g.order))
 		changed := false
 		waiting := false
 		for _, k := range g.order {
@@ -288,26 +316,24 @@ func (r *flowRun) batch(active map[string]bool) (jobs []*flowJob, status string,
 					}
 					eligible = !wait && row["status"] == state
 				}
+				attempt := nodeAttempt{db, row}
 				if blocked {
-					if e = flowWriteOne(db, "UPDATE workflow_node_runs SET status='blocked',error_code='UPSTREAM_FAILED',ended_at=? WHERE id=? AND status=?", now(), row["id"], state); e != nil {
+					if e = attempt.schedule("blocked"); e != nil {
 						return e
 					}
-					row["status"] = "blocked"
 					changed = true
 				} else if eligible && len(jobs)+len(active) < r.limit {
-					if e = flowWriteOne(db, "UPDATE workflow_node_runs SET status='running',started_at=?,ended_at=NULL,error_code=NULL,error_message=NULL WHERE id=? AND status=?", now(), row["id"], state); e != nil {
+					if e = attempt.schedule("running"); e != nil {
 						return e
 					}
-					row["status"] = "running"
 					jobs = append(jobs, &flowJob{r, k, num(row["attempt_no"]), g.specs[k], row, latest})
 				} else if eligible && state == "pending" {
-					if e = flowWriteOne(db, "UPDATE workflow_node_runs SET status='ready' WHERE id=? AND status='pending'", row["id"]); e != nil {
+					if e = attempt.schedule("ready"); e != nil {
 						return e
 					}
-					row["status"] = "ready"
 				}
 			}
-			nodes = append(nodes, Obj{"id": k, "status": row["status"], "attempt": row["attempt_no"], "error": row["error_code"]})
+			nodes = append(nodes, orchestration.Node{ID: k, Status: str(row["status"]), Attempt: flowInt(row["attempt_no"]), Error: str(row["error_code"])})
 		}
 		if len(jobs) > 0 || len(active) > 0 || changed {
 			return nil
@@ -316,17 +342,16 @@ func (r *flowRun) batch(active map[string]bool) (jobs []*flowJob, status string,
 			status = "waiting"
 			return nil
 		}
-		decision, e := orchestration.Decide("workflow.finish", []byte(jsonText(Obj{"nodes": nodes})))
+		result, e := (orchestration.Snapshot{Nodes: nodes}).Finish()
 		if e != nil {
 			return e
 		}
-		result := decode(jsonText(decision))
-		status = str(result["status"])
-		reason := str(result["reason"])
+		status = result.Status
+		reason := result.Reason
 		if status == "verify_delivery" {
 			status = "completed"
 			for _, node := range nodes {
-				if node["status"] != "completed" {
+				if node.Status != "completed" {
 					status = "paused_for_human"
 					reason = "WORKFLOW_INCOMPLETE_NODES_REMAINING"
 					break
@@ -346,6 +371,7 @@ func (r *flowRun) run(root context.Context) error {
 	}
 	done := make(chan result, r.limit)
 	active := map[string]bool{}
+	defer r.flushSpeech()
 	defer func() {
 		cancel()
 		for len(active) > 0 {
@@ -357,6 +383,7 @@ func (r *flowRun) run(root context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		r.flushSpeech()
 		jobs, status, err := r.batch(active)
 		if err != nil {
 			return err

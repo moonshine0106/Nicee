@@ -1,5 +1,10 @@
 import type { WishFile } from "../../shared/types";
 
+// Each encoded file has its own padding. Count only the original bytes.
+export function wishFileBytes(data: string): number {
+  return data.length / 4 * 3 - (data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0);
+}
+
 export async function readWishFile(file: File): Promise<WishFile> {
   if (!file.size || file.size > 20000000) throw new Error(file.name + " 为空或超过 20 MB。");
   let bytes: Uint8Array;

@@ -2,12 +2,13 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"nice.studio/mygo/internal/approval"
+	"nice.studio/mygo/internal/candidate"
 	"nice.studio/mygo/internal/storedb"
 )
 
@@ -19,17 +20,21 @@ func (s *Server) checkWorktree(ctx context.Context, mid, nid string, attempt int
 	if n == nil || dir == "" || str(n["worktree_path"]) != dir || !strings.EqualFold(filepath.Dir(dir), s.treeRoot()) || !localDir(dir) {
 		return fail("WORKSPACE_UNSAFE", "找不到这个节点的隔离工作树。")
 	}
-	result, e := s.operation(ctx, dir, "worktree.verify", Obj{"root": s.treeRoot(), "expected_repo": s.repo, "protected": []string{s.branch}})
+	result, e := s.verifyWorktree(ctx, dir)
 	if e != nil {
 		return e
 	}
-	if result["is_isolated_worktree"] != true || result["branch"] != n["candidate_branch"] || !strings.HasPrefix(str(result["branch"]), "nice/") {
-		return fail("WORKSPACE_UNSAFE", "候选工作树的归属或分支已变化。"+str(result["reason"]))
+	if !result.Isolated || result.Branch != n["candidate_branch"] || !strings.HasPrefix(result.Branch, "nice/") {
+		return fail("WORKSPACE_UNSAFE", "候选工作树的归属或分支已变化。"+result.Reason)
 	}
 	return nil
 }
 
 func (s *Server) candidateRow(mid, cid string) (Obj, error) {
+	return readCandidateRow(s, mid, cid)
+}
+
+func readCandidateRow(s viewQueries, mid, cid string) (Obj, error) {
 	row, e := s.one("SELECT * FROM workflow_candidates WHERE mission_id=? AND candidate_id=?", mid, cid)
 	if e != nil {
 		return nil, e
@@ -45,13 +50,20 @@ func (s *Server) verifyCandidate(ctx context.Context, c Obj) error {
 		return e
 	}
 	dir := str(c["worktree_path"])
-	sha, e := s.git(ctx, dir, "rev-parse", "HEAD")
-	if e != nil || sha != c["candidate_head_sha"] {
+	// Read the checked-out commit and dirtiness from the same Git snapshot.
+	status, e := s.git(ctx, dir, "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--untracked-files=all")
+	oid, rest, ok := strings.Cut(status, "\n")
+	if e != nil || !ok || strings.TrimSuffix(oid, "\r") != "# branch.oid "+str(c["candidate_head_sha"]) {
 		return fail("STALE_CANDIDATE", "候选提交已经变化。")
 	}
-	status, e := s.git(ctx, dir, "status", "--porcelain=v1", "--untracked-files=all")
-	if e != nil || status != "" {
-		return fail("DIRTY_CANDIDATE", "候选工作树还有未提交改动。")
+	branch, extra, _ := strings.Cut(rest, "\n")
+	if strings.TrimSuffix(branch, "\r") != "# branch.head "+str(c["branch_name"]) {
+		return fail("STALE_CANDIDATE", "候选分支已经变化。")
+	}
+	for line := range strings.SplitSeq(extra, "\n") {
+		if line != "" && !strings.HasPrefix(line, "# ") {
+			return fail("DIRTY_CANDIDATE", "候选工作树还有未提交改动。")
+		}
 	}
 	return nil
 }
@@ -60,18 +72,34 @@ func (s *Server) candidateDiff(ctx context.Context, mid, cid string) (string, er
 	if e != nil {
 		return "", e
 	}
-	r, e := s.operation(ctx, s.repo, "candidate.diff", Obj{"base": c["target_base_commit_sha"], "head": c["candidate_head_sha"], "limit": 160000})
+	q := candidate.Range{Base: str(c["target_base_commit_sha"]), Head: str(c["candidate_head_sha"])}
+	body, e := gitOperation(s, ctx, s.repo, "candidate.diff", q.Text)
 	if e != nil {
 		return "", e
 	}
-	if r["diff_truncated"] == true || r["diff_complete"] != true {
+	if utf8.RuneCountInString(body) > 160000 {
 		return "", fail("DIFF_TOO_LARGE", "完整差异超出审阅上限，请拆分任务。")
 	}
-	if r["diff_sha256"] != c["diff_sha256"] || str(r["unified_diff"]) == "" {
+	if digest(body) != c["diff_sha256"] || strings.TrimSpace(body) == "" {
 		return "", fail("HASH_MISMATCH", "候选差异与记录不一致。")
 	}
-	return str(r["unified_diff"]), nil
+	return body, nil
 }
+func (s *Server) inspectChanges(ctx context.Context, dir, mid, base, head string) (candidate.Changes, []string, error) {
+	q := candidate.Range{Base: base, Head: head}
+	diff, err := gitOperation(s, ctx, dir, "candidate.diff", q.Inspect)
+	if err != nil {
+		return diff, nil, err
+	}
+	protected := []string{}
+	for _, path := range diff.Files {
+		if protectedFile(path) {
+			protected = append(protected, path)
+		}
+	}
+	return diff, protected, s.checkScope(mid, diff.Files)
+}
+
 func protectedFile(file string) bool {
 	value := "/" + strings.ToLower(filepath.ToSlash(file))
 	for _, key := range []string{"/.git/", "/.github/", "/.ssh/", "/.env", "/.aws/", "/.nice/", "/.codex/", "/credentials", "/secrets/", "/id_rsa", "/.npmrc", "/.gitconfig", "/.gitmodules", "/.gitattributes", "/dockerfile", "/.vscode/"} {
@@ -87,24 +115,13 @@ func protectedFile(file string) bool {
 }
 
 func (s *Server) checkScope(mid string, files []string) error {
-	if e := s.verifyPolicy(mid); e != nil {
+	// An empty diff has no paths to authorize. Keep the policy validity check,
+	// then let commit and rebase handle the absence of deliverable changes.
+	policy, e := s.verifiedPolicy(mid)
+	if e != nil || len(files) == 0 || policy == nil {
 		return e
 	}
-	row, e := s.one("SELECT snapshot_json FROM workflow_runs WHERE mission_id=?", mid)
-	if e != nil {
-		return e
-	}
-	snap := decode(str(row["snapshot_json"]))
-	pid := str(snap["project_policy_id"])
-	if pid == "" {
-		return nil
-	}
-	policy, e := s.one("SELECT allowed_write_globs_json FROM project_policies WHERE policy_id=? AND revoked_at IS NULL", pid)
-	if e != nil {
-		return e
-	}
-	raw, e := approval.Decide("approval.diff", []byte(jsonText(Obj{"Policy": Obj{"Globs": policy["allowed_write_globs_json"]}, "PolicyProtected": []string{}, "Diff": files})))
-	if e != nil || obj(raw)["valid"] != true {
+	if !approval.CheckDiff(str(policy["allowed_write_globs_json"]), []string{}, files).Valid {
 		return fail("POLICY_PATH_OUT_OF_SCOPE", "候选包含授权范围外的文件，请重新核对。")
 	}
 	return nil
@@ -148,11 +165,11 @@ func (s *Server) commitChanges(ctx context.Context, mid, nid string, attempt int
 		if changes == "" {
 			return nil, fail("NO_FILE_CHANGES", "执行节点没有产生文件修改。")
 		}
-		r, e := s.operation(ctx, dir, "candidate.commit", Obj{"branch": branch, "start": start, "message": "Nice " + mid + " " + nid, "author_name": "Nice Studio", "author_email": "nice@local.invalid"})
+		q := candidate.Commit{Branch: branch, Start: start, Message: "Nice " + mid + " " + nid, Name: "Nice Studio", Email: "nice@local.invalid"}
+		head, e = gitOperation(s, ctx, dir, "candidate.commit", q.Write)
 		if e != nil {
 			return nil, e
 		}
-		head = str(r["head"])
 	} else {
 		if changes != "" {
 			return nil, fail("AMBIGUOUS_WORKTREE", "提交后仍有改动，已保留现场。")
@@ -161,45 +178,22 @@ func (s *Server) commitChanges(ctx context.Context, mid, nid string, attempt int
 			return nil, fail("STALE_CANDIDATE", "不能接管其他分支的提交。")
 		}
 	}
-	r, e := s.operation(ctx, dir, "candidate.diff", Obj{"base": base, "head": head, "limit": 1})
+	diff, protected, e := s.inspectChanges(ctx, dir, mid, base, head)
 	if e != nil {
 		return nil, e
 	}
-	var files, protected = []string{}, []string{}
-	diff, e := s.operation(ctx, dir, "candidate.changes", Obj{"base": base, "head": head})
-	if e != nil {
-		return nil, e
-	}
-	for _, raw := range arr(diff["changes"]) {
-		for _, path := range arr(obj(raw)["paths"]) {
-			file := str(path)
-			files = append(files, file)
-			if protectedFile(file) {
-				protected = append(protected, file)
-			}
-		}
-	}
-	if len(files) == 0 {
+	if len(diff.Files) == 0 {
 		return nil, fail("NO_FILE_CHANGES", "没有可交付的文件变动。")
-	}
-	if e = s.checkScope(mid, files); e != nil {
-		return nil, e
 	}
 	cid := id("wfc_")
 	stamp := now()
 	e = s.tx(func(db *storedb.DB) error {
-		_, e := db.Execute("INSERT INTO workflow_candidates(candidate_id,mission_id,node_id,attempt_no,branch_name,worktree_path,target_base_commit_sha,worktree_start_commit_sha,candidate_head_sha,diff_sha256,has_code_changes,files_changed_json,protected_paths_touched_json,is_high_risk,contributing_providers_json,gate_commands_json,gate_commands_sha256,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,?,?)", cid, mid, nid, attempt, branch, dir, base, start, head, r["diff_sha256"], jsonText(files), jsonText(protected), len(protected) > 0, jsonText([]any{n["provider"]}), n["gate_commands_json"], n["gate_commands_sha256"], stamp, stamp)
+		_, e := db.Execute("INSERT INTO workflow_candidates(candidate_id,mission_id,node_id,attempt_no,branch_name,worktree_path,target_base_commit_sha,worktree_start_commit_sha,candidate_head_sha,diff_sha256,has_code_changes,files_changed_json,protected_paths_touched_json,is_high_risk,contributing_providers_json,gate_commands_json,gate_commands_sha256,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,?,?)", cid, mid, nid, attempt, branch, dir, base, start, head, diff.SHA256, jsonText(diff.Files), jsonText(protected), len(protected) > 0, jsonText([]any{n["provider"]}), n["gate_commands_json"], n["gate_commands_sha256"], stamp, stamp)
 		if e != nil {
 			return e
 		}
-		res, e := db.Execute("UPDATE workflow_node_runs SET candidate_id=?,candidate_head_sha=? WHERE mission_id=? AND node_id=? AND attempt_no=? AND candidate_id IS NULL AND EXISTS(SELECT 1 FROM missions WHERE mission_id=? AND worker_pid=? AND worker_create_time_ns=? AND status NOT IN ('failed','cancelled'))", cid, head, mid, nid, attempt, mid, s.workerPID, s.workerTime)
-		if e != nil {
-			return e
-		}
-		if res.RowCount != 1 {
-			return fail("STALE_NODE_ATTEMPT", "任务归属或候选已改变。")
-		}
-		return nil
+		return execOne(db, "STALE_NODE_ATTEMPT", "任务归属或候选已改变。",
+			"UPDATE workflow_node_runs SET candidate_id=?,candidate_head_sha=? WHERE mission_id=? AND node_id=? AND attempt_no=? AND candidate_id IS NULL AND EXISTS(SELECT 1 FROM missions WHERE mission_id=? AND worker_pid=? AND worker_create_time_ns=? AND status NOT IN ('failed','cancelled'))", cid, head, mid, nid, attempt, mid, s.workerPID, s.workerTime)
 	})
 	if e != nil {
 		return nil, e
@@ -215,8 +209,12 @@ func gateIDs(rows []Obj) string {
 	return digest(jsonText(ids))
 }
 func (s *Server) validGates(c Obj) ([]Obj, error) {
-	var commands []Obj
-	if err := json.Unmarshal([]byte(str(c["gate_commands_json"])), &commands); err != nil || len(commands) == 0 || !approval.ValidGates(str(c["gate_commands_json"]), str(c["gate_commands_sha256"])) {
+	return readValidGates(s, c)
+}
+
+func readValidGates(s viewQueries, c Obj) ([]Obj, error) {
+	commands, ok := approval.ParseGates(str(c["gate_commands_json"]), str(c["gate_commands_sha256"]))
+	if !ok || len(commands) == 0 {
 		return nil, fail("GATES_NOT_CONFIGURED", "尚未设置可验证的测试命令。")
 	}
 	rows, e := s.rows("SELECT * FROM workflow_candidate_gates WHERE candidate_id=? AND mission_id=? AND status='valid' ORDER BY gate_index", c["candidate_id"], c["mission_id"])
@@ -227,11 +225,11 @@ func (s *Server) validGates(c Obj) ([]Obj, error) {
 		return nil, fail("L2_GATE_EVIDENCE_INVALID", "请重新运行完整验收。")
 	}
 	for i, r := range rows {
-		if r["candidate_head_sha"] != c["candidate_head_sha"] || r["gate_commands_sha256"] != c["gate_commands_sha256"] || num(r["passed"]) != 1 || num(r["worktree_clean_after"]) != 1 || num(r["exit_code"]) != 0 || num(r["gate_index"]) != i || r["argv_sha256"] != commands[i]["argv_sha256"] || r["argv_json"] != commands[i]["argv_json"] {
+		if r["candidate_head_sha"] != c["candidate_head_sha"] || r["gate_commands_sha256"] != c["gate_commands_sha256"] || num(r["passed"]) != 1 || num(r["worktree_clean_after"]) != 1 || num(r["exit_code"]) != 0 || num(r["gate_index"]) != i || r["argv_sha256"] != commands[i].SHA || r["argv_json"] != commands[i].JSON {
 			return nil, fail("L2_GATE_EVIDENCE_INVALID", "测试记录不匹配或未通过。")
 		}
 	}
-	if str(c["protected_paths_touched_json"]) != "[]" && str(c["protected_auth_sha256"]) != protectedBinding(c) {
+	if !protectedAuthorized(c) {
 		return nil, fail("PROTECTED_PATH_APPROVAL_REQUIRED", "请核对受保护路径。")
 	}
 	if needsBrowser(commands, c) {
@@ -241,6 +239,11 @@ func (s *Server) validGates(c Obj) ([]Obj, error) {
 		}
 	}
 	return rows, nil
+}
+
+// Only the current binding authorizes a live candidate. Old receipts remain historical.
+func protectedAuthorized(c Obj) bool {
+	return c["protected_paths_touched_json"] == "[]" || c["protected_auth_sha256"] == protectedBinding(c)
 }
 func protectedBinding(c Obj) string {
 	return digest(jsonText([]any{c["mission_id"], c["candidate_id"], c["candidate_head_sha"], c["target_base_commit_sha"], c["protected_paths_touched_json"]}))

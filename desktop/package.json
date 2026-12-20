@@ -4,6 +4,7 @@
   "private": true,
   "description": "Nice Studio for Windows · React UI for the MyGo desktop",
   "scripts": {
+    "test": "node --test tests/run.mjs tests/browser.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.web.json",
     "build:web": "vite build",
     "build": "npm run typecheck && npm run build:web",

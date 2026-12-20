@@ -65,6 +65,9 @@ func TestViewReadLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if summary["view_seq"] != "1" || obj(d["summary"])["view_seq"] != "2" {
+		t.Fatal("list and detail must share the session read order")
+	}
 	wf := obj(d["workflow_run"])
 	web := obj(obj(arr(wf["candidates"])[0])["web"])
 	if web["status"] != "passed" || web["image"] != nil || web["screenshot"] != true || obj(wf["inputs"])["summary"] != "附件" {
@@ -134,6 +137,12 @@ func TestViewPolicyAndNotes(t *testing.T) {
 	}
 	if err = s.verifyPolicy("msn_abcdef123456"); err != nil {
 		t.Fatal(err)
+	}
+	if err := s.checkScope("msn_abcdef123456", []string{"src/main.go"}); err != nil {
+		t.Fatal("verified policy lost write scope", err)
+	}
+	if err := s.checkScope("msn_abcdef123456", []string{"outside.txt"}); errorCode(err) != "POLICY_PATH_OUT_OF_SCOPE" {
+		t.Fatal("unexpected scope", err)
 	}
 	out, err := s.projectPolicy(context.Background(), "revoke_project_policy", Obj{"policy_id": row["policy_id"]})
 	if err != nil || out["revoked"] != true || s.verifyPolicy("msn_abcdef123456") == nil {

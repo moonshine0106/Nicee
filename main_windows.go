@@ -1,4 +1,4 @@
-// Nice Studio 0.9.6 for MyGo. Windows only.
+// Nice Studio for MyGo. Windows only.
 package main
 
 import (
@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/egoist/mygo"
+	"nice.studio/mygo/internal/release"
 	"nice.studio/mygo/worker"
 )
 
@@ -46,7 +47,7 @@ var confirmAction = func(w *mygo.Window, action, summary string) bool {
 	if silentProbe || w == nil || w.IsDestroyed() {
 		return false
 	}
-	label := map[string]string{"确认测试命令": "确认测试命令", "resolveApproval": "确认审批", "launch_competition": "启动双方案", "确认合并": "确认合并", "recoverMission": "确认恢复操作", "recoverWorkflowWriteNode": "确认处理写入", "authorizeWorkflowCandidateProtectedPaths": "确认路径授权", "resumeWorkflowQuotaNode": "确认继续任务"}[action]
+	label := map[string]string{"确认测试命令": "确认测试命令", "resolveApproval": "确认审批", "launch_competition": "启动双方案", "确认合并": "确认合并", "recoverMission": "确认恢复操作", "recoverWorkflowWriteNode": "确认处理写入", "authorizeWorkflowCandidateProtectedPaths": "确认路径授权"}[action]
 	if label == "" {
 		return false
 	}
@@ -87,7 +88,7 @@ func (h *Host) business(method string, args []any) (any, error) {
 		}, webcheck.Check, func(action, summary string) bool { return confirmAction(h.main, action, summary) })
 		if err != nil {
 			h.initMu.Unlock()
-			return map[string]any{"ok": false, "error": map[string]string{"code": "WORKER_UNAVAILABLE", "message": err.Error()}}, nil
+			return failed("WORKER_UNAVAILABLE", err.Error()), nil
 		}
 		h.client = client
 	}
@@ -146,17 +147,7 @@ func (h *Host) Call(ctx context.Context, method string, args []any) (any, error)
 	if h.main == nil || mygo.CallerWindow(ctx) != h.main || mygo.CallerPage(ctx) != h.main.Page() {
 		return nil, errors.New("只有工作台可以调用任务服务")
 	}
-	switch method {
-	case "windowClose":
-		h.main.Close()
-	case "windowMinimize":
-		h.main.Minimize()
-	case "windowToggleMaximize":
-		h.main.ToggleMaximize()
-	default:
-		return h.business(method, args)
-	}
-	return nil, nil
+	return h.business(method, args)
 }
 
 func (h *Host) shutdown() {
@@ -188,13 +179,11 @@ func run() error {
 	if err := os.MkdirAll(data, 0700); err != nil {
 		return err
 	}
-	{
-		if err := os.Setenv("WEBVIEW2_USER_DATA_FOLDER", filepath.Join(data, "WebView2")); err != nil {
-			return err
-		}
+	if err := os.Setenv("WEBVIEW2_USER_DATA_FOLDER", filepath.Join(data, "WebView2")); err != nil {
+		return err
 	}
 	mygo.App.SetName("Nice Studio · MyGo")
-	mygo.App.SetVersion("0.9.6")
+	mygo.App.SetVersion(release.Version)
 	mygo.App.SetPath(mygo.PathUserData, data)
 	web, err := fs.Sub(assets, "web")
 	if err != nil {

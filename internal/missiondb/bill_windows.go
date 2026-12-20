@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"path/filepath"
-	"strconv"
 	"strings"
 )
 
@@ -16,18 +15,18 @@ type totals struct {
 	observed, estimate                int64
 }
 
-func (b *totals) add(r row, seconds float64) {
-	calls := r.integer(4)
+func (b *totals) add(r []any) {
+	calls := r[4].(int64)
 	b.calls += calls
-	b.timed += r.integer(5)
-	b.duration += seconds
-	if !r.isNull(7) {
+	b.timed += r[5].(int64)
+	b.duration += r[6].(float64)
+	if v, ok := r[7].(int64); ok {
 		b.measured += calls
-		b.observed += r.integer(7)
+		b.observed += v
 	}
-	if !r.isNull(8) {
+	if v, ok := r[8].(int64); ok {
 		b.estimated += calls
-		b.estimate += r.integer(8)
+		b.estimate += v
 	}
 }
 
@@ -58,11 +57,11 @@ WITH RECURSIVE selected(id,common,branch) AS (
   JOIN selected s ON m.repo_common_dir=s.common AND m.target_branch=s.branch
   WHERE m.status!='planner_scope'
 )
-SELECT m.mission_id, m.status='planner_scope', m.mission_id IN (SELECT mid FROM lineage), t.provider,
+SELECT m.mission_id, m.status IS 'planner_scope', coalesce(m.mission_id IN (SELECT mid FROM lineage),0), t.provider,
        count(t.id),count(CASE WHEN t.duration_s>0 THEN 1 END),
-       CAST(sum(CASE WHEN t.duration_s>0 THEN t.duration_s ELSE 0 END) AS TEXT),
-       sum(CASE WHEN t.usage_observation='observed' THEN t.total_tokens END),
-       sum(CASE WHEN t.usage_observation='estimated' THEN t.total_tokens END)
+       CAST(sum(CASE WHEN t.duration_s>0 THEN t.duration_s ELSE 0 END) AS REAL),
+       CAST(sum(CASE WHEN t.usage_observation='observed' THEN t.total_tokens END) AS INTEGER),
+       CAST(sum(CASE WHEN t.usage_observation='estimated' THEN t.total_tokens END) AS INTEGER)
 FROM selected s JOIN missions m ON m.repo_common_dir=s.common
 LEFT JOIN node_telemetry t ON t.mission_id=m.mission_id
 GROUP BY m.mission_id,t.provider,t.usage_observation,t.total_tokens IS NULL
@@ -70,14 +69,14 @@ ORDER BY m.mission_id,t.provider`
 
 func Bill(root, repo, common, hash, id string) (record, error) {
 	sum := sha256.Sum256([]byte(common))
-	if common == "" || repo == "" || hash != hex.EncodeToString(sum[:]) || strings.TrimSpace(id) == "" {
+	if common == "" || repo == "" || hash != hex.EncodeToString(sum[:]) || strings.TrimSpace(id) == "" || strings.ContainsRune(id, 0) {
 		return nil, errors.New("invalid bound workspace")
 	}
 	db, err := open(root, filepath.Join(root, hash[:24], "nice.db"), false, 1200)
 	if err != nil {
 		return nil, err
 	}
-	defer db.close()
+	defer db.Close()
 	var current, project, chain totals
 	providers := map[string]*totals{}
 	order := []string{}
@@ -85,25 +84,25 @@ func Bill(root, repo, common, hash, id string) (record, error) {
 	var tasks, parents, covered, parentsCovered int
 	var prev string
 	var seen, found bool
-	err = db.query(billQuery, func(r row) error {
-		mid, provider := r.text(0), r.text(3)
-		seconds, err := strconv.ParseFloat(r.text(6), 64)
-		if err != nil {
-			return err
+	err = db.Each(billQuery, func(r []any) error {
+		mid, _ := r[0].(string)
+		provider, _ := r[3].(string)
+		if len(mid) > 1<<20 || len(provider) > 1<<20 {
+			return errors.New("invalid billing identifiers")
 		}
-		project.add(r, seconds)
-		if r.integer(4) > 0 {
+		project.add(r)
+		if r[4].(int64) > 0 {
 			if providers[provider] == nil {
 				providers[provider] = new(totals)
 				order = append(order, provider)
 			}
-			providers[provider].add(r, seconds)
+			providers[provider].add(r)
 		}
-		if r.integer(1) != 0 {
-			planning += r.integer(4)
+		if r[1].(int64) != 0 {
+			planning += r[4].(int64)
 			return nil
 		}
-		related := r.integer(2) != 0
+		related := r[2].(int64) != 0
 		if mid != prev {
 			tasks++
 			if related {
@@ -111,7 +110,7 @@ func Bill(root, repo, common, hash, id string) (record, error) {
 			}
 			prev, seen = mid, false
 		}
-		if !seen && r.integer(4) > 0 {
+		if !seen && r[4].(int64) > 0 {
 			covered++
 			if related {
 				parentsCovered++
@@ -120,10 +119,10 @@ func Bill(root, repo, common, hash, id string) (record, error) {
 		}
 		if mid == id {
 			found = true
-			current.add(r, seconds)
+			current.add(r)
 		}
 		if related {
-			chain.add(r, seconds)
+			chain.add(r)
 		}
 		return nil
 	}, id, repo, common)

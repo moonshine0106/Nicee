@@ -24,40 +24,70 @@ func CanonicalJSON(v any) string {
 	return separators.Replace(strings.TrimSuffix(out.String(), "\n"))
 }
 
-// The list digest only covers three fields. Check the complete stored objects,
-// including each argv_json and argv_sha256, before trusting that digest.
-func ValidGates(raw, expected string) bool {
-	type gate struct {
+// Field order preserves the stored JSON representation of the original sorted maps.
+type Gate struct {
+	Argv  []string `json:"argv"`
+	JSON  string   `json:"argv_json"`
+	SHA   string   `json:"argv_sha256"`
+	Index int      `json:"gate_index"`
+	Name  string   `json:"gate_name"`
+}
+
+func NewGate(index int, name string, argv []string) Gate {
+	text := CanonicalJSON(argv)
+	return Gate{argv, text, Digest(text), index, name}
+}
+
+func GateDigest(gates []Gate) string {
+	type spec struct {
 		Index int      `json:"gate_index"`
 		Name  string   `json:"gate_name"`
 		Argv  []string `json:"argv"`
 	}
+	specs := make([]spec, len(gates))
+	for i, g := range gates {
+		specs[i] = spec{g.Index, g.Name, g.Argv}
+	}
+	return Digest(CanonicalJSON(specs))
+}
+
+func ValidGates(raw, expected string) bool {
+	_, ok := ParseGates(raw, expected)
+	return ok
+}
+
+// The list digest covers three fields. Independently check the entire stored
+// object, including the exact argument text and its digest, before returning it.
+func ParseGates(raw, expected string) ([]Gate, bool) {
 	var rows []map[string]any
 	if json.Unmarshal([]byte(raw), &rows) != nil || rows == nil {
-		return false
+		return nil, false
 	}
-	gates := make([]gate, 0, len(rows))
+	gates := make([]Gate, 0, len(rows))
 	for i, row := range rows {
 		name, _ := row["gate_name"].(string)
 		args, _ := row["argv"].([]any)
 		if len(row) != 5 || row["gate_index"] != float64(i) || name == "" || len(args) == 0 {
-			return false
+			return nil, false
 		}
 		argv := make([]string, len(args))
 		for j, value := range args {
 			arg, ok := value.(string)
 			if !ok {
-				return false
+				return nil, false
 			}
 			argv[j] = arg
 		}
-		s := CanonicalJSON(argv)
-		if strings.TrimSpace(argv[0]) == "" || row["argv_json"] != s || row["argv_sha256"] != Digest(s) {
-			return false
+		g := NewGate(i, name, argv)
+		if strings.TrimSpace(argv[0]) == "" || row["argv_json"] != g.JSON || row["argv_sha256"] != g.SHA {
+			return nil, false
 		}
-		gates = append(gates, gate{i, name, argv})
+		gates = append(gates, g)
 	}
-	return Digest(CanonicalJSON(gates)) == expected
+	if GateDigest(gates) != expected {
+		return nil, false
+	}
+	return gates, true
 }
 
 // PolicyVersion binds the immutable v1 terms. SQLite returns int64 for

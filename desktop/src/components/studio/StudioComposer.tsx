@@ -2,20 +2,33 @@ import { useMemo, useRef, useState } from "react";
 import { Add, ArrowRight, ChevronDown, FolderOpen, Nodes, Play, ShieldCheck, Sliders } from "reicon-react";
 import { StudioWhale } from "./StudioWhale";
 import { ProjectNotes } from "./ProjectNotes";
-import { readWishFile } from "./wishFiles";
+import { readWishFile, wishFileBytes } from "./wishFiles";
 import type { WishFile, StageId } from "../../shared/types";
 import { missingModel, suggestModel } from "../../shared/providerModels";
 import { providerLabel } from "../../shared/types";
 import { analyzeWorkflowAdvisories, isStandardFourStageGraph, reviewModes, reviewLimitText } from "../../shared/workflowGraph";
 import { draftTestSettings, type MissionStudioState, type ModelOption } from "../../state/missionState";
 import { NiceIcon } from "../ui/NiceIcon";
-import { NODE_KIND_ICON } from "./WorkflowCanvas";
+import { NODE_KIND_ICON } from "./nodeKinds";
 import { GateCommandEditor } from "./GateCommandEditor";
 import { RouteComparison } from "./RouteComparison";
 import { ROUTE_NAMES, routeReason } from "./routeLaneGuide";
 import { STAGE_META } from "./stageMeta";
 
-interface StudioComposerProps {
+export interface ComposerActions {
+  onGoalChange: (goal: string) => void;
+  onPauseAfterPlanChange: (checked: boolean) => void;
+  onReviewModeChange: (mode: MissionStudioState["activeWorkflow"]["review_mode"]) => void;
+  onGateKindChange: (kind: MissionStudioState["gateKind"]) => void;
+  onStrictGatesChange: (strict: boolean) => void;
+  onGateCommandsChange: (commands: string[][]) => void;
+  onPreviewWorkflowRoute?: () => Promise<void>;
+  onGenerateWorkflowDag?: () => Promise<void>;
+  onFilesChange: (handle: string, files: WishFile[]) => void;
+  onLaunchMission: () => Promise<void>;
+}
+
+interface StudioComposerProps extends ComposerActions {
   baseId: string;
   studio: MissionStudioState;
   catalog: ModelOption[];
@@ -27,16 +40,6 @@ interface StudioComposerProps {
   onConfigureModels: (stageId: StageId) => void;
   onOpenWorkflowEditor: () => void;
   onCheckModels: () => void;
-  onGoalChange: (goal: string) => void;
-  onPauseAfterPlanChange: (checked: boolean) => void;
-  onReviewModeChange: (mode: MissionStudioState["activeWorkflow"]["review_mode"]) => void;
-  onGateKindChange: (kind: MissionStudioState["gateKind"]) => void;
-  onStrictGatesChange: (strict: boolean) => void;
-  onGateCommandsChange: (commands: string[][]) => void;
-  onPreviewWorkflowRoute?: () => Promise<void>;
-  onGenerateWorkflowDag?: () => Promise<void>;
-  onFilesChange: (handle: string, files: WishFile[]) => void;
-  onLaunchMission: () => Promise<void>;
   onBindWorkspace: (mode: "open" | "create") => Promise<void>;
 }
 
@@ -85,7 +88,7 @@ export function StudioComposer({
     try {
       if (files.length + incoming.length > 4) throw new Error("每次最多添加 4 个附件。");
       const next = [...files, ...await Promise.all(Array.from(incoming, readWishFile))];
-      if (next.reduce((bytes, f) => bytes + f.data.length, 0) > 640000) throw new Error("附件合计超过 480 KB，请缩小图片或减少文件。");
+      if (next.reduce((bytes, f) => bytes + wishFileBytes(f.data), 0) > 480000) throw new Error("附件合计超过 480 KB，请缩小图片或减少文件。");
       onFilesChange(handle, next);
     } catch (e) {
       setFileError(e instanceof Error && !(e instanceof TypeError || e instanceof DOMException) ? e.message
@@ -111,6 +114,15 @@ export function StudioComposer({
     [studio.activeWorkflow],
   );
 
+  const advisories = workflowAdvisories.length > 0 && (
+    <div className="wf-preview-advisories">
+      {workflowAdvisories.map((adv, idx) => (
+        <div className="warning-banner" role="status" key={`${adv.code}-${idx}`}>
+          <strong>{adv.title}</strong>：{adv.message}
+        </div>
+      ))}
+    </div>
+  );
   const replacements = !studio.workspace || studio.workspace.discovery_pending || studio.workflowSource !== "manual" ? [] :
     studio.activeWorkflow.nodes.filter(n => missingModel(catalog, n.model)).map(n => ({
       node: n, suggested: suggestModel(catalog, n.model, n.kind === "review"),
@@ -373,15 +385,7 @@ export function StudioComposer({
                 当前四阶段流程已开启「暂缓门禁」：实现提交候选时暂不跑全局门禁，需在运行视图的「候选与合并」标签页补跑门禁后才可完成正式审阅与双 SHA 合并。
               </p>
             )}
-            {workflowAdvisories.length > 0 && (
-              <div className="wf-preview-advisories">
-                {workflowAdvisories.map((adv, idx) => (
-                  <div className="warning-banner" role="status" key={`${adv.code}-${idx}`}>
-                    <strong>{adv.title}</strong>：{adv.message}
-                  </div>
-                ))}
-              </div>
-            )}
+            {advisories}
           </>
         ) : (
           <div className="workflow-preview-strip">
@@ -413,15 +417,7 @@ export function StudioComposer({
                 })}
               </div>
             )}
-            {workflowAdvisories.length > 0 && (
-              <div className="wf-preview-advisories">
-                {workflowAdvisories.map((adv, idx) => (
-                  <div className="warning-banner" role="status" key={`${adv.code}-${idx}`}>
-                    <strong>{adv.title}</strong>：{adv.message}
-                  </div>
-                ))}
-              </div>
-            )}
+            {advisories}
           </div>
         )}
           </div>

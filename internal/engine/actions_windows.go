@@ -5,9 +5,26 @@ import (
 	"encoding/json"
 	"time"
 
+	"nice.studio/mygo/internal/candidate"
 	"nice.studio/mygo/internal/consent"
 	"nice.studio/mygo/internal/storedb"
 )
+
+func pendingProtection(c, p Obj) bool {
+	if protectedAuthorized(c) {
+		return false
+	}
+	var paths []string
+	if json.Unmarshal([]byte(str(c["protected_paths_touched_json"])), &paths) != nil || len(paths) == 0 {
+		return false
+	}
+	for _, path := range paths {
+		if path == "" {
+			return false
+		}
+	}
+	return jsonText(paths) == jsonText(p["expected_protected_paths"])
+}
 
 func (s *Server) candidateRPC(ctx context.Context, method string, p Obj) (Obj, error) {
 	mid, cid := str(p["mission_id"]), str(p["candidate_id"])
@@ -20,7 +37,8 @@ func (s *Server) candidateRPC(ctx context.Context, method string, p Obj) (Obj, e
 		if limit <= 0 {
 			limit = 60000
 		}
-		result, e := s.operation(ctx, s.repo, "candidate.page", Obj{"base": c["target_base_commit_sha"], "head": c["candidate_head_sha"], "offset": num(p["offset_chars"]), "limit": limit})
+		page := candidate.Page{Range: candidate.Range{Base: str(c["target_base_commit_sha"]), Head: str(c["candidate_head_sha"])}, Offset: num(p["offset_chars"]), Limit: limit}
+		result, e := gitOperation(s, ctx, s.repo, "candidate.page", page.Read)
 		if e != nil {
 			return nil, e
 		}
@@ -65,8 +83,7 @@ func (s *Server) candidateRPC(ctx context.Context, method string, p Obj) (Obj, e
 			return nil, e
 		}
 		s.flowIdle("")
-		s.notify(mid)
-		d, e := s.detail(mid)
+		d, e := s.notify(mid)
 		if e != nil {
 			return nil, e
 		}
@@ -119,55 +136,62 @@ func (s *Server) candidateRPC(ctx context.Context, method string, p Obj) (Obj, e
 		if e = s.verifyCandidate(ctx, c); e != nil {
 			return nil, e
 		}
-		busy, e := s.one("SELECT 1 FROM workflow_merge_authorizations WHERE mission_id=? AND status IN ('executing_git','ref_landed')", mid)
+		busy, err := s.one("SELECT 1 FROM workflow_merge_authorizations WHERE mission_id=? AND status IN ('executing_git','ref_landed')", mid)
+		if err != nil {
+			return nil, err
+		}
+		target, err := s.git(ctx, s.repo, "rev-parse", "refs/heads/"+s.branch)
+		if err != nil || target != c["target_base_commit_sha"] {
+			return nil, fail("HASH_MISMATCH", "目标分支已移动。")
+		}
+		choice, ok := p["approved"].(bool)
+		if !ok {
+			return nil, fail("NATIVE_AUTH_REQUIRED", "受保护路径确认已失效。")
+		}
+		expectedHead, _ := p["expected_candidate_head_sha"].(string)
+		expectedBase, _ := p["expected_target_base_sha"].(string)
+		decision := (consent.Protected{Approve: &choice, Native: p["human_confirmed_native_dialog"] == true,
+			Pending: pendingProtection(c, p), Head: str(c["candidate_head_sha"]), Base: target, ExpectedHead: expectedHead, ExpectedBase: expectedBase, Busy: busy != nil}).Route()
+		if decision.Route == "" {
+			return nil, fail(decision.Code, "受保护路径确认已失效。")
+		}
+		approved := decision.Route == "approve"
+		status, auth := "rejected", ""
+		if approved {
+			status, auth = "active", protectedBinding(c)
+		}
+		e = s.tx(func(db *storedb.DB) error {
+			err := flowWriteOne(db, `UPDATE workflow_candidates SET status=?,protected_auth_sha256=?,updated_at=?
+				WHERE mission_id=? AND candidate_id=? AND status=? AND candidate_head_sha=? AND target_base_commit_sha=?
+				AND protected_paths_touched_json=? AND protected_auth_sha256=?
+				AND EXISTS(SELECT 1 FROM missions WHERE mission_id=? AND owner_generation=?)
+				AND NOT EXISTS(SELECT 1 FROM workflow_merge_authorizations WHERE mission_id=? AND status IN ('executing_git','ref_landed'))`,
+				status, auth, now(), mid, cid, c["status"], c["candidate_head_sha"], target, c["protected_paths_touched_json"], c["protected_auth_sha256"], mid, gen, mid)
+			if err == nil && !approved {
+				err = denyCandidateNodes(db, mid, cid)
+			}
+			return err
+		})
 		if e != nil {
 			return nil, e
 		}
-		target, e := s.git(ctx, s.repo, "rev-parse", "refs/heads/"+s.branch)
-		if e != nil || target != c["target_base_commit_sha"] {
-			return nil, fail("HASH_MISMATCH", "目标分支已移动。")
-		}
-		result, e := consent.Decide("consent.protected", []byte(jsonText(Obj{"Approve": p["approved"], "Native": p["human_confirmed_native_dialog"], "Pending": str(c["protected_paths_touched_json"]) != "[]" && str(c["protected_auth_sha256"]) == "", "Head": c["candidate_head_sha"], "Base": target, "ExpectedHead": p["expected_candidate_head_sha"], "ExpectedBase": p["expected_target_base_sha"], "Busy": busy != nil})))
-		decision := decode(jsonText(result))
-		if e != nil || str(decision["route"]) == "" {
-			code := str(decision["code"])
-			if code == "" {
-				code = "NATIVE_AUTH_REQUIRED"
-			}
-			return nil, fail(code, "受保护路径确认已失效。")
-		}
-		if decision["route"] == "approve" {
-			c["protected_auth_sha256"] = protectedBinding(c)
-			if e = s.exec("UPDATE workflow_candidates SET protected_auth_sha256=?,updated_at=? WHERE candidate_id=? AND candidate_head_sha=? AND status='active'", c["protected_auth_sha256"], now(), cid, c["candidate_head_sha"]); e != nil {
-				return nil, e
-			}
-			if e = s.runGates(ctx, c); e != nil {
-				return nil, e
-			}
-			if e = s.resumeGated(mid, cid, gen); e != nil {
-				return nil, e
-			}
-		} else {
-			if e = s.exec("UPDATE workflow_candidates SET status='rejected',updated_at=? WHERE candidate_id=?", now(), cid); e != nil {
-				return nil, e
-			}
-			if e = s.exec("UPDATE workflow_node_runs SET status='awaiting_human',error_code='PROTECTED_PATH_DENIED' WHERE candidate_id=? AND status='awaiting_approval'", cid); e != nil {
-				return nil, e
+		if approved {
+			c["status"], c["protected_auth_sha256"] = status, auth
+			if e = s.runGates(ctx, c); e == nil {
+				e = s.resumeGated(mid, cid, gen)
 			}
 		}
-		d, e := s.detail(mid)
-		if e == nil {
-			d["protected_path_decision"] = Obj{"approved": p["approved"], "candidate_id": cid}
-		}
-		return d, e
 	default:
 		return nil, fail("UNKNOWN_METHOD", "未知候选操作。")
 	}
-	s.notify(mid)
+	d, readErr := s.notify(mid)
 	if e != nil {
 		return nil, e
 	}
-	return s.detail(mid)
+	if readErr == nil && method == "authorize_workflow_candidate_protected_paths" {
+		d["protected_path_decision"] = Obj{"approved": p["approved"], "candidate_id": cid}
+	}
+	return d, readErr
 }
 
 func (s *Server) configure(ctx context.Context, mid string, gen int, p Obj) (Obj, error) {
@@ -183,7 +207,7 @@ func (s *Server) configure(ctx context.Context, mid string, gen int, p Obj) (Obj
 	if e != nil {
 		return nil, e
 	}
-	if len(commands) == 0 || p["gate_commands_confirmed_native_dialog"] != true && !(len(commands) == 1 && jsonText(obj(commands[0])["argv"]) == `["nice:check-web"]`) {
+	if len(commands) == 0 || p["gate_commands_confirmed_native_dialog"] != true && !webCommands(commands) {
 		return nil, fail("NATIVE_AUTH_REQUIRED", "需要先确认测试命令。")
 	}
 	snap["gate_commands"], snap["gate_commands_sha256"], snap["gate_source"] = commands, hash, "manual"
@@ -194,7 +218,7 @@ func (s *Server) configure(ctx context.Context, mid string, gen int, p Obj) (Obj
 	}
 	e = s.tx(func(db *storedb.DB) error {
 		for _, c := range candidates {
-			if e := invalidateCandidate(db, c["candidate_id"]); e != nil {
+			if e := invalidateCandidate(db, c["candidate_id"], "REPLACED"); e != nil {
 				return e
 			}
 		}

@@ -1,11 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import type { IterationChoice, IterationPreview, MissionSummaryDto, RetentionPolicy, WorkflowCandidateDto,
   WorkflowRunDetailDto } from "../../shared/types";
-import { canContinue, versionName } from "../../shared/iteration";
+import { canContinue, versionName, VERIFICATION_LABELS, RETENTION_LABELS } from "../../shared/iteration";
 import "./iteration.css";
 
-const resultNames = { passed: "上次通过", failed: "上次未通过", unverified: "上次待验证" };
-const policyNames = { keep: "必须保留", flexible: "允许调整", retired: "已废弃" };
 const recommendationNames = { keep: "沿用", replace: "替换", retire: "废弃" };
 const deliveryLabels: Record<string, string> = {
   auto_merge: "手动确认合并", candidate: "只保留候选", confirm: "手动确认合并", competition: "手动选版合并",
@@ -143,13 +141,12 @@ export function IterationPanel({ summary, run, source, onSource, wish, setWish, 
             {recommendationNames[item.recommendation.kind]} · {item.recommendation.reason}
           </small>}
         </span>
-        <small>{resultNames[item.previous_status]}</small>
+        <small>上次{VERIFICATION_LABELS[item.previous_status]}</small>
         <select className="nice-select" aria-label={"保留方式 · " + item.requirement}
           value={policies[item.id] ?? ""} disabled={busy}
           onChange={e => setPolicy(item.id, e.target.value)}>
-          <option value="">跟随建议 · {policyNames[item.recommendation?.policy ?? item.policy]}</option>
-          <option value="keep">必须保留</option><option value="flexible">允许调整</option>
-          <option value="retired">已废弃</option>
+          <option value="">跟随建议 · {RETENTION_LABELS[item.recommendation?.policy ?? item.policy]}</option>
+          {Object.entries(RETENTION_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
       </label>)}
     </details>}

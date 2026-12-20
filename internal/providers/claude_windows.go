@@ -77,7 +77,7 @@ func (s *session) claude(argv []string) error {
 		return invalid
 	}
 	var content any = s.Prompt
-	if len(s.Images)+len(s.InlineImages) > 0 {
+	if len(s.InlineImages) > 0 {
 		blocks, e := s.blocks()
 		if e != nil {
 			return e

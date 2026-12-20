@@ -1,20 +1,14 @@
 package worker
 
 import (
-	"math"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"unicode/utf8"
-
-	"nice.studio/mygo/internal/missiondb"
 )
 
 var (
-	versionHeadPattern    = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
 	iterationTokenPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	iterationKeyPattern   = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
-	wishNodePattern       = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 )
 
 func (c *Client) iterationAction(method string, args []any) object {
@@ -55,8 +49,7 @@ func (c *Client) iterationAction(method string, args []any) object {
 	payload["workspace_handle"] = c.live.handle
 	switch method {
 	case "getProjectBill":
-		bill, err := missiondb.Bill(filepath.Join(c.data, "state"), asString(c.workspace["repo_root"]),
-			asString(c.workspace["repo_common_dir"]), asString(c.workspace["repo_common_dir_sha256"]), asString(arg))
+		bill, err := c.request("project_bill", payload, requestLimit)
 		if err != nil {
 			return fail(&bridgeError{"BILL_UNAVAILABLE", "读取当前项目的任务账单失败，请确认任务和数据目录仍然可用。"})
 		}
@@ -86,7 +79,7 @@ func (c *Client) versionRef(input any) object {
 
 func validCandidateRef(ref object) bool {
 	id, head := asString(ref["candidate_id"]), asString(ref["candidate_head_sha"])
-	return iterationKeyPattern.MatchString(id) && versionHeadPattern.MatchString(head)
+	return iterationKeyPattern.MatchString(id) && gitSHAPattern.MatchString(head)
 }
 
 func validIterationChoice(input any, launch bool) bool {
@@ -126,9 +119,9 @@ func validIterationChoice(input any, launch bool) bool {
 
 func (c *Client) wishAction(method string, args []any, payload object) object {
 	invalidWish := &bridgeError{"INVALID_WISH", "任务状态或续改设置已变化，请刷新后重新提交。"}
-	generation, numeric := argAt(args, 1).(float64)
+	generation, numeric := safeJSONInt(argAt(args, 1))
 	request := asString(argAt(args, 2))
-	if !numeric || generation < 0 || generation > (1<<53)-1 || generation != math.Trunc(generation) ||
+	if !numeric ||
 		strings.TrimSpace(request) == "" || utf8.RuneCountInString(request) > 2000 {
 		return fail(invalidWish)
 	}
@@ -151,11 +144,11 @@ func (c *Client) wishAction(method string, args []any, payload object) object {
 	}
 	payload["node_id"] = node
 	if node != nil {
-		if !wishNodePattern.MatchString(asString(node)) {
+		if !shortIDPattern.MatchString(asString(node)) {
 			return fail(invalidWish)
 		}
-		if c.live.modelsDisabled {
-			return fail(&bridgeError{"LIVE_MODELS_DISABLED", "真实模型调用已关闭。"})
+		if err := c.requireLiveModelsEnabled(); err != nil {
+			return fail(err)
 		}
 		return c.iterationMission("add_requirement", payload, asString(payload["mission_id"]))
 	}
@@ -205,8 +198,8 @@ func (c *Client) confirmIterationCompetition(payload, choice object) error {
 }
 
 func (c *Client) requireIterationLaunch() error {
-	if c.workspace["git_isolation_ok"] != true {
-		return &bridgeError{"WORKSPACE_UNSAFE", "此仓库未通过 Git 隔离检查，请查看工作区提醒。"}
+	if err := c.requireSafeWorkspace(); err != nil {
+		return err
 	}
 	return c.requireLiveModel()
 }
@@ -222,9 +215,6 @@ func (c *Client) iterationMission(method string, payload object, expectedID stri
 		} else if asString(summary["mission_id"]) != expectedID {
 			err = &bridgeError{"MISSION_MISMATCH", "返回的任务与当前任务不一致，请刷新任务列表。"}
 		}
-		if err == nil && !c.registerLiveDetail(detail) {
-			err = &bridgeError{"WORKSPACE_MISMATCH", "任务所属的工作区已变更，请刷新任务列表。"}
-		}
 	}
-	return envelope(detail, err, "mission")
+	return c.missionResult(detail, err)
 }

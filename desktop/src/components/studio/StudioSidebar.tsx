@@ -1,3 +1,4 @@
+import { BUILTIN_PRESET_ID } from "../../shared/types";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Add, BranchUp, Folder, FolderAdd, Nodes, Trash, PenSquare, ChevronDown } from "reicon-react";
 import type { MissionStudioState } from "../../state/missionState";
@@ -139,7 +140,7 @@ export function StudioSidebar({
         >
           {studio.presets.map((p) => (
             <option key={p.preset_id} value={p.preset_id}>
-              {p.preset_id === "default-three-model-loop" ? "默认四阶段协作" : p.name}
+              {p.preset_id === BUILTIN_PRESET_ID ? "默认四阶段协作" : p.name}
             </option>
           ))}
         </select>
@@ -188,7 +189,7 @@ export function StudioSidebar({
           </form>
         )}
 
-        {studio.selectedPresetId !== "default-three-model-loop" && !showPresetSave && (
+        {studio.selectedPresetId !== BUILTIN_PRESET_ID && !showPresetSave && (
           <button
             type="button"
             className="btn-ghost is-danger intent-reveal"

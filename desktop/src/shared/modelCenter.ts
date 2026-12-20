@@ -1,4 +1,4 @@
-import { ACTIVE_PROVIDERS, isValidModelId, type ModelCatalogEntry, type ModelProvider,
+import { ACTIVE_PROVIDERS, MODEL_ID_HINT, isValidModelId, type ModelCatalogEntry, type ModelProvider,
   type ProviderStatusDto, type StageModelSelection } from "./types";
 
 const labels = {
@@ -29,19 +29,24 @@ export function filterModels(models: ModelCatalogEntry[], query: string) {
   });
 }
 
-export function pickModel(entry: ModelCatalogEntry, current: StageModelSelection): StageModelSelection {
+export function pickModel(entry: ModelCatalogEntry, current?: StageModelSelection): StageModelSelection {
   const levels = entry.supported_reasoning_levels;
   return { provider: entry.provider, native_model: entry.native_model, is_custom: false,
-    reasoning_level: levels.includes(current.reasoning_level) ? current.reasoning_level : levels[0] ?? "medium" };
+    reasoning_level: current && levels.includes(current.reasoning_level) ? current.reasoning_level : levels[0] ?? "medium" };
 }
 
-export function changeProvider(catalog: ModelCatalogEntry[], provider: ModelProvider, current: StageModelSelection) {
-  const first = catalog.find(item => item.provider === provider && item.available);
-  return first ? pickModel(first, current) : { ...current, provider, native_model: "", is_custom: true };
+// The node editor keeps catalog entries visible and starts at the first level.
+// The model center keeps the current level and only suggests available models.
+export function changeProvider(catalog: ModelCatalogEntry[], provider: ModelProvider, current?: StageModelSelection): StageModelSelection {
+  const first = catalog.find(item => item.provider === provider && item.available)
+    ?? (!current && catalog.find(item => item.provider === provider));
+  return first ? pickModel(first, current) : {
+    provider, native_model: "", is_custom: true, reasoning_level: current?.reasoning_level ?? "medium",
+  };
 }
 
 export function stageIssue(sel: StageModelSelection, catalog: ModelCatalogEntry[]) {
-  if (!isValidModelId(sel.native_model)) return "模型 ID 需为 1–80 位字母、数字或 . _ : / -";
+  if (!isValidModelId(sel.native_model)) return MODEL_ID_HINT;
   const model = catalog.find(m => m.provider === sel.provider && m.native_model === sel.native_model && m.available);
   if (!model && !sel.is_custom) return "未检测到此模型，请重新选择或使用自定义 ID";
   if (model?.supported_reasoning_levels.length && !model.supported_reasoning_levels.includes(sel.reasoning_level)) {

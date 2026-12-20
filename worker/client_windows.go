@@ -22,7 +22,6 @@ const (
 	maxFrameBytes = 1 << 20
 	maxPending    = 32
 	requestLimit  = 45 * time.Second
-	workspaceID   = "w_local_demo"
 )
 
 type object = map[string]any
@@ -67,11 +66,6 @@ type Client struct {
 	live        *liveSession
 }
 
-// New starts Nice's bundled supervisor. Only the offline simulation is exposed by Call.
-func New(backendDir, dataDir string, emit func(string)) (*Client, error) {
-	return startWorker(backendDir, dataDir, emit, nil)
-}
-
 func startWorker(backendDir, dataDir string, emit func(string), live *liveSession) (*Client, error) {
 	backend, err := existingDirectory(backendDir)
 	if err != nil {
@@ -86,66 +80,47 @@ func startWorker(backendDir, dataDir string, emit func(string), live *liveSessio
 			return nil, fmt.Errorf("拒绝加载重定向的运行组件。%s", file)
 		}
 	}
-	environment, err := demoEnvironment()
+	environment, err := workerEnvironment()
 	if err != nil {
 		return nil, err
 	}
-	if live != nil {
-		environment, err = liveEnvironment(environment)
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	data, err := filepath.Abs(dataDir)
 	if err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(data, 0700); err != nil {
-		return nil, fmt.Errorf("创建演示数据目录: %w", err)
+		return nil, fmt.Errorf("创建应用数据目录: %w", err)
 	}
 	data, err = existingDirectory(data)
 	if err != nil {
 		return nil, err
 	}
 	if pathsOverlap(backend, data) {
-		return nil, errors.New("演示数据目录必须和 Go 后端目录分开")
+		return nil, errors.New("应用数据目录必须和 Go 后端目录分开")
 	}
-	lock, err := lockDemoData(filepath.Join(data, "demo.lock"))
+	lock, err := lockData(filepath.Join(data, "demo.lock"))
 	if err != nil {
 		return nil, err
 	}
+	var scratch string
 	started := false
 	defer func() {
 		if !started {
+			if scratch != "" {
+				cleanScratch(data, scratch)
+			}
 			lock.Close()
 		}
 	}()
-	var repo string
-	if live == nil {
-		repo, err = localDirectory(data, "离线演示项目")
-		if err != nil {
-			return nil, err
-		}
-	}
 	state, err := localDirectory(data, "state")
 	if err != nil {
 		return nil, err
 	}
-	scratch, err := os.MkdirTemp(data, "worker-tmp-")
+	scratch, err = os.MkdirTemp(data, "worker-tmp-")
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if !started {
-			cleanScratch(data, scratch)
-		}
-	}()
-
 	args := []string{"--parent-pid", strconv.Itoa(os.Getpid()), "--state-root", state}
-	if live == nil {
-		args = append(args, "--mock-mode")
-	}
 	cmd := exec.Command(launcher, args...)
 	cmd.WaitDelay = time.Second
 	cmd.Dir = backend
@@ -161,8 +136,8 @@ func startWorker(backendDir, dataDir string, emit func(string), live *liveSessio
 		stdin.Close()
 		return nil, err
 	}
-	log := &diagnostics{}
-	cmd.Stdout, cmd.Stderr = childOutput, log
+
+	cmd.Stdout, cmd.Stderr = childOutput, io.Discard
 	if err := cmd.Start(); err != nil {
 		stdin.Close()
 		output.Close()
@@ -172,7 +147,7 @@ func startWorker(backendDir, dataDir string, emit func(string), live *liveSessio
 	childOutput.Close()
 	started = true
 	c := &Client{
-		process: cmd, stdin: stdin, data: data, repo: repo, emit: emit, backend: backend, live: live,
+		process: cmd, stdin: stdin, data: data, emit: emit, backend: backend, live: live,
 		stopReads: make(chan struct{}), exited: make(chan struct{}),
 		writes: make(chan []byte, maxPending), events: make(chan string, 64),
 		pending: make(map[uint64]chan response),
@@ -194,11 +169,6 @@ func startWorker(backendDir, dataDir string, emit func(string), live *liveSessio
 			message := "Go 工作进程 已退出。"
 			if waitErr != nil {
 				message += " " + waitErr.Error()
-			}
-			if detail := strings.TrimSpace(string(log.tail)); detail != "" {
-				if c.live == nil {
-					message += " " + detail
-				}
 			}
 			c.publish(object{"type": "workflow_worker_status", "connected": false,
 				"error": &bridgeError{"BRIDGE_CLOSED", message}})
@@ -268,17 +238,6 @@ func cleanScratch(data, scratch string) {
 	}
 }
 
-type diagnostics struct{ tail []byte }
-
-func (d *diagnostics) Write(p []byte) (int, error) {
-	const limit = 4096
-	d.tail = append(d.tail, p...)
-	if len(d.tail) > limit {
-		d.tail = append(d.tail[:0], d.tail[len(d.tail)-limit:]...)
-	}
-	return len(p), nil
-}
-
 func (c *Client) writeRequests() {
 	for {
 		select {
@@ -321,21 +280,42 @@ func (c *Client) readResponses(output *os.File) {
 }
 
 func (c *Client) forwardEvent(frame response) {
-	if c.live != nil && !c.live.acceptEvent(c, frame) {
-		return
-	}
-	payload := frame.Payload
+	p := frame.Payload
 	switch frame.Event {
-	case "mission_event":
-		c.publish(object{"type": "mission_events_batch", "mission_handle": payload["mission_handle"],
-			"events": []any{payload["event"]}})
-	case "mission_events_batch":
-		c.publish(object{"type": frame.Event, "mission_handle": payload["mission_handle"], "events": payload["events"]})
-	case "approval_requested":
-		c.publish(object{"type": frame.Event, "approval": payload["approval"]})
+	case "web_check":
+		go c.runWebCheck(p)
 	case "mission_state_changed":
-		c.publish(object{"type": frame.Event, "detail": payload["detail"]})
+		if c.registerLiveDetail(asObject(p["detail"])) {
+			c.publish(object{"type": frame.Event, "detail": p["detail"]})
+		}
+	case "speech_available":
+		if c.live == nil {
+			return
+		}
+		c.workspaceMu.Lock()
+		_, known := c.live.missions[asString(p["mission_handle"])]
+		bound := known && c.live.handle != "" && c.live.handle == p["workspace_handle"]
+		c.workspaceMu.Unlock()
+		if bound {
+			hint := object{"type": "speech_available"}
+			forwardKeys(p, hint, "workspace_handle", "mission_handle", "owner_generation", "cursor")
+			c.publish(hint)
+		}
+	case "mission_event", "mission_events_batch":
+		if !c.knowsMission(p["mission_handle"]) {
+			return
+		}
+		events := p["events"]
+		if frame.Event == "mission_event" {
+			events = []any{p["event"]}
+		}
+		c.publish(object{"type": "mission_events_batch", "mission_handle": p["mission_handle"], "events": events})
+	case "approval_requested":
+		if c.knowsMission(asObject(p["approval"])["mission_handle"]) {
+			c.publish(object{"type": frame.Event, "approval": p["approval"]})
+		}
 	}
+
 }
 
 func (c *Client) publish(event object) {
@@ -343,7 +323,7 @@ func (c *Client) publish(event object) {
 		return
 	}
 	// Timeline entries can be reloaded from the DB if WebView is briefly busy.
-	if event["type"] == "mission_events_batch" && len(c.events) >= cap(c.events)/2 {
+	if (event["type"] == "mission_events_batch" || event["type"] == "speech_available") && len(c.events) >= cap(c.events)/2 {
 		return
 	}
 	if encoded, err := json.Marshal(event); err == nil {
@@ -409,30 +389,28 @@ func (c *Client) request(method string, params object, timeout time.Duration) (o
 	case <-c.stopReads:
 		return nil, closed
 	}
+	var frame response
 	select {
-	case frame := <-waiting:
-		if frame.OK {
-			return frame.Result, nil
-		}
-		if frame.Error != nil {
-			return nil, frame.Error
-		}
-		return nil, &bridgeError{"WORKER_ERROR", "Go 工作进程 返回了无效的错误响应。"}
+	case frame = <-waiting:
 	case <-ctx.Done():
 		return nil, timedOut
 	case <-c.stopReads:
 		select {
-		case frame := <-waiting:
-			if frame.OK {
-				return frame.Result, nil
-			}
-			if frame.Error != nil {
-				return nil, frame.Error
+		case frame = <-waiting:
+			if !frame.OK && frame.Error == nil {
+				return nil, closed
 			}
 		default:
+			return nil, closed
 		}
-		return nil, closed
 	}
+	if frame.OK {
+		return frame.Result, nil
+	}
+	if frame.Error != nil {
+		return nil, frame.Error
+	}
+	return nil, &bridgeError{"WORKER_ERROR", "Go 工作进程 返回了无效的错误响应。"}
 }
 
 // Close asks the supervisor to clean up the whole Windows Job before closing the session.

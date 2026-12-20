@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { BUILTIN_PRESET_ID, type WorkflowPresetDraft } from "../../shared/types";
+import { useEffect, useEffectEvent, useMemo, useState } from "react";
 import { AlertTriangle, ChevronLeft, Edit, Layers, Redo, SidebarRight, Undo } from "reicon-react";
 import type { ModelOption } from "../../state/missionState";
 import type {
@@ -6,6 +7,8 @@ import type {
   MissionPreset,
   StageId,
   StageModelSelection,
+  WorkflowAdvisory,
+  WorkflowValidationIssue,
   WorkflowGraphDto,
   WorkflowNodeDto,
   WorkflowNodeKind,
@@ -17,6 +20,7 @@ import {
   createWorkflowFromTemplate,
   createWorkflowNode,
   deriveStageModelsFromWorkflow,
+  removeFromGraph,
   snapToWorkflowGrid,
   validateWorkflowGraph,
   WORKFLOW_NODE_META,
@@ -25,7 +29,8 @@ import {
 } from "../../shared/workflowGraph";
 import { NiceIcon } from "../ui/NiceIcon";
 import { PopupMenu, type PopupMenuItem } from "../ui/PopupMenu";
-import { NODE_HEIGHT, NODE_KIND_ICON, NODE_WIDTH, WorkflowCanvas } from "./WorkflowCanvas";
+import { NODE_KIND_ICON } from "./nodeKinds";
+import { NODE_HEIGHT, NODE_WIDTH, WorkflowCanvas } from "./WorkflowCanvas";
 import { ModalDialog } from "../ui/ModalDialog";
 import { useWorkflowDraft } from "./useWorkflowDraft";
 import { NodeInspector } from "./NodeInspector";
@@ -39,16 +44,9 @@ interface WorkflowEditorProps {
   onCheckModels: () => void;
   isBusy: boolean;
   errorBanner: BridgeErrorPayload | null;
-  onSaveWorkflowPreset: (payload: {
-    preset_id?: string;
-    name: string;
-    stage_models: Record<StageId, StageModelSelection>;
-    workflow: WorkflowGraphDto;
-  }) => Promise<boolean>;
+  onSaveWorkflowPreset: (payload: WorkflowPresetDraft) => Promise<boolean>;
   onClose: () => void;
 }
-
-const BUILTIN_PRESET_ID = "default-three-model-loop";
 
 export function WorkflowEditor({
   activePreset,
@@ -82,6 +80,22 @@ export function WorkflowEditor({
   const advisories = useMemo(() => analyzeWorkflowAdvisories(graph), [graph]);
   const firstStructuralError = validation.issues.find((item) => item.code !== "EMPTY_GRAPH") ?? null;
   const activeAdvisory = advisories.length > 0 ? advisories[advisoryFocusIdx % advisories.length] : null;
+
+  const problem = firstStructuralError ?? activeAdvisory;
+
+  function focusProblem(item: WorkflowValidationIssue | WorkflowAdvisory, from: "bar" | "inspector") {
+    if (from === "bar") setCompact(false);
+    if ("edge_ids" in item && item.edge_ids.length) {
+      setSelectedEdgeId(item.edge_ids[0]);
+      setSelectedNodeId(null);
+    } else if (item.node_ids.length) {
+      setSelectedNodeId(item.node_ids[0]);
+      setSelectedEdgeId(null);
+    } else if (from === "inspector") {
+      return;
+    }
+    resetCanvas(r => r + 1);
+  }
 
   const insertNode = (node: WorkflowNodeDto, dropped = false) => {
     // Keep explicit drops where the pointer landed. Find free space for clicks and copies.
@@ -141,29 +155,7 @@ export function WorkflowEditor({
   };
 
   const deleteNode = (nodeId: string) => {
-    setGraph((prev) => ({
-      ...prev,
-      nodes: prev.nodes
-        .filter((n) => n.node_id !== nodeId)
-        .map((n) => {
-          const nextSelected = n.selected_source_node_ids?.filter((sid) => sid !== nodeId);
-          const clearRework = n.rework_target_node_id === nodeId;
-          return {
-            ...n,
-            ...(n.selected_source_node_ids
-              ? {
-                  selected_source_node_ids: nextSelected && nextSelected.length > 0 ? nextSelected : undefined,
-                  candidate_source_policy:
-                    n.candidate_source_policy === "explicit" && (!nextSelected || nextSelected.length === 0)
-                      ? "auto"
-                      : n.candidate_source_policy,
-                }
-              : {}),
-            ...(clearRework ? { rework_target_node_id: undefined, max_rework_rounds: undefined } : {}),
-          };
-        }),
-      edges: prev.edges.filter((e) => e.source_node_id !== nodeId && e.target_node_id !== nodeId),
-    }));
+    setGraph(prev => removeFromGraph(prev, "node", nodeId));
     if (selectedNodeId === nodeId) setSelectedNodeId(null);
   };
 
@@ -183,33 +175,7 @@ export function WorkflowEditor({
   };
 
   const deleteEdge = (edgeId: string) => {
-    setGraph((prev) => {
-      const removed = prev.edges.find((e) => e.edge_id === edgeId);
-      const nextEdges = prev.edges.filter((e) => e.edge_id !== edgeId);
-      if (!removed) return { ...prev, edges: nextEdges };
-      return {
-        ...prev,
-        edges: nextEdges,
-        nodes: prev.nodes.map((n) => {
-          if (n.node_id !== removed.target_node_id) return n;
-          const nextSelected = n.selected_source_node_ids?.filter((sid) => sid !== removed.source_node_id);
-          const clearRework = n.rework_target_node_id === removed.source_node_id;
-          return {
-            ...n,
-            ...(n.selected_source_node_ids
-              ? {
-                  selected_source_node_ids: nextSelected && nextSelected.length > 0 ? nextSelected : undefined,
-                  candidate_source_policy:
-                    n.candidate_source_policy === "explicit" && (!nextSelected || nextSelected.length === 0)
-                      ? "auto"
-                      : n.candidate_source_policy,
-                }
-              : {}),
-            ...(clearRework ? { rework_target_node_id: undefined, max_rework_rounds: undefined } : {}),
-          };
-        }),
-      };
-    });
+    setGraph(prev => removeFromGraph(prev, "edge", edgeId));
     if (selectedEdgeId === edgeId) setSelectedEdgeId(null);
   };
 
@@ -252,6 +218,7 @@ export function WorkflowEditor({
 
   // Deletion and template changes can remove the focused element. Keep shortcuts
   // available on the document, leaving native typing history and modal dialogs alone.
+  const onShortcut = useEffectEvent(step);
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
       if (event.defaultPrevented || event.isComposing || event.altKey || !(event.ctrlKey || event.metaKey) ||
@@ -260,11 +227,11 @@ export function WorkflowEditor({
       const key = event.key.toLowerCase();
       if (key !== "z" && key !== "y") return;
       event.preventDefault();
-      step(key === "y" || event.shiftKey);
+      onShortcut(key === "y" || event.shiftKey);
     }
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
-  });
+  }, []);
 
   return (
     <section className="wf-editor-shell" aria-label="工作流编辑器"
@@ -293,46 +260,22 @@ export function WorkflowEditor({
         </div>
 
         <div className="wf-editor-bar-center">
-          {firstStructuralError ? (
+          {problem ? (
             <button
               type="button"
-              className="wf-status-error-btn" title={firstStructuralError.message}
+              className={firstStructuralError ? "wf-status-error-btn" : "wf-status-warn-btn"}
+              title={problem.message}
               onClick={() => {
-                setCompact(false);
-                resetCanvas(r => r + 1);
-                if (firstStructuralError.edge_ids.length > 0) {
-                  setSelectedEdgeId(firstStructuralError.edge_ids[0]);
-                  setSelectedNodeId(null);
-                } else if (firstStructuralError.node_ids.length > 0) {
-                  setSelectedNodeId(firstStructuralError.node_ids[0]);
-                  setSelectedEdgeId(null);
-                }
-              }}
-            >
-              <NiceIcon icon={AlertTriangle} />
-              <span>{firstStructuralError.message}</span>
-            </button>
-          ) : activeAdvisory ? (
-            <button
-              type="button"
-              className="wf-status-warn-btn"
-              title={activeAdvisory.message}
-              onClick={() => {
-                setCompact(false);
-                resetCanvas(r => r + 1);
-                if (activeAdvisory.node_ids.length > 0) {
-                  setSelectedNodeId(activeAdvisory.node_ids[0]);
-                  setSelectedEdgeId(null);
-                }
-                if (advisories.length > 1) {
+                focusProblem(problem, "bar");
+                if (!firstStructuralError && advisories.length > 1) {
                   setAdvisoryFocusIdx((idx) => (idx + 1) % advisories.length);
                 }
               }}
             >
               <NiceIcon icon={AlertTriangle} />
               <span>
-                {activeAdvisory.title}
-                {advisories.length > 1 ? ` (${(advisoryFocusIdx % advisories.length) + 1}/${advisories.length})` : ""}
+                {"title" in problem ? problem.title : problem.message}
+                {!firstStructuralError && advisories.length > 1 ? ` (${(advisoryFocusIdx % advisories.length) + 1}/${advisories.length})` : ""}
               </span>
             </button>
           ) : (
@@ -462,7 +405,7 @@ export function WorkflowEditor({
           onConnectNodes={connectNodes}
           onDeleteEdge={deleteEdge}
           onSelectNode={id => { setSelectedNodeId(id); resetCanvas(r => r + 1); }}
-          onSelectEdge={setSelectedEdgeId}
+          onSelectProblem={item => focusProblem(item, "inspector")}
         />
       </div>
       <ModalDialog open={confirmLeave} className="wf-leave-dialog" labelledBy="wf-leave-title"

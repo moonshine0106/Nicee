@@ -10,10 +10,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"nice.studio/mygo/internal/modelpolicy"
 )
 
-const liveModel = "openkodo/deepseek-v4.1-flash-1214"
-const liveProvider = "deepseek_harness"
+const liveModel = modelpolicy.OpenKodo
+const liveProvider = modelpolicy.DSH
 
 var previewTokenPattern = regexp.MustCompile(`^[0-9a-f]{48}$`)
 
@@ -38,7 +40,7 @@ func NewLive(backendDir, dataDir string, emit func(string), check func(map[strin
 // BindWorkspace accepts a path selected by the trusted host, never by the renderer.
 func (c *Client) BindWorkspace(path string, create bool) (any, error) {
 	if c.live == nil {
-		return c.Call("selectWorkspaceDialog", object{"args": []any{"open"}})
+		return nil, liveUnavailable("桌面会话未启动。")
 	}
 	decline := func(err error) (any, error) {
 		return object{"cancelled": false, "error": fail(err)["error"]}, nil
@@ -93,8 +95,8 @@ func liveUnavailable(message string) *bridgeError {
 }
 
 func (c *Client) discoverLive(handle any, background bool) (object, error) {
-	if c.live.modelsDisabled {
-		return nil, &bridgeError{"LIVE_MODELS_DISABLED", "真实模型调用已关闭。"}
+	if err := c.requireLiveModelsEnabled(); err != nil {
+		return nil, err
 	}
 	preview := handle == nil && background
 	payload := object{"preview": preview, "background": background}
@@ -117,9 +119,16 @@ func (c *Client) discoverLive(handle any, background bool) (object, error) {
 	return discovery, nil
 }
 
-func (c *Client) requireLiveModel() error {
+func (c *Client) requireLiveModelsEnabled() error {
 	if c.live.modelsDisabled {
 		return &bridgeError{"LIVE_MODELS_DISABLED", "真实模型调用已关闭。"}
+	}
+	return nil
+}
+
+func (c *Client) requireLiveModel() error {
+	if err := c.requireLiveModelsEnabled(); err != nil {
+		return err
 	}
 	c.workspaceMu.Lock()
 	ready := c.live.modelReady
@@ -149,34 +158,10 @@ func (s *liveSession) registerMission(summary object) bool {
 func (c *Client) registerLiveDetail(detail object) bool {
 	c.workspaceMu.Lock()
 	defer c.workspaceMu.Unlock()
-	return c.registerLiveDetailLocked(detail)
-}
-
-func (c *Client) registerLiveDetailLocked(detail object) bool {
 	if !strings.EqualFold(asString(asObject(detail["mission"])["repo_root"]), c.repo) {
 		return false
 	}
 	return c.live.registerMission(asObject(detail["summary"]))
-}
-
-func (s *liveSession) acceptEvent(c *Client, frame response) bool {
-	if frame.Event == "web_check" {
-		go c.runWebCheck(frame.Payload)
-		return false
-	}
-	c.workspaceMu.Lock()
-	defer c.workspaceMu.Unlock()
-	switch frame.Event {
-	case "mission_state_changed":
-		return c.registerLiveDetailLocked(asObject(frame.Payload["detail"]))
-	case "mission_event", "mission_events_batch":
-		_, known := s.missions[asString(frame.Payload["mission_handle"])]
-		return known
-	case "approval_requested":
-		_, known := s.missions[asString(asObject(frame.Payload["approval"])["mission_handle"])]
-		return known
-	}
-	return false
 }
 
 func (c *Client) runWebCheck(payload object) {
@@ -207,35 +192,6 @@ func (c *Client) CloseWebPreview(token string) error {
 	return err
 }
 
-func (c *Client) callLiveAction(method string, args []any) object {
-	arg := argAt(args, 0)
-	switch method {
-	case "legacyHistory":
-		return c.legacyHistory(arg)
-	case "openWorkspace":
-		if err := c.requireWorkspace(arg); err != nil {
-			return fail(err)
-		}
-		path, err := existingDirectory(c.repo)
-		if err != nil || !strings.EqualFold(path, c.repo) {
-			return fail(&bridgeError{"OPEN_WORKSPACE_FAILED", "工作目录已移动，请重新选择。"})
-		}
-		return object{"ok": true, "path": path}
-	case "webResult":
-		return c.webResult(arg, argAt(args, 1), asString(argAt(args, 2)), argAt(args, 3))
-	case "configureWorkflowGates":
-		return c.configureWorkflowGates(args)
-	case "getProjectBill", "advanceQueue", "projectNotes", "getVersionFileChanges", "submitWish", "previewIteration":
-		return c.iterationAction(method, args)
-	case "confirmWorkflowCandidateMerge", "rebaseWorkflowCandidate", "resolveWorkflowConflict", "runWorkflowCandidateReview", "runWorkflowCandidateGates":
-		return c.mergeAction(method, args)
-	case "recoverMission", "recoverWorkflowWriteNode", "resumeWorkflowQuotaNode", "getProjectPolicy", "signProjectPolicy", "revokeProjectPolicy", "authorizeWorkflowCandidateProtectedPaths":
-		return c.recoveryAction(method, args)
-	default:
-		return fail(liveUnavailable("这个操作尚未接入当前版本。"))
-	}
-}
-
 func (c *Client) webResult(handle, candidateID any, action string, expectedHead any) object {
 	unavailable := &bridgeError{"WEB_PREVIEW_UNAVAILABLE", "无法打开该版本，请刷新任务后重试。"}
 	if asString(candidateID) == "" {
@@ -245,16 +201,11 @@ func (c *Client) webResult(handle, candidateID any, action string, expectedHead 
 	if err != nil {
 		return fail(err)
 	}
-	detail, err := c.request("get_mission_detail", payload, requestLimit)
+	detail, err := c.fetchMissionDetail(payload)
 	if err != nil {
 		return fail(err)
 	}
-	candidates, _ := asObject(detail["workflow_run"])["candidates"].([]any)
-	for _, item := range candidates {
-		candidate := asObject(item)
-		if candidate["candidate_id"] != candidateID || candidate["mission_id"] != payload["mission_id"] {
-			continue
-		}
+	if candidate := findCandidate(detail, payload["mission_id"], asString(candidateID)); candidate != nil {
 		head := asString(candidate["candidate_head_sha"])
 		if head == "" || (expectedHead != nil && asString(expectedHead) != head) {
 			return fail(&bridgeError{"STALE_VERSION", "版本已更新，请重新选择。"})

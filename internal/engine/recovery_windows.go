@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
@@ -56,12 +57,14 @@ func (r *flowRun) claim(db *storedb.DB, m Obj) error {
 	if s.flowOwned(m) {
 		return nil
 	}
-	result, e := taskstate.Handle(db, "task.advance_generation", []byte(jsonText(Obj{"mission_id": r.mid, "now": now(), "generation": r.gen,
-		"worker_pid": s.workerPID, "worker_create_time_ns": s.workerTime, "supervisor_pid": s.supervisorPID, "supervisor_create_time_ns": s.supervisorTime, "reset_job_tree_cleaned": true})))
+	supervisor, worker := int64(s.supervisorPID), int64(s.workerPID)
+	result, e := (taskstate.Task{ID: r.mid, Now: now(), Generation: int64(r.gen)}).Advance(db, taskstate.Owner{
+		WorkerPID: &worker, WorkerCreated: &s.workerTime, SupervisorPID: &supervisor, SupervisorCreated: &s.supervisorTime, ResetCleaned: true,
+	})
 	if e != nil {
 		return e
 	}
-	if decode(jsonText(result))["code"] != "advanced" {
+	if result.Code != "advanced" {
 		return fail("STALE_MISSION_GENERATION", "任务已由其他实例接管。")
 	}
 	r.gen++
@@ -86,11 +89,11 @@ func (s *Server) flowProbe(ctx context.Context, mid, nid string, attempt int, ro
 	if e != nil {
 		return info
 	}
-	probe, e := recovery.Handle("recovery.probe", []byte(jsonText(Obj{"exists": true, "clean": status == "", "head_sha": head, "start_sha": row["worktree_start_commit_sha"], "candidate_id": row["candidate_id"]})))
-	if e != nil {
-		return info
+	probe := recovery.Worktree{Exists: true, Clean: status == "", Head: head, Start: str(row["worktree_start_commit_sha"]), CandidateID: str(row["candidate_id"])}.Classify()
+	result := Obj{"probe_state": probe.State, "available_actions": probe.Actions}
+	if probe.CandidateID != "" {
+		result["candidate_id"] = probe.CandidateID
 	}
-	result := decode(jsonText(probe))
 	result["worktree_path"] = dir
 	result["head_sha"] = head
 	result["status_hash"] = digest(status)
@@ -160,6 +163,7 @@ func (s *Server) recoverFlow(ctx context.Context, method string, p Obj) (Obj, er
 	if row == nil || attempt < 1 || num(row["attempt_no"]) != attempt {
 		return nil, fail("STALE_NODE_ATTEMPT", "节点尝试次数已经变化。")
 	}
+	var probe Obj
 	route, comment := "", str(p["comment"])
 	switch method {
 	case "confirm_workflow_checkpoint":
@@ -167,7 +171,7 @@ func (s *Server) recoverFlow(ctx context.Context, method string, p Obj) (Obj, er
 			return nil, fail("NODE_NOT_AWAITING_HUMAN", "节点当前不在等待确认。")
 		}
 		if action == "abort" {
-			return s.cancelFlow(r, Obj{"node_id": nid, "attempt_no": attempt, "generation": r.gen})
+			return s.cancelFlow(r, &taskstate.Checkpoint{ID: nid, Attempt: int64(attempt)})
 		}
 		if action != "continue" && action != "rework" {
 			return nil, fail("INVALID_CHECKPOINT_ACTION", "请选择继续、重做或终止。")
@@ -198,7 +202,7 @@ func (s *Server) recoverFlow(ctx context.Context, method string, p Obj) (Obj, er
 		if action == "abort" {
 			return s.cancelFlow(r, nil)
 		}
-		probe := s.flowProbe(ctx, mid, nid, attempt, row)
+		probe = s.flowProbe(ctx, mid, nid, attempt, row)
 		if !slices.Contains(arr(probe["available_actions"]), any(action)) {
 			return nil, fail("INVALID_RECOVERY_STATE", "工作树状态已变化，请重新检查。")
 		}
@@ -221,19 +225,19 @@ func (s *Server) recoverFlow(ctx context.Context, method string, p Obj) (Obj, er
 		route = "pick_candidate"
 		comment = str(p["candidate_id"])
 	}
-	if e = s.resumeFlow(mid, r.gen, nid, attempt, route, comment); e != nil {
+	if e = r.resume(m, nid, attempt, route, comment, probe); e != nil {
 		return nil, e
 	}
 	return s.detail(mid)
 }
 
-func (s *Server) cancelFlow(r *flowRun, checkpoint Obj) (Obj, error) {
+func (s *Server) cancelFlow(r *flowRun, checkpoint *taskstate.Checkpoint) (Obj, error) {
 	e := s.tx(func(db *storedb.DB) error {
-		result, e := taskstate.Handle(db, "task.cancel_workflow", []byte(jsonText(Obj{"mission_id": r.mid, "generation": r.gen, "now": now(), "pause_reason": "ABORTED_BY_USER", "checkpoint": checkpoint})))
+		result, e := (taskstate.Task{ID: r.mid, Now: now(), Generation: int64(r.gen)}).Cancel(db, "ABORTED_BY_USER", checkpoint)
 		if e != nil {
 			return e
 		}
-		if decode(jsonText(result))["code"] != "cancelled" {
+		if result.Code != "cancelled" {
 			return fail("STALE_MISSION_GENERATION", "任务已更新。")
 		}
 		_, e = db.Execute("UPDATE approvals SET status='cancelled',decided_by='cancellation_guard',dispatch_state='revoked',decided_at=? WHERE mission_id=? AND status='pending'", now(), r.mid)
@@ -244,59 +248,67 @@ func (s *Server) cancelFlow(r *flowRun, checkpoint Obj) (Obj, error) {
 	}
 	s.stop(r.mid)
 	s.flowEvent(r.mid, "", "workflow_run_cancelled", Obj{"status": "cancelled"})
-	s.notify(r.mid)
-	return s.detail(r.mid)
+	return s.notify(r.mid)
 }
 
-func (r *flowRun) checkpoint(db *storedb.DB, latest map[string]Obj, nid string, action string, m Obj) (Obj, error) {
+func (r *flowRun) checkpoint(db *storedb.DB, latest map[string]Obj, nid string, action string, m Obj) (consent.Decision, error) {
 	row := latest[nid]
-	nodes := Obj{}
+	nodes := make(map[string]consent.Node, len(r.graph.specs))
 	for k, n := range r.graph.specs {
-		nodes[k] = Obj{"Kind": n["kind"], "Mode": n["execution_mode"], "Review": n["review_target"], "Rework": n["rework_target_node_id"], "Status": latest[k]["status"], "Children": r.graph.children[k]}
+		nodes[k] = consent.Node{
+			Kind: str(n["kind"]), Mode: str(n["execution_mode"]), Review: str(n["review_target"]),
+			Rework: str(n["rework_target_node_id"]), Status: str(latest[k]["status"]), Children: r.graph.children[k],
+		}
 	}
 	var origin string
 	if cid := str(row["candidate_id"]); cid != "" {
 		owners, e := db.Execute("SELECT node_id FROM workflow_candidates WHERE mission_id=? AND candidate_id=?", r.mid, cid)
 		if e != nil {
-			return nil, e
+			return consent.Decision{}, e
 		}
 		if len(owners.Rows) == 1 {
 			origin = str(owners.Rows[0][0])
 		}
 	}
-	raw, e := consent.Decide("consent.checkpoint", []byte(jsonText(Obj{"Action": action, "Node": nid, "Nodes": nodes, "Generation": r.gen, "ExpectedGeneration": r.gen,
-		"Attempt": row["attempt_no"], "ExpectedAttempt": row["attempt_no"], "Workflow": m["status"], "Pause": m["pause_reason"], "Failure": row["error_code"], "Verdict": row["review_verdict"], "CandidateNode": origin})))
-	if e != nil {
-		return nil, e
-	}
-	decision := decode(jsonText(raw))
-	if code := str(decision["code"]); code != "" {
-		return nil, fail(code, "当前节点不能执行此操作，请检查审阅结果和暂停原因。")
+	attempt, _ := row["attempt_no"].(int64)
+	decision := (consent.Checkpoint{
+		Action: action, Node: nid, Nodes: nodes, Generation: int64(r.gen), ExpectedGeneration: int64(r.gen),
+		Attempt: attempt, ExpectedAttempt: attempt, Workflow: str(m["status"]), Pause: str(m["pause_reason"]),
+		Failure: str(row["error_code"]), Verdict: str(row["review_verdict"]), CandidateNode: origin,
+	}).Route()
+	if code := decision.Code; code != "" {
+		return consent.Decision{}, fail(code, "当前节点不能执行此操作，请检查审阅结果和暂停原因。")
 	}
 	return decision, nil
 }
 
-func (s *Server) resumeFlow(mid string, gen int, nid string, attempt int, route, comment string) error {
-	r, m, e := s.loadFlow(mid)
-	if e != nil {
-		return e
-	}
-	if r.gen != gen {
-		return fail("STALE_MISSION_GENERATION", "任务已更新。")
-	}
-	if e = flowModelGuard(s.mock, r.snap); e != nil {
-		return e
-	}
-	if e = s.flowOwnerCheck(m, false); e != nil {
-		return e
-	}
-	if e = s.verifyPolicy(mid); e != nil {
-		return e
+func (r *flowRun) resume(m Obj, nid string, attempt int, route, comment string, probe Obj) error {
+	s, mid := r.s, r.mid
+	if err := s.verifyPolicy(mid); err != nil {
+		return err
 	}
 	if m["target_branch"] != s.branch {
 		return fail("WORKSPACE_MISMATCH", "任务分支已变化。")
 	}
-	e = s.tx(func(db *storedb.DB) error {
+	e := s.tx(func(db *storedb.DB) error {
+		// A probe or gate may have waited on Git. Reuse the parsed graph only if its
+		// complete source and binding still match inside the write transaction.
+		rows, e := flowRows(db, flowBindingSQL, mid, s.repo, s.common)
+		if e != nil {
+			return e
+		}
+		if len(rows) != 1 || num(rows[0]["owner_generation"]) != r.gen {
+			return fail("STALE_MISSION_GENERATION", "任务已更新。")
+		}
+		for _, key := range []string{"snapshot_json", "snapshot_sha256", "goal", "target_branch", "base_commit_sha", "max_concurrency"} {
+			if !reflect.DeepEqual(rows[0][key], m[key]) {
+				return fail("WORKFLOW_SNAPSHOT_CHANGED", "工作流快照已变化。")
+			}
+		}
+		m = rows[0]
+		if e = s.flowOwnerCheck(m, false); e != nil {
+			return e
+		}
 		latest, e := flowLatest(db, mid)
 		if e != nil {
 			return e
@@ -313,8 +325,8 @@ func (s *Server) resumeFlow(mid string, gen int, nid string, attempt int, route,
 			if e != nil {
 				return e
 			}
-			route = str(decision["route"])
-			if t := str(decision["target"]); t != "" {
+			route = decision.Route
+			if t := decision.Target; t != "" {
 				target = t
 			}
 			if route == "complete" && (strings.HasPrefix(str(row["error_code"]), "POLICY_") || row["error_code"] == "PROJECT_POLICY_INACTIVE") {
@@ -350,13 +362,11 @@ func (s *Server) resumeFlow(mid string, gen int, nid string, attempt int, route,
 				e = r.rework(db, latest, target, "manual", str(row["output_text"])+"\n"+comment)
 			}
 		case "complete":
-			e = flowWriteOne(db, `UPDATE workflow_node_runs SET status='completed',error_code=NULL,error_message=NULL,ended_at=? WHERE id=? AND status=?`, now(), row["id"], state)
+			e = (nodeAttempt{db, row}).completeCheckpoint()
 		case "quota", "clear_quota":
 			e = flowResumeQuota(db, row, route == "clear_quota")
 		case "adopt_committed_candidate", "commit_and_continue":
-			info := decode(comment)
-			info["confirmed_recovery"] = route
-			e = flowWriteOne(db, "UPDATE workflow_node_runs SET status='ready',conflict_info_json=?,error_code=NULL,error_message=NULL WHERE id=? AND status=?", jsonText(info), row["id"], state)
+			e = (nodeAttempt{db, row}).resumeWriter(probe, route)
 		default:
 			return fail("INVALID_RECOVERY_STATE", "无效恢复操作。")
 		}
@@ -368,7 +378,7 @@ func (s *Server) resumeFlow(mid string, gen int, nid string, attempt int, route,
 	if e != nil {
 		return e
 	}
-	s.flowEvent(mid, nid, "workflow_checkpoint_resolved", Obj{"action": route, "attempt_no": attempt, "comment": flowTrim(comment, 1000)})
+	s.flowEvent(mid, nid, "workflow_checkpoint_resolved", Obj{"action": route, "attempt_no": attempt, "comment": viewClip(comment, 1000)})
 	return s.launchFlow(mid, r.gen)
 }
 
@@ -397,15 +407,10 @@ func (r *flowRun) reconcile(ctx context.Context, m Obj) error {
 		for _, row := range rows {
 			nid := str(row["node_id"])
 			probe := probes[nid]
-			if probe != nil {
-				if row["candidate_id"] != nil && probe["probe_state"] == "already_registered" {
-					e = flowWriteOne(db, "UPDATE workflow_node_runs SET status='ready',error_code=NULL,error_message=NULL WHERE id=? AND status=?", row["id"], row["status"])
-				} else {
-					e = flowWriteOne(db, "UPDATE workflow_node_runs SET status='paused_unknown',error_code='WRITE_NODE_OUTCOME_UNKNOWN',conflict_info_json=?,ended_at=? WHERE id=? AND status=?", jsonText(probe), now(), row["id"], row["status"])
-				}
-			} else if row["status"] == "running" {
-				e = flowWriteOne(db, "UPDATE workflow_node_runs SET status='ready',started_at=NULL WHERE id=? AND status='running'", row["id"])
+			if probe == nil && row["status"] != "running" {
+				continue
 			}
+			e = (nodeAttempt{db, row}).reconcile(probe)
 			if e != nil {
 				return e
 			}

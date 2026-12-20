@@ -1,3 +1,4 @@
+import { BUILTIN_PRESET_ID } from "../shared/types";
 import type {
   ApprovalPromptDto,
   WishFile,
@@ -107,6 +108,7 @@ export interface MissionStudioState {
   liveEvents: MissionEventDto[];
 
   pendingDialog: PendingAuthDialogState;
+  refreshMission?: string;
   workerConnected: boolean;
   busyAction: string | null;
   errorBanner: BridgeErrorPayload | null;
@@ -144,7 +146,7 @@ export function createInitialMissionState(): MissionStudioState {
   return {
     workspace: null,
     presets: [],
-    selectedPresetId: "default-three-model-loop",
+    selectedPresetId: BUILTIN_PRESET_ID,
     stageModels: cloneStageModels(DEFAULT_STAGE_MODELS),
     activeWorkflow: stageModelsToWorkflowGraph(DEFAULT_STAGE_MODELS),
     goal: "",
@@ -197,7 +199,7 @@ export function finishModelScan(
       errorBanner: result?.error ?? { code: "DISCOVERY_FAILED",
         message: discovery ? "未发现可用模型，请检查 CLI 登录状态后重新扫描。" : "扫描模型失败" } };
   }
-  return suggest && !state.hasCustomWorkflowConfig && state.selectedPresetId === "default-three-model-loop"
+  return suggest && !state.hasCustomWorkflowConfig && state.selectedPresetId === BUILTIN_PRESET_ID
     ? applySuggestedModels(next) : next;
 }
 
@@ -231,7 +233,7 @@ export function applyWorkspaceBound(
   workspace: BoundWorkspaceInfo,
 ): MissionStudioState {
   // P1-4: Switching workspaces MUST invalidate any previously routed/generated graph + source + risk declarations
-  const firstFactoryBind = !state.workspace && state.selectedPresetId === "default-three-model-loop" &&
+  const firstFactoryBind = !state.workspace && state.selectedPresetId === BUILTIN_PRESET_ID &&
     state.workflowSource === "manual" &&
     JSON.stringify(state.activeWorkflow) === JSON.stringify(stageModelsToWorkflowGraph(DEFAULT_STAGE_MODELS));
   const reset = state.workflowSource === "manual"
@@ -249,7 +251,7 @@ export function applyWorkspaceBound(
     ...reset,
     ...(state.workspace?.workspace_handle === workspace.workspace_handle
       ? {}
-      : { gateMode: "local", gateKind: "web", missions: [], selectedMissionHandle: null, activeMissionDetail: null, liveEvents: [], pendingDialog: null }),
+      : { gateMode: "local", gateKind: "web", refreshMission: undefined, missions: [], selectedMissionHandle: null, activeMissionDetail: null, liveEvents: [], pendingDialog: null }),
     routePreview: null,
     workflowSource: "manual",
     hasCustomWorkflowConfig: state.workflowSource === "manual" ? state.hasCustomWorkflowConfig : false,
@@ -325,7 +327,7 @@ export function applyPresetsLoaded(
     return state;
   }
   const current = presets.find((p) => p.preset_id === state.selectedPresetId) ?? presets[0];
-  if (!state.presets.length && state.workspace && current.preset_id === "default-three-model-loop") {
+  if (!state.presets.length && state.workspace && current.preset_id === BUILTIN_PRESET_ID) {
     // The asynchronous initial preset read may complete after bind or a user's first edit.
     return { ...state, presets };
   }
@@ -347,7 +349,7 @@ export function applyPresetSelected(
     workflowSource: "manual",
     declaredProtectedPaths: [],
     busyAction: state.busyAction === "preview_route" || state.busyAction === "generate_dag" || state.busyAction === "wait_for_models" ? null : state.busyAction,
-    hasCustomWorkflowConfig: found.preset_id !== "default-three-model-loop",
+    hasCustomWorkflowConfig: found.preset_id !== BUILTIN_PRESET_ID,
     stageModels: cloneStageModels(found.stage_models),
     activeWorkflow: resolvePresetWorkflow(found),
   };
@@ -375,56 +377,44 @@ export function applyStageModelChange(
   };
 }
 
-export function applyActiveWorkflowChange(
-  state: MissionStudioState,
-  workflow: WorkflowGraphDto,
-): MissionStudioState {
-  const cloned = cloneWorkflowGraph(workflow);
-  return {
-    ...state,
-    hasCustomWorkflowConfig: true,
-    activeWorkflow: cloned,
-    stageModels: deriveStageModelsFromWorkflow(cloned, state.stageModels),
-  };
+function olderThan(incoming: MissionSummaryDto, known: MissionSummaryDto): boolean {
+  if (incoming.mission_id !== known.mission_id || incoming.workspace_handle !== known.workspace_handle) return true;
+  if (incoming.owner_generation !== known.owner_generation) return incoming.owner_generation < known.owner_generation;
+  if (incoming.view_seq && known.view_seq) return compareDecimalSeq(incoming.view_seq, known.view_seq) < 0;
+  return Date.parse(incoming.updated_at) < Date.parse(known.updated_at);
 }
 
 export function applyMissionList(
   state: MissionStudioState,
   missions: MissionSummaryDto[],
+  before: MissionSummaryDto[] = state.missions,
 ): MissionStudioState {
-  const selectedExists =
-    state.selectedMissionHandle !== null &&
-    missions.some((m) => m.mission_handle === state.selectedMissionHandle);
-  const nextSelected = selectedExists
-    ? state.selectedMissionHandle
-    : missions.length > 0
-      ? missions[0].mission_handle
-      : null;
-  return {
-    ...state,
-    missions,
-    selectedMissionHandle: nextSelected,
-  };
+  const previous = new Map(state.missions.map(m => [m.mission_handle, m]));
+  const merged = missions.filter(m => m.workspace_handle === state.workspace?.workspace_handle).map(m => {
+    const known = previous.get(m.mission_handle);
+    previous.delete(m.mission_handle);
+    return known && olderThan(m, known) ? known : m;
+  });
+  // A task may have been created or updated while the initial list was in flight.
+  const retained = [...previous.values()].filter(m =>
+    m.mission_handle === state.selectedMissionHandle || !before.includes(m));
+  const next = [...retained, ...merged];
+  const selected = next.some(m => m.mission_handle === state.selectedMissionHandle)
+    ? state.selectedMissionHandle : next[0]?.mission_handle ?? null;
+  return { ...state, missions: next, selectedMissionHandle: selected };
 }
 
 export function applyMissionDetail(
   state: MissionStudioState,
   detail: MissionDetailDto,
 ): MissionStudioState {
-  if (state.workspace && detail.summary.workspace_handle && detail.summary.workspace_handle !== state.workspace.workspace_handle) {
-    return state;
-  }
-  const handle = detail.summary.mission_handle;
+  const summary = detail.summary;
+  if (!state.workspace || summary.workspace_handle !== state.workspace.workspace_handle) return state;
+  const handle = summary.mission_handle;
   const currentDetail = state.activeMissionDetail;
-  if (
-    currentDetail &&
-    currentDetail.summary.mission_handle === handle &&
-    detail.summary.owner_generation < currentDetail.summary.owner_generation
-  ) {
-    // Reject stale generation snapshot from out-of-order RPC/event.
-    return state;
-  }
-
+  const known = state.missions.find(m => m.mission_handle === handle);
+  if ((known && olderThan(summary, known)) ||
+      (currentDetail?.summary.mission_handle === handle && olderThan(summary, currentDetail.summary))) return state;
   const nextMissions = state.missions.some((m) => m.mission_handle === handle)
     ? state.missions.map((m) => (m.mission_handle === handle ? detail.summary : m))
     : [detail.summary, ...state.missions];
@@ -454,7 +444,6 @@ export function applyMissionDetail(
     activeMissionDetail: isSelected ? detail : state.activeMissionDetail,
     liveEvents: nextEvents,
     pendingDialog: nextPending,
-    errorBanner: null,
   };
 }
 
@@ -466,10 +455,30 @@ export function applyWorkflowEvent(
     return {
       ...state,
       workerConnected: event.connected,
+      refreshMission: event.connected && !state.workerConnected
+        ? state.selectedMissionHandle ?? undefined : state.refreshMission,
       errorBanner: event.error ?? state.errorBanner,
     };
   }
+  if (event.type === "speech_available") {
+    const current = state.activeMissionDetail?.summary;
+    return current && event.mission_handle === state.selectedMissionHandle &&
+      event.mission_handle === current.mission_handle && current.workspace_handle === event.workspace_handle &&
+      event.owner_generation > current.owner_generation ? { ...state, refreshMission: event.mission_handle } : state;
+  }
   if (event.type === "mission_state_changed") {
+    const { summary, pending_approval } = event.detail;
+    const current = state.activeMissionDetail;
+    // Older senders may have no ordering token. Re-read conflicting approvals once.
+    if (current && summary.mission_handle === state.selectedMissionHandle &&
+        current.summary.mission_handle === summary.mission_handle &&
+        current.summary.workspace_handle === summary.workspace_handle &&
+        current.summary.mission_id === summary.mission_id &&
+        current.summary.owner_generation === summary.owner_generation &&
+        current.summary.updated_at === summary.updated_at && (!summary.view_seq || !current.summary.view_seq) &&
+        current.pending_approval?.approval_id !== pending_approval?.approval_id) {
+      return { ...state, refreshMission: summary.mission_handle };
+    }
     return applyMissionDetail(state, event.detail);
   }
   if (event.type === "mission_events_batch") {

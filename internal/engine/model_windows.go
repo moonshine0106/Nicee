@@ -121,11 +121,11 @@ func (t *modelTurn) verify(ctx context.Context) error {
 		}
 		return nil
 	}
-	wt, e := s.operation(ctx, t.dir, "worktree.verify", Obj{"expected_repo": s.repo, "root": s.treeRoot(), "protected": []string{s.branch}})
+	wt, e := s.verifyWorktree(ctx, t.dir)
 	if e != nil {
 		return e
 	}
-	if wt["is_isolated_worktree"] != true || wt["branch"] != t.branch || !strings.EqualFold(str(wt["repo_common_dir"]), s.common) {
+	if !wt.Isolated || wt.Branch != t.branch || !strings.EqualFold(wt.Common, s.common) {
 		return bad
 	}
 	return nil

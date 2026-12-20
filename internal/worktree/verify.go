@@ -10,17 +10,16 @@ import (
 	"nice.studio/mygo/internal/gitexec"
 )
 
-type verification struct {
-	Git      bool   `json:"is_git_repo"`
-	Isolated bool   `json:"is_isolated_worktree"`
-	Branch   string `json:"branch"`
-	Common   string `json:"repo_common_dir"`
-	Reason   string `json:"reason"`
+type Verification struct {
+	Isolated bool
+	Branch   string
+	Common   string
+	Reason   string
 	gitDir   string
 	head     string
 }
 
-func (v verification) reject(reason string, args ...any) verification {
+func (v Verification) reject(reason string, args ...any) Verification {
 	v.Reason = fmt.Sprintf(reason, args...)
 	return v
 }
@@ -45,8 +44,8 @@ func registration(raw, path string) (map[string]string, bool) {
 	return nil, false
 }
 
-func verify(g *gitexec.Runner, q request) verification {
-	v := verification{}
+func verify(g *gitexec.Runner, q Request) Verification {
+	v := Verification{}
 	dir := canonical("", g.Dir)
 	if dir == "" {
 		return v.reject("Workspace directory does not exist.")
@@ -55,7 +54,6 @@ func verify(g *gitexec.Runner, q request) verification {
 	if len(paths) != 3 {
 		return v.reject("Not a Git repository; cannot verify worktree isolation.")
 	}
-	v.Git = true
 	if !same(dir, canonical(dir, paths[0])) {
 		return v.reject("Workspace cwd `%s` does not match worktree root `%s`.", dir, paths[0])
 	}

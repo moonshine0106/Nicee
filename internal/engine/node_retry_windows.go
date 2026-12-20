@@ -35,11 +35,11 @@ func (j *flowJob) retryRead(info Obj, reason string) bool {
 		return false
 	}
 	count := num(info[key])
-	decision, e := orchestration.Decide("workflow.retry", []byte(jsonText(Obj{"cause": cause, "count": count, "delay": 2, "max_wait": 10, "limit": 1})))
+	decision, e := (orchestration.Retry{Cause: cause, Count: count, Delay: new(2.0), MaxWait: 10, Limit: 1}).Action()
 	if e != nil {
 		return false
 	}
-	switch decision.(map[string]string)["action"] {
+	switch decision {
 	case "retry", "wait":
 		info[key] = count + 1
 		info["retry_at_ms"] = time.Now().Add(2 * time.Second).UnixMilli()
@@ -67,11 +67,11 @@ func flowCooldown(db *storedb.DB, row Obj) (bool, error) {
 	}
 	snapshot := q[0]
 	wait := float64(int64(num(snapshot["deadline"]))-nowMS) / 1000
-	decision, e := orchestration.Decide("workflow.retry", []byte(jsonText(Obj{"cause": "cooldown", "delay": wait, "max_wait": 10, "count": num(info["auto_rate_limit_retries"]), "limit": 1})))
+	decision, e := (orchestration.Retry{Cause: "cooldown", Count: num(info["auto_rate_limit_retries"]), Delay: &wait, MaxWait: 10, Limit: 1}).Action()
 	if e != nil {
 		return false, e
 	}
-	if decision.(map[string]string)["action"] == "wait" {
+	if decision == "wait" {
 		return true, nil
 	}
 	if info == nil {
@@ -83,12 +83,7 @@ func flowCooldown(db *storedb.DB, row Obj) (bool, error) {
 	info["cooldown_until_epoch_s"] = snapshot["cooldown_until_epoch_s"]
 	info["cooldown_snapshot_ids"] = []any{snapshot["id"]}
 	info["resumable_via"] = "resume_quota_paused_node"
-	e = flowWriteOne(db, `UPDATE workflow_node_runs SET status='awaiting_human',error_code='PROVIDER_QUOTA_EXHAUSTED',error_message='模型额度尚未恢复。',conflict_info_json=?,ended_at=? WHERE id=? AND status=?`, jsonText(info), now(), row["id"], row["status"])
-	if e == nil {
-		row["status"] = "awaiting_human"
-		row["error_code"] = "PROVIDER_QUOTA_EXHAUSTED"
-	}
-	return false, e
+	return false, (nodeAttempt{db, row}).pauseQuota(info)
 }
 
 func flowResumeQuota(db *storedb.DB, row Obj, clear bool) error {
@@ -109,5 +104,5 @@ func flowResumeQuota(db *storedb.DB, row Obj, clear bool) error {
 	info["manual_resume_count"] = num(info["manual_resume_count"]) + 1
 	info["auto_rate_limit_retries"] = 0
 	delete(info, "retry_at_ms")
-	return flowWriteOne(db, `UPDATE workflow_node_runs SET status='ready',error_code=NULL,error_message=NULL,started_at=NULL,ended_at=NULL,conflict_info_json=? WHERE id=? AND status='awaiting_human' AND error_code='PROVIDER_QUOTA_EXHAUSTED'`, jsonText(info), row["id"])
+	return (nodeAttempt{db, row}).resumeQuota(info)
 }
